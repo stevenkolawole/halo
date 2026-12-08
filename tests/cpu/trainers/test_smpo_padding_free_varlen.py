@@ -13,7 +13,7 @@ from halo.configs.preference import SMPOConfig
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models import segment_markers
 from halo.models.segment_markers import SegmentMarkers, segment_markers_for
-from halo.trainers.preference import smpo
+from halo.trainers.preference import pair_rows
 from halo.trainers.preference.smpo import SMPOTrainer
 from tests.common.packed_flash_varlen import install_reference_flash
 from tests.common.segment_isolation import PAD_ID, preference_batch, tiny_model
@@ -89,7 +89,7 @@ def test_the_kernels_read_the_handed_set(tmp_path, monkeypatch):
     model = tiny_model("qwen3", FA2)
     trainer = _trainer(model, tmp_path)
     baseline, _, _ = _step(trainer, model, trainer._segment_markers)
-    build = smpo.segment_marker_kwargs
+    build = pair_rows.segment_marker_kwargs
 
     def shifted(position_ids, markers):
         kwargs = build(position_ids, markers)
@@ -101,7 +101,7 @@ def test_the_kernels_read_the_handed_set(tmp_path, monkeypatch):
             "max_length_k": longest,
         }
 
-    monkeypatch.setattr(smpo, "segment_marker_kwargs", shifted)
+    monkeypatch.setattr(pair_rows, "segment_marker_kwargs", shifted)
     moved, _, _ = _step(trainer, model, trainer._segment_markers)
     assert not torch.equal(moved, baseline)
 
