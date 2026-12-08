@@ -142,6 +142,15 @@ class GradientSyncMixin:
             lambda: self._ep_config is not None and self._ep_config.runs_post_backward_sweep,
             sweep_deferred_experts,
         )
+        # One EP group: the sweep takes the routers' averages off the layers' hooks and makes them one collective.
+        if (
+            self._ep_config is not None
+            and self._ep_config.runs_post_backward_sweep
+            and not (self._ep_config.sweep_reduces_across_replicas)
+        ):
+            self._router_params = getattr(self, "_router_params", []) + [
+                param for layer in self._ep_layers() for param in layer.take_dp_averaged_params()
+            ]
         # The QLoRA sweep's per-step marker makes the clip's second call a no-op.
         register_grad_sync_step_hook(
             self,
@@ -210,7 +219,7 @@ class GradientSyncMixin:
         fp32 = ep_cfg.fp32_grad_reduce
 
         if not ep_cfg.sweep_reduces_across_replicas:
-            # One EP group, its router averaged by the in-backward hook: the combine already summed every rank's
+            # One EP group, whose routers the trainer averages together below: the combine already summed every rank's
             # tokens, so the experts take only the divide, with no collective. Per-tensor div_, whose CUDA kernel
             # multiplies by the reciprocal unlike _foreach_div_'s true divide, is the rounding single-group expert
             # grads train with. By a power of two the reciprocal is exact, so both round alike and one launch takes
@@ -221,6 +230,14 @@ class GradientSyncMixin:
             else:
                 for grad in expert_grads:
                     grad.div_(expert_divisor)
+            if routers := getattr(self, "_router_params", []):
+                reduce_grads_bucketed(
+                    [param.grad for param in agree_grad_presence(routers, ep_cfg.dp_scope_group)],
+                    op=dist.ReduceOp.SUM,
+                    divisor=ep_cfg.stage_world_size,
+                    group=ep_cfg.dp_scope_group,
+                    fp32=fp32,
+                )
             return
 
         if replica_group is not None:
