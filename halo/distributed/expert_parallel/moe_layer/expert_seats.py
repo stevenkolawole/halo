@@ -28,8 +28,8 @@ def busiest_load(load: Sequence[int], seating: Sequence[int], ranks: int) -> int
 
 
 def plan_seating(load: Sequence[int], ranks: int) -> list[int]:
-    """The expert on each seat, every rank holding equally many: the heaviest expert first onto the idlest rank, then
-    swaps while they lighten the busiest rank. Pure, so every rank derives the same plan."""
+    """The expert on each seat, every rank holding equally many: the heaviest expert first onto the idlest rank.
+    Pure, so every rank derives the same plan."""
     seats = len(load) // ranks
     held: list[list[int]] = [[] for _ in range(ranks)]
     total = [0] * ranks
@@ -37,27 +37,7 @@ def plan_seating(load: Sequence[int], ranks: int) -> list[int]:
         rank = min((r for r in range(ranks) if len(held[r]) < seats), key=lambda r: (total[r], r))
         held[rank].append(expert)
         total[rank] += load[expert]
-    while swap := _lightening_swap(load, held, total):
-        busy, i, other, j = swap
-        moved = load[held[busy][i]] - load[held[other][j]]
-        held[busy][i], held[other][j] = held[other][j], held[busy][i]
-        total[busy] -= moved
-        total[other] += moved
     return [expert for experts in held for expert in sorted(experts)]
-
-
-def _lightening_swap(load: Sequence[int], held: list[list[int]], total: list[int]) -> tuple[int, int, int, int] | None:
-    """The swap leaving the busiest rank and its partner lightest, ``(busy, index, partner, index)``."""
-    busy = total.index(max(total))
-    best, best_load = None, total[busy]
-    for other in range(len(held)):
-        for i, mine in enumerate(held[busy]):
-            for j, theirs in enumerate(held[other]):
-                moved = load[mine] - load[theirs]
-                after = max(total[busy] - moved, total[other] + moved)
-                if other != busy and after < best_load:
-                    best, best_load = (busy, i, other, j), after
-    return best
 
 
 class ExpertSeats:
