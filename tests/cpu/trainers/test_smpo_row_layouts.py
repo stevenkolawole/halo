@@ -200,6 +200,20 @@ def test_another_collator_keeps_its_padded_batches(tmp_path):
     _assert_same_step(_step(right), _step(left))
 
 
+def test_an_answer_behind_an_empty_prompt_trains_the_padded_step(tmp_path):
+    """Nothing predicts such an answer's first token, least of all the sequence before it in the flattened row."""
+    model = _gpt_oss("neutralized")
+    trainers = [
+        _trainer(model, tmp_path, padding_free=setting, **CLIPS["unclipped"]) for setting in (None, True, False)
+    ]
+    batch = _batch(trainers[0], range(4))
+    batch["prompt_attention_mask"][1:3] = 0
+    batch["prompt_input_ids"][1:3] = 0
+    shared, flat, padded = (_step(trainer, batch=batch) for trainer in trainers)
+    _assert_same_step(shared, padded)
+    _assert_same_step(flat, padded)
+
+
 def test_trainable_sinks_keep_both_copies_of_the_prompt(tmp_path):
     model = _gpt_oss("live")
     model.model.layers[0].self_attn.sinks.requires_grad_(True)
