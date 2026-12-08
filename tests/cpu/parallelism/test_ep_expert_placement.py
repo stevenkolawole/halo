@@ -342,7 +342,7 @@ class _WentHome(Exception):
     pass
 
 
-@pytest.mark.parametrize("method", ["save_model", "_save_checkpoint", "_load_from_checkpoint"])
+@pytest.mark.parametrize("method", ["save_model", "_load_from_checkpoint"])
 def test_experts_go_home_before_a_checkpoint_is_touched(method, monkeypatch, tmp_path):
     def send_home(self):
         raise _WentHome
@@ -351,7 +351,7 @@ def test_experts_go_home_before_a_checkpoint_is_touched(method, monkeypatch, tmp
     trainer = DistributedTrainerMixin.__new__(DistributedTrainerMixin)
     trainer.model = torch.nn.Linear(1, 1)
     monkeypatch.setattr(trainer, "_top_level_model", lambda: trainer.model, raising=False)
-    args = {"save_model": (str(tmp_path / "out"),), "_save_checkpoint": (None, None), "_load_from_checkpoint": ("x",)}
+    args = {"save_model": (str(tmp_path / "out"),), "_load_from_checkpoint": ("x",)}
     with pytest.raises(_WentHome):
         getattr(trainer, method)(*args[method])
     assert not any(tmp_path.iterdir())

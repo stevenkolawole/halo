@@ -195,7 +195,6 @@ class CheckpointingMixin:
     def _save_checkpoint(self, model, trial):
         """COLLECTIVE. Hold rotation, the Hub push and ``trainer_state.json`` until the resume adapter, sidecars and
         optimizer shards are written, so a preemption leaves this checkpoint passed over on resume."""
-        self._send_experts_home()
         # The trainer state this save writes carries the input tokens of the steps since the last log.
         self._sum_input_tokens()
         checkpoint_folder = f"{PREFIX_CHECKPOINT_DIR}-{self.state.global_step}"
