@@ -78,15 +78,19 @@ class _EmbeddingRows:
         dist.all_reduce(table, group=self.group)
         if self.embedding.weight.requires_grad and torch.is_grad_enabled():
             table.requires_grad_(True)
-            table.register_hook(lambda grad: self._return_gradients(grad, positions, rows))
+            table.register_hook(lambda grad: self._return_gradients(grad, every, positions, rows))
         return nn.functional.embedding(torch.searchsorted(every, input_ids), table)
 
-    def _return_gradients(self, grad: torch.Tensor, positions: torch.Tensor, rows: torch.Tensor) -> None:
+    def _return_gradients(
+        self, grad: torch.Tensor, every: torch.Tensor, positions: torch.Tensor, rows: torch.Tensor
+    ) -> None:
         """COLLECTIVE. The mean over ranks of the fetched rows' gradients, as FSDP2 reduces a shard group, added to this
-        rank's chunk."""
+        rank's chunk. The padding row takes none, as in ``nn.Embedding``."""
         weight = self.embedding.weight
         total = grad.detach().to(weight.dtype).clone()
         dist.all_reduce(total, group=self.group)
+        if self.embedding.padding_idx is not None:
+            total[every == self.embedding.padding_idx] = 0
         if weight.grad is None:
             weight.grad = self._as_shard(torch.zeros_like(to_local(weight)))
         to_local(weight.grad).index_add_(0, rows, total[positions] / self.ranks)
@@ -98,7 +102,7 @@ def keep_embedding_rows_on_their_owners(model: nn.Module, dp_mesh: DeviceMesh) -
     if not embedding_rows_enabled():
         return None
     embedding = model.get_input_embeddings()
-    if type(embedding) is not nn.Embedding or embedding.padding_idx is not None or embedding.max_norm is not None:
+    if type(embedding) is not nn.Embedding or embedding.max_norm is not None:
         raise ValueError(f"{EMBEDDING_ROWS_ENV}=1 needs a plain nn.Embedding as the input embedding, got {embedding}.")
     head = model.get_output_embeddings()
     if head is not None and getattr(head, "weight", None) is embedding.weight:

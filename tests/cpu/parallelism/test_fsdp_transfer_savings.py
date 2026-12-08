@@ -3,6 +3,8 @@
 FSDP2 trains without them: SMPO's loss, signals and every rank's shard of every gradient on two ranks of a tiny
 GPT-OSS, with pairs forwarded away from their rank and under each loss clip, then two clipped optimizer steps."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.distributed as dist
@@ -24,6 +26,7 @@ from halo.runtime.dtensor import to_local
 from halo.trainers.preference import smpo as smpo_module
 from halo.trainers.preference.smpo import SMPOTrainer
 from tests.common.gloo import run_gloo_ranks
+from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 from tests.cpu.trainers import test_smpo_row_layouts as layouts
 
 RANKS = 2
@@ -122,6 +125,42 @@ def _step_rank(rank: int, tmp_path: str) -> None:
 
 def test_the_savings_train_the_step_fsdp2_trains(tmp_path):
     run_gloo_ranks(_step_rank, RANKS, str(tmp_path))
+
+
+PAD = 5
+
+
+def _padded_rank(rank: int) -> None:
+    """The real GPT-OSS config names a padding token, and its embedding row takes no gradient."""
+    mesh = init_device_mesh("cpu", (RANKS,))
+    torch.manual_seed(7 + rank)
+    input_ids = torch.randint(PAD + 1, layouts.VOCAB, (2, 12))
+    input_ids[:, -3:] = PAD
+    steps = {}
+    for name in ("present", "embedding_rows"):
+        torch.manual_seed(1234)
+        model = tiny_family_model(
+            TINY_MOE_FAMILIES["gpt_oss"], overrides={"num_hidden_layers": 2, "pad_token_id": PAD}
+        )
+        model.config._attn_implementation = "eager"
+        assert model.get_input_embeddings().padding_idx == PAD
+        model.get_input_embeddings().weight.data[PAD].normal_()
+        _wrapped(SimpleNamespace(model=model), mesh, SAVINGS[name])
+        logits = model(input_ids=input_ids).logits
+        logits.logsumexp(-1).sum().backward()
+        steps[name] = ({"logits": logits.detach()}, _shards(model))
+    (values, grads), (expected_values, expected_grads) = steps["embedding_rows"], steps["present"]
+    torch.testing.assert_close(values["logits"], expected_values["logits"], rtol=1e-5, atol=1e-6)
+    assert grads.keys() == expected_grads.keys() and EMBEDDING in grads
+    for name, grad in expected_grads.items():
+        gap = (grads[name] - grad).abs().max().item() / max(grad.abs().max().item(), 1e-12)
+        assert gap <= GRAD_TOL, (name, gap)
+    if rank == 0:  # the padding row sits in the first rank's shard
+        assert not grads[EMBEDDING][PAD].any() and grads[EMBEDDING].any()
+
+
+def test_the_padding_row_takes_no_gradient():
+    run_gloo_ranks(_padded_rank, RANKS)
 
 
 def _full(param: torch.Tensor) -> torch.Tensor:
