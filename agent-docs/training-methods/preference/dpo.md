@@ -49,6 +49,14 @@ Terms TRL takes from the logits directly keep TRL's precision: the `sft` loss ty
 
 Every run takes the fp32 path. The trainer turns TRL's `use_liger_kernel` off at construction: the flag selects TRL's chunked log-prob path, which refuses the router aux loss and skips the family's head transform. Liger kernels applied at load are unaffected.
 
+### Flattened batches
+
+TRL pads every row of `[chosen ⧺ rejected]`, forwards each prompt twice, and computes vocabulary logits at every position, in the policy forward and again in the reference one. Where the run is verified, the trainer forwards the batch as [SMPO does](smpo.md#flattened-batches) instead: one row without padding, each prompt in it once, logits only where an answer token is predicted. Both trainers build that row in `halo/trainers/preference/pair_rows.py`. Rank 0 logs the choice, or why the batch stays padded, and `pad_pairs: true` keeps it padded.
+
+TRL's loss runs unchanged (`halo/trainers/preference/flat_dpo.py`). It gets each row cut to its answer and the token before it, and hooks on the policy and the reference run the flattened row in its place, so every `loss_type`, the stored reference sweep and the adapter-disabled reference go through the same layout. The router aux loss counts a shared prompt token once per answer, as the padded batch does.
+
+The reasons to stay padded are SMPO's, plus `use_chunked_dpo_logprobs`, a reference of another architecture, and a model without `logits_to_keep`. A caller that asks for the outputs, as `compute_metrics` does, gets the padded forward. `truncation_mode: keep_end` repeats each prompt, since its cut leaves a pair's rows with different parts of it. DPO does not move pairs across ranks.
+
 ### Bounded head scoring
 
 `use_chunked_dpo_logprobs: true` scores the policy and precomputed reference from completion hidden states through the shared `HeadProjector.logprobs` and its bounded head kernel, without a full `[B, T, V]` logits plane. It applies the family's verified head transform inside the wrapped root forward, where FSDP2 holds the output head gathered. Sequence sums and reference columns stay fp32. Types and defaults: [DPOScriptArguments](../../reference/configuration-reference.md#other-script-arguments).

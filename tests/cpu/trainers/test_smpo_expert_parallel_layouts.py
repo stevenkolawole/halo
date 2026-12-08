@@ -19,7 +19,7 @@ from tests.cpu.trainers import test_smpo_row_layouts as layouts
 RANKS = 2
 
 
-def _split_experts(trainer) -> None:
+def split_experts(trainer) -> None:
     config = EPConfig(
         ep_size=RANKS,
         stage_world_size=RANKS,
@@ -53,7 +53,7 @@ def _train_every_layout(rank: int, tmp_path: str) -> None:
         )
         tokens = []
         for trainer in split:
-            _split_experts(trainer)
+            split_experts(trainer)
             _, layer = named_ep_layers(trainer.model)[0]
             layer.register_forward_pre_hook(lambda _, args: tokens.append(args[0].shape[:-1].numel()))
         assert [(trainer._flattens_rows, trainer._shares_prompts) for trainer in split] == [

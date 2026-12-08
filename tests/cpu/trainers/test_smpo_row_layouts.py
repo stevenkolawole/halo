@@ -438,7 +438,7 @@ def test_an_unverified_run_stays_padded(change, reason):
 
 def test_a_family_without_tree_attention_flattens_and_repeats_the_prompt(tmp_path, caplog):
     model = tiny_family_model(TINY_MOE_FAMILIES["glm4_moe_lite"])
-    with caplog.at_level(logging.INFO, logger="halo.trainers.preference.smpo"):
+    with caplog.at_level(logging.INFO, logger="halo.trainers.preference.pair_rows"):
         trainer = _trainer(model, tmp_path)
     assert (trainer._flattens_rows, trainer._shares_prompts) == (True, False)
     assert "prompt with both answers: tree packing is not available" in caplog.text
@@ -446,7 +446,7 @@ def test_a_family_without_tree_attention_flattens_and_repeats_the_prompt(tmp_pat
 
 def test_rank_zero_logs_the_choice(tmp_path, caplog):
     model = _gpt_oss("neutralized")
-    with caplog.at_level(logging.INFO, logger="halo.trainers.preference.smpo"):
+    with caplog.at_level(logging.INFO, logger="halo.trainers.preference.pair_rows"):
         _trainer(model, tmp_path)
         _trainer(model, tmp_path, "eager")
     assert "flattens each batch" in caplog.text and "each pair's prompt once" in caplog.text

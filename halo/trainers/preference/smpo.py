@@ -12,7 +12,6 @@
 """SMPO: reference-free margin loss plus an optional SFT term. EP/CP/TP and PP (:class:`SMPOPipelineLoss`). ``is_vlm``
 takes raw message rows plus ``images``, processed in the collator, and excludes ``padding_free``, CP and PP."""
 
-import inspect
 import logging
 from collections.abc import Callable
 from typing import Any, Literal
@@ -20,7 +19,6 @@ from typing import Any, Literal
 import torch
 import torch.distributed as dist
 import torch.nn as nn
-from accelerate.utils import send_to_device
 from datasets import Dataset, IterableDataset
 from transformers import (
     DataCollator,
@@ -35,24 +33,18 @@ from transformers.trainer_utils import EvalLoopOutput
 from halo.callbacks.variable_scheduler import VariableSchedulerCallback
 from halo.configs.preference import SMPOConfig
 from halo.data.collators.collator_rules import reject_multi_document_rows
-from halo.data.collators.smpo import DataCollatorForSMPO, DataCollatorForVLMSMPO, concatenate_pairs, share_pair_prompts
+from halo.data.collators.smpo import DataCollatorForSMPO, DataCollatorForVLMSMPO, concatenate_pairs
 from halo.data.pipeline.coordinated_map import coordinated_map, resolve_map_num_proc
 from halo.data.pipeline.preferences import VLM_SMPO_FEATURES, tokenize_preference_row, tokenize_vlm_preference_row
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds
 from halo.distributed.parallelism_config import ParallelismConfig
-from halo.kernels.logprobs import LABEL_IGNORE_INDEX, next_token_logprobs, next_token_targets, selective_logprobs
-from halo.model_loading.dtype import resolve_training_dtype
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX, next_token_logprobs, selective_logprobs
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
-from halo.model_loading.parallel.whole_model import resolve_trainer_model, warm_tree_attention_kernels
+from halo.model_loading.parallel.whole_model import resolve_trainer_model
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
-from halo.models.attention.gpt_oss_sinks import is_sink_key
-from halo.models.attention.selection import effective_attn_implementation, is_flash_attn_implementation
-from halo.models.attention.tree import install_tree_attention, resolve_tree_plan_options
-from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
-from halo.models.introspection.unwrapping import base_transformers_model
+from halo.models.attention.selection import effective_attn_implementation
 from halo.models.moe.balancing import expert_load_token_weights
-from halo.models.segment_markers import SegmentMarkers, segment_marker_kwargs, segment_markers_for
 from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
@@ -60,6 +52,13 @@ from halo.trainers.loop.evaluation import split_rows_head, split_rows_mean
 from halo.trainers.metrics.stored_metrics import StoredMetricsMixin
 from halo.trainers.parallelism.pipeline_loss_adapter import PipelineLossAdapter
 from halo.trainers.preference.moved_pairs import move_pairs
+from halo.trainers.preference.pair_rows import (
+    flat_row_markers,
+    flatten_pairs,
+    log_flattening,
+    resolve_prompt_sharing,
+    takes_logits_to_keep,
+)
 from halo.trainers.preference.preference_rules import (
     find_flattening_refusal,
     reject_smpo_options,
@@ -193,11 +192,8 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         self._flattens_rows = self._resolve_flattening(model, args, data_collator)
         # padding_free: true is the plain flattened batch, also for models not verified for the rest.
         chose_flattening = args.padding_free is None and self._flattens_rows
-        self._shares_prompts = chose_flattening and self._resolve_prompt_sharing(model, args)
-        self._keeps_answer_logits = (
-            chose_flattening
-            and "logits_to_keep" in inspect.signature(base_transformers_model(model).forward).parameters
-        )
+        self._shares_prompts = chose_flattening and resolve_prompt_sharing("SMPO", model, args)
+        self._keeps_answer_logits = chose_flattening and takes_logits_to_keep(model)
         # Verified for full weights, with every expert on each rank or all ranks in one expert group. With one pair per
         # rank there is nothing to even out.
         self._moves_pairs = (
@@ -421,15 +417,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
                 keeps_packed_rows=False,
                 varlen_rows=True,
             )
-        # position_ids alone keep the padding-free row's documents apart in attention; these are the
-        # segment markers this family's conv / linear-attention mixers read on top. A flash backend takes the
-        # varlen set too, which every attention layer would otherwise derive from position_ids, each a host read.
-        markers = segment_markers_for(model.config)
-        self._segment_markers = SegmentMarkers(
-            seq_idx=markers.seq_idx,
-            cu_seq_lens=markers.cu_seq_lens
-            or is_flash_attn_implementation(effective_attn_implementation(model.config)),
-        )
+        self._segment_markers = flat_row_markers(model.config)
         return model
 
     def _resolve_flattening(self, model: nn.Module, args: SMPOConfig, data_collator: DataCollator | None) -> bool:
@@ -440,32 +428,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         refusal = find_flattening_refusal(
             model, args, self.parallelism_config, is_vlm=self.is_vlm, data_collator=data_collator
         )
-        if is_global_main_process():
-            logger.info(
-                "SMPO flattens each batch into one row without padding."
-                if refusal is None
-                else f"SMPO forwards padded batches: {refusal}"
-            )
-        return refusal is None
-
-    def _resolve_prompt_sharing(self, model: nn.Module, args: SMPOConfig) -> bool:
-        """Whether a pair's answers read one copy of their prompt: where tree attention is verified for the model."""
-        refusal = None
-        if any(is_sink_key(name) and param.requires_grad for name, param in model.named_parameters()):
-            refusal = "train_sinks is unverified under tree attention."
-        else:
-            try:
-                install_tree_attention(model, "gather")
-            except ValueError as exc:
-                refusal = exc
-            else:
-                warm_tree_attention_kernels(model, dtype=resolve_training_dtype(args), full_form="gather")
-        if is_global_main_process():
-            logger.info(
-                "SMPO forwards each pair's prompt once."
-                if refusal is None
-                else f"SMPO forwards each pair's prompt with both answers: {refusal}"
-            )
+        log_flattening("SMPO", refusal)
         return refusal is None
 
     def _prepare_dataset(
@@ -544,10 +507,8 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         num_chosen: int,
         prompt_mask: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
-        """The concat flattened to one row: each of its rows becomes one document whose ``position_ids`` restart at 0,
-        with the family's segment markers for mixers that read them. Under prompt sharing a rejected document starts at
-        its last prompt token and reads the rest in the chosen one."""
-        moved = plan = None
+        """The concat forwarded as one row (:func:`flatten_pairs`)."""
+        lengths = moved = None
         if self._shares_prompts:
             lengths = torch.stack([prompt_mask.sum(dim=1), *attention_mask.sum(dim=1).chunk(2)], dim=1)
             if self._moves_pairs and torch.is_grad_enabled():
@@ -556,43 +517,26 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
                 lengths = lengths.tolist()
             if moved is not None:
                 input_ids, labels, lengths = moved.input_ids, moved.labels, moved.lengths
-            window = resolve_tree_plan_options(self.model.config)["sliding_window"]
-            tokens, plan = share_pair_prompts(lengths, input_ids.size(1), sliding_window=window)
-            tokens, plan = send_to_device((tokens, plan), input_ids.device)
-            # These rows are flushed left, so a token's column is its position. The mask is of this rank's own rows, which
-            # are not the forwarded ones once pairs move.
-            position_ids = (tokens % input_ids.size(1)).unsqueeze(0)
-            forward_kwargs = {TREE_ATTENTION_KEY: plan}
-        else:
-            tokens = attention_mask.flatten().nonzero().squeeze(1)
-            # Counted off the mask: a caller's collator may leave pads between a prompt and its answer.
-            position_ids = (attention_mask.cumsum(dim=1) - 1).flatten()[tokens].unsqueeze(0)
-            forward_kwargs = segment_marker_kwargs(position_ids, self._segment_markers)
-        sequence = tokens // input_ids.size(1)
-        # A document's first token is not predicted from inside its document.
-        flat_labels = labels.flatten()[tokens].masked_fill(position_ids[0] == 0, LABEL_IGNORE_INDEX)
-        targets = next_token_targets(flat_labels.unsqueeze(0))[0]
-        flat_input_ids = input_ids.flatten()[tokens].unsqueeze(0)
-        if self._keeps_answer_logits:
-            # The output layer is a vocabulary wide per position, and only an answer token's prediction is read.
-            scoring = (targets != LABEL_IGNORE_INDEX).nonzero().squeeze(1)
-            targets, sequence, tokens = targets[scoring], sequence[scoring], tokens[scoring]
-            forward_kwargs["logits_to_keep"] = scoring
-
-        with expert_load_token_weights(None if plan is None else plan["leaf_count"]):
-            flat_logits = model(
-                input_ids=flat_input_ids,
-                position_ids=position_ids,
-                use_cache=False,
-                **forward_kwargs,
-            ).logits
+        row = flatten_pairs(
+            input_ids,
+            attention_mask,
+            labels,
+            lengths,
+            config=self.model.config,
+            markers=self._segment_markers,
+            scored_only=self._keeps_answer_logits,
+        )
+        targets, sequence = row.targets, row.sequence
+        with expert_load_token_weights(row.prompt_weights):
+            flat_logits = model(**row.forward_kwargs, use_cache=False).logits
 
         flat_mask = targets != LABEL_IGNORE_INDEX
         flat_logps = selective_logprobs(flat_logits, targets.masked_fill(~flat_mask, 0).unsqueeze(0))[0]
         flat_logps = flat_logps.masked_fill(~flat_mask, 0)
         if moved is not None:
-            column = tokens % input_ids.size(1)
-            flat_logits, flat_logps, flat_mask, sequence = moved.return_home(flat_logits, flat_logps, sequence, column)
+            flat_logits, flat_logps, flat_mask, sequence = moved.return_home(
+                flat_logits, flat_logps, sequence, row.column
+            )
         flat_nll = -flat_logps
 
         is_chosen = sequence < num_chosen
