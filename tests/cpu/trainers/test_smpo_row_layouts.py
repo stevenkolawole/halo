@@ -4,13 +4,14 @@ gradient, on a tiny GPT-OSS over FA4's call path with a plain-torch kernel. Eage
 
 import copy
 import logging
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
 import torch
+import torch.distributed as dist
 from datasets import Dataset
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast, TrainerCallback
@@ -21,9 +22,12 @@ from halo.configs.preference import SMPOConfig
 from halo.data.collators.smpo import DataCollatorForSMPO
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models.attention.gpt_oss_sinks import neutralized_sink_value
+from halo.trainers.preference import smpo as smpo_module
+from halo.trainers.preference.moved_pairs import plan_pairs
 from halo.trainers.preference.preference_rules import find_flattening_refusal
 from halo.trainers.preference.smpo import SMPOTrainer
 from scripts.benchmarks.reference.recording import batch_digest, count_batch, layout_digest
+from tests.common.gloo import run_gloo_ranks
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, TINY_MOE_FAMILIES, tiny_family_model
 from tests.common.trees import randomize_sinks, reference_varlen
 
@@ -34,6 +38,8 @@ WINDOW = 6
 # fp32 rounding of equal sums taken in another order; gradients relative to the largest entry of their own tensor.
 VALUE_TOL = 2e-6
 GRAD_TOL = 5e-5
+# The padded step's own margin is up to 3.9e-6 from its fp64 value on the pairs of ``SPREADS``.
+PADDED_VALUE_TOL = 4e-6
 # A median-sized floor on the untrained model's log-probs (about -ln VOCAB), so it binds on some rejected tokens only;
 # at the default -2.3 every rejected token is floored and the rejected side has no margin gradient.
 CLIPS = {
@@ -131,7 +137,7 @@ def _trainer(model, tmp_path, attn_implementation: str = FA4, data_collator=None
     )
 
 
-def _batch(trainer: SMPOTrainer, rows: range) -> dict[str, torch.Tensor]:
+def _batch(trainer: SMPOTrainer, rows: Iterable[int]) -> dict[str, torch.Tensor]:
     return trainer.data_collator([trainer.train_dataset[row] for row in rows])
 
 
@@ -145,12 +151,12 @@ def _step(trainer: SMPOTrainer, rows: range = range(4), batch: dict[str, torch.T
     return {"loss": loss.detach(), "pair_rewards": rewards, **metrics}, _gradients(trainer.model)
 
 
-def _assert_same_step(actual, expected) -> None:
+def _assert_same_step(actual, expected, value_tol: float = VALUE_TOL) -> None:
     (values, grads), (expected_values, expected_grads) = actual, expected
     assert values.keys() == expected_values.keys() and {"logps/chosen", "logps/rejected"} < values.keys()
     for name, value in expected_values.items():
         gap = (torch.as_tensor(values[name]) - torch.as_tensor(value)).abs().max().item()
-        assert gap <= VALUE_TOL * max(1.0, torch.as_tensor(value).abs().max().item()), (name, gap)
+        assert gap <= value_tol * max(1.0, torch.as_tensor(value).abs().max().item()), (name, gap)
     _assert_same_gradients(grads, expected_grads)
 
 
@@ -460,6 +466,224 @@ def test_rank_zero_logs_the_choice(tmp_path, caplog):
         _trainer(model, tmp_path, "eager")
     assert "flattens each batch" in caplog.text and "each pair's prompt once" in caplog.text
     assert "forwards padded batches: padding_free requires" in caplog.text
+
+
+# Pair lengths (prompt, chosen, rejected) per rank, before the EOS each answer gains. Every rank holds two pairs or more.
+SPREADS = {
+    "uneven": None,  # the pairs above
+    "one_long_pair": [(MAX_PROMPT, 19, 19), *[(2, 2, 2)] * 7],
+    "a_rank_moves_every_pair_away": [*[(2, 3, 2)] * 2, (MAX_PROMPT, 19, 19), (20, 19, 19), *[(4, 3, 5)] * 4],
+    "equal": [(6, 5, 7)] * 8,
+}
+
+
+def _spread(name: str) -> list[dict[str, str]]:
+    if SPREADS[name] is None:
+        return _pairs()
+    generator = torch.Generator().manual_seed(1)
+    sides = ("prompt", "chosen", "rejected")
+    pairs = [{side: _words(generator, n) for side, n in zip(sides, row, strict=True)} for row in SPREADS[name]]
+    return [{**pair, "prompt": pair["prompt"] + " "} for pair in pairs]
+
+
+def _rank_mean(grads: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """The gradients as the trainer averages them, names agreed with every rank."""
+    for grad in grads.values():
+        dist.all_reduce(grad)
+        grad /= dist.get_world_size()
+    return grads
+
+
+def _on_every_rank(check, *args) -> None:
+    """COLLECTIVE. Every rank raises what ``check`` raised on any, where a lone raise would leave its peers a closed
+    connection to report."""
+    failures: list[str | None] = [None] * dist.get_world_size()
+    try:
+        check(*args)
+        failure = None
+    except AssertionError as exc:
+        failure = str(exc) or "assertion failed"
+    dist.all_gather_object(failures, failure)
+    assert not any(failures), failures
+
+
+def _trainers(tmp_path, rank: int, **args) -> tuple[SMPOTrainer, SMPOTrainer]:
+    """The trainer as it runs, and the same with every pair forwarded at home. The wrap that averages gradients needs a
+    GPU mesh, so the callers average them."""
+    pytest.MonkeyPatch().setattr(SMPOTrainer, "_apply_dp_fsdp2", lambda *args, **kwargs: None)
+    model = _gpt_oss("neutralized")
+    moving, staying = (_trainer(model, f"{tmp_path}/{rank}{name}", **args) for name in ("moving", "staying"))
+    assert moving._moves_pairs
+    staying._moves_pairs = False
+    return moving, staying
+
+
+@reference_kernel()
+def _moved_step_rank(rank: int, tmp_path: str, per_rank: int) -> None:
+    rows = range(rank * per_rank, (rank + 1) * per_rank)
+    for clips in sorted(CLIPS):
+        moving, staying = _trainers(tmp_path, rank, per_device_train_batch_size=per_rank, **CLIPS[clips])
+        padded = _trainer(_gpt_oss("neutralized"), f"{tmp_path}/{rank}padded", "eager", **CLIPS[clips])
+        for spread in SPREADS:
+            dataset = moving._prepare_dataset(Dataset.from_list(_spread(spread)), _tokenizer(), moving.args, "train")
+            steps, seen = [], []
+            for trainer in (moving, staying, padded):
+                trainer.model.zero_grad(set_to_none=True)
+                trainer.train_dataset = dataset
+                hook = trainer.model.model.layers[0].mlp.register_forward_pre_hook(
+                    lambda _, args: seen.append(args[0].shape[:-1].numel())
+                )
+                values, grads = _step(trainer, rows)
+                hook.remove()
+                steps.append((values, _rank_mean(grads)))
+            _on_every_rank(_assert_same_step, steps[0], steps[1])
+            _on_every_rank(_assert_same_step, steps[0], steps[2], PADDED_VALUE_TOL)
+            forwarded = torch.tensor(seen[:2])
+            slowest, total = forwarded.clone(), forwarded.clone()
+            dist.all_reduce(slowest, op=dist.ReduceOp.MAX)
+            dist.all_reduce(total)
+            assert total[0] == total[1]
+            # On four ranks the longest of the uneven pairs alone is nearly the slowest rank's load.
+            stays = spread == "equal" or (spread == "uneven" and per_rank == 2)
+            assert slowest[0] == slowest[1] if stays else slowest[0] <= 0.95 * slowest[1], (spread, slowest)
+
+
+@pytest.mark.parametrize("ranks", [2, 4])
+def test_a_pair_forwarded_elsewhere_trains_as_at_home(tmp_path, ranks):
+    run_gloo_ranks(_moved_step_rank, ranks, str(tmp_path), 8 // ranks)
+
+
+class _AverageGradients(TrainerCallback):
+    def on_pre_optimizer_step(self, args, state, control, model=None, **kwargs):
+        _rank_mean({name: p.grad for name, p in model.named_parameters() if p.grad is not None})
+
+
+@reference_kernel()
+def _moved_training_rank(rank: int, tmp_path: str) -> None:
+    runs = []
+    args = {
+        "per_device_train_batch_size": 2,
+        "gradient_accumulation_steps": 2,
+        "max_steps": 2,
+        "learning_rate": 1e-2,
+        "optim": "sgd",
+        "max_grad_norm": 0.0,
+        "logging_steps": 1,
+        "save_strategy": "no",
+        "train_sampling_strategy": "sequential",
+        **CLIPS["partial_floor"],
+    }
+    moves, real = [], smpo_module.move_pairs
+    pytest.MonkeyPatch().setattr(smpo_module, "move_pairs", lambda *call: moves.append(real(*call)) or moves[-1])
+    for trainer in _trainers(tmp_path, rank, **args):
+        # Both micro-batches of a step leave one rank with the longer pairs.
+        trainer.train_dataset = trainer.train_dataset.select([2, 1, 0, 4, 5, 7, 3, 6])
+        trainer.add_callback(_AverageGradients())
+        trainer.add_callback(recorder := _StepGradients())
+        trainer.train()
+        logs = [entry for entry in trainer.state.log_history if "logps/chosen" in entry]
+        runs.append((recorder.steps, logs))
+    assert [moved is not None for _, moved in moves] == [True] * 4
+    (moved_grads, moved_logs), (home_grads, home_logs) = runs
+    assert len(moved_grads) == len(home_grads) == 2 and len(moved_logs) == len(home_logs)
+    for moved, home in zip(moved_grads, home_grads, strict=True):
+        _assert_same_gradients(moved, home)
+    for moved, home in zip(moved_logs, home_logs, strict=True):
+        assert moved.keys() == home.keys()
+        # Not ``grad_norm``: these runs log it before the callback has averaged the gradients.
+        for name in moved:
+            if name == "loss" or "/" in name:
+                assert moved[name] == pytest.approx(home[name], rel=1e-5, abs=1e-5), name
+
+
+def test_moved_pairs_accumulate_and_log_alike(tmp_path):
+    run_gloo_ranks(_moved_training_rank, 2, str(tmp_path))
+
+
+def _recorded(collective, name: str, calls: list[tuple]):
+    def call(*args, **kwargs):
+        calls.append((name, args[0].shape))
+        return collective(*args, **kwargs)
+
+    return call
+
+
+@reference_kernel()
+def _collectives_rank(rank: int, tmp_path: str) -> None:
+    """The ranks' collectives, forward and backward, and the batch the benchmark kit records."""
+    patch = pytest.MonkeyPatch()
+    moving, _ = _trainers(tmp_path, rank)
+    calls: list[tuple] = []
+    for name in ("all_reduce", "all_gather_into_tensor"):
+        patch.setattr(dist, name, _recorded(getattr(dist, name), name, calls))
+    expected = {
+        "uneven": ["all_gather_into_tensor"] * 2 + ["all_reduce"] * 2,
+        "equal": ["all_gather_into_tensor"],
+    }
+    for spread, names in expected.items():
+        dataset = moving._prepare_dataset(Dataset.from_list(_spread(spread)), _tokenizer(), moving.args, "train")
+        moving.train_dataset = dataset
+        batch = _batch(moving, range(rank * 4, rank * 4 + 4))
+        kept = {name: value.clone() for name, value in batch.items()}
+        calls.clear()
+        loss, _, _ = moving.get_batch_loss_metrics(moving.model, batch)
+        loss.backward()
+        assert [name for name, _ in calls] == names
+        everyone = [None] * dist.get_world_size()
+        dist.all_gather_object(everyone, list(calls))
+        assert everyone[0] == everyone[1]
+        for record in (batch_digest, layout_digest, count_batch):
+            assert record(batch) == record(kept)
+        calls.clear()
+        with torch.no_grad():
+            moving.get_batch_loss_metrics(moving.model, batch, train_eval="eval")
+        assert calls == []
+    # A rank whose last batch is short joins the planning, and nobody moves, though the other rank has the longest pairs.
+    moving.train_dataset = moving._prepare_dataset(Dataset.from_list(_pairs()), _tokenizer(), moving.args, "train")
+    calls.clear()
+    moving.get_batch_loss_metrics(moving.model, _batch(moving, [[2, 1, 5, 7], [6, 3, 0]][rank]))[0].backward()
+    assert [name for name, _ in calls] == ["all_gather_into_tensor"]
+
+
+def test_every_rank_makes_the_same_collective_calls(tmp_path):
+    run_gloo_ranks(_collectives_rank, 2, str(tmp_path))
+
+
+@reference_kernel()
+def _forwarded_rank(rank: int, tmp_path: str) -> None:
+    """What the model is given over all ranks, and the expert load the trainer logs from it."""
+    seen, loads = [], []
+    for trainer in _trainers(tmp_path, rank):
+        callback = MoEMetricsCallback(topk=trainer.model.config.num_experts_per_tok, enable_router_logits=True)
+        trainer.model.train()
+        callback.on_train_begin(trainer.args, trainer.state, trainer.control, model=trainer.model)
+        given = []
+        trainer.model.register_forward_pre_hook(
+            lambda _, args, kwargs, given=given: given.append(kwargs), with_kwargs=True
+        )
+        trainer.concatenated_forward(trainer.model, _batch(trainer, range(rank * 4, rank * 4 + 4)))
+        tokens = [tuple(pair) for pair in torch.cat([given[0]["input_ids"], given[0]["position_ids"]]).T.tolist()]
+        everyone = [None] * dist.get_world_size()
+        dist.all_gather_object(everyone, tokens)
+        seen.append(everyone)
+        loads.append(torch.stack(callback._counters))
+        dist.all_reduce(loads[-1])
+    moved, home = seen
+    assert moved != home
+    assert sorted(sum(moved, [])) == sorted(sum(home, []))
+    assert loads[0].any() and torch.equal(*loads)
+
+
+def test_a_moved_token_keeps_its_position_and_expert_load(tmp_path):
+    run_gloo_ranks(_forwarded_rank, 2, str(tmp_path))
+
+
+def test_the_plan_takes_the_longest_pairs_first():
+    assert plan_pairs([9, 8, 1, 1], 2) == [[0, 3], [1, 2]]
+    assert plan_pairs([9, 1, 8, 1], 2) is None
+    assert plan_pairs([9, 8, 1, 0], 2) is None
+    plan = plan_pairs([50, 1, 1, 1, 1, 1, 1, 1], 4)
+    assert plan is None or all(plan)
 
 
 if __name__ == "__main__":

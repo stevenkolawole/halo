@@ -189,14 +189,12 @@ def concatenate_pairs(batch: dict[str, torch.Tensor], pad_token_id: int, cp_size
 
 
 def share_pair_prompts(
-    prompt_mask: torch.Tensor, attention_mask: torch.Tensor, *, sliding_window: int | None
+    lengths: list[list[int]], width: int, *, sliding_window: int | None
 ) -> tuple[torch.Tensor, dict]:
-    """Which tokens of the ``concatenate_pairs`` rows to forward so each prompt runs once, as indices into the flattened
-    rows, and the attention plan of that row. A pair is its chosen row, then its rejected row from the last prompt token
+    """Which tokens of the ``concatenate_pairs`` rows, ``width`` wide, to forward so each prompt runs once, as indices
+    into the flattened rows, and the attention plan of that row, from each pair's prompt, chosen row and rejected row
+    length. A pair is its chosen row, then its rejected row from the last prompt token
     on, which predicts the first rejected token; the rejected part reads the rest of the prompt in the chosen row."""
-    width = attention_mask.size(1)
-    # One host read for the whole layout.
-    lengths = torch.stack([prompt_mask.sum(dim=1), *attention_mask.sum(dim=1).chunk(2)], dim=1).tolist()
     tokens, sequence_lengths, prefixes = [], [], []
     for pair, (prompt, chosen, rejected) in enumerate(lengths):
         shared = max(prompt - 1, 0)

@@ -18,6 +18,7 @@ from collections.abc import Callable
 from typing import Any, Literal
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 from accelerate.utils import send_to_device
 from datasets import Dataset, IterableDataset
@@ -52,12 +53,13 @@ from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import expert_load_token_weights
 from halo.models.segment_markers import SegmentMarkers, segment_marker_kwargs, segment_markers_for
-from halo.runtime.ranks import is_global_main_process
+from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.loop.evaluation import split_rows_head, split_rows_mean
 from halo.trainers.metrics.stored_metrics import StoredMetricsMixin
 from halo.trainers.parallelism.pipeline_loss_adapter import PipelineLossAdapter
+from halo.trainers.preference.moved_pairs import move_pairs
 from halo.trainers.preference.preference_rules import (
     find_flattening_refusal,
     reject_smpo_options,
@@ -195,6 +197,19 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
             and self._flattens_rows
             and "logits_to_keep" in inspect.signature(base_transformers_model(model).forward).parameters
         )
+        # Verified for full weights, with every expert on each rank or all ranks in one expert group. With one pair per
+        # rank there is nothing to even out.
+        self._moves_pairs = (
+            self._shares_prompts
+            and self._keeps_answer_logits
+            and is_multi_rank_run()
+            and args.per_device_train_batch_size > 1
+            and self.parallelism_config.ep_group_size in (1, dist.get_world_size())
+            and self.parallelism_config.expert_tp_size == 1
+            and not hasattr(model, "peft_config")
+        )
+        if self._moves_pairs and is_global_main_process():
+            logger.info("SMPO evens out pairs across ranks: a pair may be forwarded away from the rank that owns it.")
         reject_cp_packed_collator(data_collator, is_cp_mode=self.parallelism_config.is_cp_mode)
 
         if data_collator is None and self.is_vlm:
@@ -535,31 +550,43 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         """The concat flattened to one row: each of its rows becomes one document whose ``position_ids`` restart at 0,
         with the family's segment markers for mixers that read them. Under prompt sharing a rejected document starts at
         its last prompt token and reads the rest in the chosen one."""
+        moved = None
         if self._shares_prompts:
+            lengths = torch.stack([prompt_mask.sum(dim=1), *attention_mask.sum(dim=1).chunk(2)], dim=1)
+            if self._moves_pairs and torch.is_grad_enabled():
+                lengths, moved = move_pairs(input_ids, labels, lengths, self._train_batch_size)
+            else:
+                lengths = lengths.tolist()
+            if moved is not None:
+                input_ids, labels, lengths = moved.input_ids, moved.labels, moved.lengths
             window = resolve_tree_plan_options(self.model.config)["sliding_window"]
-            tokens, plan = share_pair_prompts(prompt_mask, attention_mask, sliding_window=window)
+            tokens, plan = share_pair_prompts(lengths, input_ids.size(1), sliding_window=window)
             tokens, plan = send_to_device((tokens, plan), input_ids.device)
         else:
             tokens, plan = attention_mask.flatten().nonzero().squeeze(1), None
         sequence = tokens // input_ids.size(1)
-        # Counted off the mask: a caller's collator may leave pads between a prompt and its answer.
-        position_ids = (attention_mask.cumsum(dim=1) - 1).flatten()[tokens].unsqueeze(0)
         if plan is None:
+            # Counted off the mask: a caller's collator may leave pads between a prompt and its answer.
+            position_ids = (attention_mask.cumsum(dim=1) - 1).flatten()[tokens].unsqueeze(0)
             forward_kwargs = segment_marker_kwargs(position_ids, self._segment_markers)
         else:
+            # Shared rows are flushed left, so a token's column is its position. The mask describes this rank's own rows,
+            # which are not the forwarded ones once pairs move.
+            position_ids = (tokens % input_ids.size(1)).unsqueeze(0)
             forward_kwargs = {TREE_ATTENTION_KEY: plan}
         # A document's first token is not predicted from inside its document.
         flat_labels = labels.flatten()[tokens].masked_fill(position_ids[0] == 0, LABEL_IGNORE_INDEX)
         targets = next_token_targets(flat_labels.unsqueeze(0))[0]
+        flat_input_ids = input_ids.flatten()[tokens].unsqueeze(0)
         if self._keeps_answer_logits:
             # The output layer is a vocabulary wide per position, and only an answer token's prediction is read.
             scoring = (targets != LABEL_IGNORE_INDEX).nonzero().squeeze(1)
-            targets, sequence = targets[scoring], sequence[scoring]
+            targets, sequence, tokens = targets[scoring], sequence[scoring], tokens[scoring]
             forward_kwargs["logits_to_keep"] = scoring
 
         with expert_load_token_weights(None if plan is None else plan["leaf_count"]):
             flat_logits = model(
-                input_ids=input_ids.flatten()[tokens].unsqueeze(0),
+                input_ids=flat_input_ids,
                 position_ids=position_ids,
                 use_cache=False,
                 **forward_kwargs,
@@ -568,6 +595,9 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         flat_mask = targets != LABEL_IGNORE_INDEX
         flat_logps = selective_logprobs(flat_logits, targets.masked_fill(~flat_mask, 0).unsqueeze(0))[0]
         flat_logps = flat_logps.masked_fill(~flat_mask, 0)
+        if moved is not None:
+            column = tokens % input_ids.size(1)
+            flat_logits, flat_logps, flat_mask, sequence = moved.return_home(flat_logits, flat_logps, sequence, column)
         flat_nll = -flat_logps
 
         is_chosen = sequence < num_chosen
