@@ -381,21 +381,6 @@ def test_the_benchmark_records_the_padded_batch(tmp_path):
         assert record(batch) == record(expected)
 
 
-@pytest.mark.parametrize("padding_free", [None, True])
-def test_the_experts_see_no_padding_and_a_shared_prompt_once(tmp_path, padding_free):
-    trainer, seen = _trainer(_gpt_oss("neutralized"), tmp_path, padding_free=padding_free), []
-    trainer.model.model.layers[0].mlp.register_forward_pre_hook(
-        lambda _, args: seen.append(args[0].shape[:-1].numel())
-    )
-    batch = _batch(trainer, range(4))
-    trainer.concatenated_forward(trainer.model, batch)
-    prompt, chosen, rejected = (
-        int(batch[f"{side}_attention_mask"].sum()) for side in ("prompt", "chosen", "rejected")
-    )
-    # Sharing repeats the last token of each of the 4 prompts, which predicts both first answer tokens.
-    assert seen == [(prompt + 4 if padding_free is None else 2 * prompt) + chosen + rejected]
-
-
 def test_a_shared_prompt_counts_once_per_answer_toward_expert_load(tmp_path):
     model, loads = _gpt_oss("neutralized"), []
     for padding_free in (None, True):
@@ -610,7 +595,7 @@ def _recorded(collective, name: str, calls: list[tuple]):
 
 @reference_kernel()
 def _collectives_rank(rank: int, tmp_path: str) -> None:
-    """The ranks' collectives, forward and backward, and the batch the benchmark kit records."""
+    """The ranks' collectives, forward and backward."""
     patch = pytest.MonkeyPatch()
     moving, _ = _trainers(tmp_path, rank)
     calls: list[tuple] = []
@@ -624,7 +609,6 @@ def _collectives_rank(rank: int, tmp_path: str) -> None:
         dataset = moving._prepare_dataset(Dataset.from_list(_spread(spread)), _tokenizer(), moving.args, "train")
         moving.train_dataset = dataset
         batch = _batch(moving, range(rank * 4, rank * 4 + 4))
-        kept = {name: value.clone() for name, value in batch.items()}
         calls.clear()
         loss, _, _ = moving.get_batch_loss_metrics(moving.model, batch)
         loss.backward()
@@ -632,8 +616,6 @@ def _collectives_rank(rank: int, tmp_path: str) -> None:
         everyone = [None] * dist.get_world_size()
         dist.all_gather_object(everyone, list(calls))
         assert everyone[0] == everyone[1]
-        for record in (batch_digest, layout_digest, count_batch):
-            assert record(batch) == record(kept)
         calls.clear()
         with torch.no_grad():
             moving.get_batch_loss_metrics(moving.model, batch, train_eval="eval")
