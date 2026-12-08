@@ -22,6 +22,7 @@ from halo.distributed.expert_parallel.moe_layer.expert_seats import (
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.optimizers.adamw_bf16 import AdamWBF16
+from halo.optimizers.muon import build_muon_optimizer
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from tests.common.ep_gloo import by_expert_id, use_gloo_dispatch
 from tests.common.gloo import run_gloo_ranks
@@ -380,9 +381,11 @@ def test_only_verified_setups_are_placed():
         assert find_placement_refusal([_refusal_layer(**change)]) is not None, change
 
 
-@pytest.mark.parametrize(
-    ("optimizer", "placed"), [(AdamWBF16, True), (torch.optim.AdamW, True), (torch.optim.SGD, False)]
-)
+def _muon(_, lr: float):
+    return build_muon_optimizer(torch.nn.Linear(4, 4, dtype=torch.bfloat16), lr=lr, ns_use_kernels=False)
+
+
+@pytest.mark.parametrize(("optimizer", "placed"), [(AdamWBF16, True), (torch.optim.AdamW, True), (_muon, False)])
 def test_only_optimizers_that_update_each_expert_by_itself_are_placed(optimizer, placed):
     layer = _refusal_layer()
     layer.num_experts = 8
