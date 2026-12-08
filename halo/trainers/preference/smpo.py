@@ -191,18 +191,17 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         )
         model = dist_kwargs.pop("model")
         self._flattens_rows = self._resolve_flattening(model, args, data_collator)
-        self._shares_prompts = self._resolve_prompt_sharing(model, args)
-        # padding_free: true also runs models whose forward is not known to take the argument.
+        # padding_free: true is the plain flattened batch, also for models not verified for the rest.
+        chose_flattening = args.padding_free is None and self._flattens_rows
+        self._shares_prompts = chose_flattening and self._resolve_prompt_sharing(model, args)
         self._keeps_answer_logits = (
-            args.padding_free is None
-            and self._flattens_rows
+            chose_flattening
             and "logits_to_keep" in inspect.signature(base_transformers_model(model).forward).parameters
         )
         # Verified for full weights, with every expert on each rank or all ranks in one expert group. With one pair per
         # rank there is nothing to even out.
         self._moves_pairs = (
             self._shares_prompts
-            and self._keeps_answer_logits
             and is_multi_rank_run()
             and args.per_device_train_batch_size > 1
             and self.parallelism_config.ep_group_size in (1, dist.get_world_size())
@@ -450,10 +449,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         return refusal is None
 
     def _resolve_prompt_sharing(self, model: nn.Module, args: SMPOConfig) -> bool:
-        """Whether a pair's answers read one copy of their prompt: on every batch the trainer chose to flatten, where
-        tree attention is verified for the model."""
-        if args.padding_free is not None or not self._flattens_rows:
-            return False
+        """Whether a pair's answers read one copy of their prompt: where tree attention is verified for the model."""
         refusal = None
         if any(is_sink_key(name) and param.requires_grad for name, param in model.named_parameters()):
             refusal = "train_sinks is unverified under tree attention."
@@ -551,7 +547,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         """The concat flattened to one row: each of its rows becomes one document whose ``position_ids`` restart at 0,
         with the family's segment markers for mixers that read them. Under prompt sharing a rejected document starts at
         its last prompt token and reads the rest in the chosen one."""
-        moved = None
+        moved = plan = None
         if self._shares_prompts:
             lengths = torch.stack([prompt_mask.sum(dim=1), *attention_mask.sum(dim=1).chunk(2)], dim=1)
             if self._moves_pairs and torch.is_grad_enabled():
@@ -563,18 +559,16 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
             window = resolve_tree_plan_options(self.model.config)["sliding_window"]
             tokens, plan = share_pair_prompts(lengths, input_ids.size(1), sliding_window=window)
             tokens, plan = send_to_device((tokens, plan), input_ids.device)
+            # These rows are flushed left, so a token's column is its position. The mask is of this rank's own rows, which
+            # are not the forwarded ones once pairs move.
+            position_ids = (tokens % input_ids.size(1)).unsqueeze(0)
+            forward_kwargs = {TREE_ATTENTION_KEY: plan}
         else:
-            tokens, plan = attention_mask.flatten().nonzero().squeeze(1), None
-        sequence = tokens // input_ids.size(1)
-        if plan is None:
+            tokens = attention_mask.flatten().nonzero().squeeze(1)
             # Counted off the mask: a caller's collator may leave pads between a prompt and its answer.
             position_ids = (attention_mask.cumsum(dim=1) - 1).flatten()[tokens].unsqueeze(0)
             forward_kwargs = segment_marker_kwargs(position_ids, self._segment_markers)
-        else:
-            # Shared rows are flushed left, so a token's column is its position. The mask describes this rank's own rows,
-            # which are not the forwarded ones once pairs move.
-            position_ids = (tokens % input_ids.size(1)).unsqueeze(0)
-            forward_kwargs = {TREE_ATTENTION_KEY: plan}
+        sequence = tokens // input_ids.size(1)
         # A document's first token is not predicted from inside its document.
         flat_labels = labels.flatten()[tokens].masked_fill(position_ids[0] == 0, LABEL_IGNORE_INDEX)
         targets = next_token_targets(flat_labels.unsqueeze(0))[0]
