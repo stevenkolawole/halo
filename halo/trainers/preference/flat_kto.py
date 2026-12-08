@@ -1,0 +1,201 @@
+"""KTO's policy and reference forwards over rows without padding, in training each on the rank with room. TRL's loss stays
+as it is: it gets rows cut to their answers, and the model it calls runs the flattened row in their place."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import NamedTuple
+
+import torch
+import torch.distributed as dist
+import torch.nn as nn
+import torch.nn.functional as F
+from trl.trainer.kto_trainer import DataCollatorForUnpairedPreference
+
+from halo.data.completion_spans import completion_labels
+from halo.models.attention.selection import effective_attn_implementation, is_flash_attn_implementation
+from halo.runtime.collectives import all_gather_cat
+from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
+from halo.trainers.preference.moved_pairs import plan_pairs
+from halo.trainers.preference.pair_rows import (
+    FlatRow,
+    flat_row_markers,
+    flatten_pairs,
+    log_flattening,
+    takes_logits_to_keep,
+)
+from halo.trainers.preference.preference_rules import find_flattening_refusal
+
+logger = logging.getLogger(__name__)
+
+# TRL's batch holds two sets of rows: the answers, and under the `kto` loss each prompt with another row's answer.
+_ANSWERS, _KL = "", "KL_"
+# A dense kernel's mask is the square of the joined row: 1 GiB of booleans at this length.
+_MAX_DENSE_ROW = 2**15
+
+
+class _CutRows(NamedTuple):
+    """One set of rows: what TRL reads (``input_ids``, ``completion_mask``), and the flattened row its model runs."""
+
+    input_ids: torch.Tensor
+    completion_mask: torch.Tensor
+    row: FlatRow
+    place: tuple[torch.Tensor, torch.Tensor]
+
+
+class FlatKTOMixin:
+    """Ahead of ``TRLPreferenceMixin``, whose fp32 log-probs then score the cut rows."""
+
+    _flattens_rows = False
+    _moves_rows = False
+
+    def _configure_distributed_modes(self) -> None:
+        refusal = self._find_flat_kto_refusal()
+        log_flattening("KTO", refusal)
+        self._flattens_rows = refusal is None
+        if self._flattens_rows:
+            self._segment_markers = flat_row_markers(self.model.config)
+            self._moves_rows = (
+                is_multi_rank_run() and self.parallelism_config.data_parallel_size == dist.get_world_size()
+            )
+            if self._moves_rows and is_global_main_process():
+                logger.info("KTO evens out rows across ranks: a row may train away from the rank that drew it.")
+        super()._configure_distributed_modes()
+
+    def _scored_models(self) -> list[nn.Module]:
+        return [self.model] if self.ref_model is None else [self.model, self.ref_model]
+
+    def _find_flat_kto_refusal(self) -> str | None:
+        if self.aux_loss_enabled:
+            return "the router aux loss is a mean over a rank's own rows."
+        if type(self.data_collator) is not DataCollatorForUnpairedPreference:
+            return f"{type(self.data_collator).__name__} may not build rows as TRL's text collator does."
+        for model in self._scored_models():
+            refusal = find_flattening_refusal(
+                model,
+                self.args,
+                self.parallelism_config,
+                is_vlm=self._is_vision_dataset,
+                data_collator=None,
+                allow_gated_delta_net=True,
+            )
+            if refusal is not None:
+                return refusal
+            if not takes_logits_to_keep(model):
+                return f"{type(model).__name__} computes logits at every position."
+            if not is_flash_attn_implementation(effective_attn_implementation(model.config)):
+                batch = max(self.args.per_device_train_batch_size, self.args.per_device_eval_batch_size)
+                if self.args.max_length is None or batch * self.args.max_length > _MAX_DENSE_ROW:
+                    return f"a dense attention mask over more than {_MAX_DENSE_ROW} joined tokens would not pay."
+        if len({model.config.model_type for model in self._scored_models()}) > 1:
+            return "the reference model is of another architecture than the policy."
+        return None
+
+    def compute_ref_log_probs(self, model, inputs):
+        if not self._flattens_rows:
+            return super().compute_ref_log_probs(model, inputs)
+        with self._flat_forwards(inputs) as answers:
+            return super().compute_ref_log_probs(model, answers)
+
+    def _compute_loss(self, model, inputs, return_outputs):
+        # A caller that asks for the outputs reads them beside the padded input_ids.
+        if not self._flattens_rows or return_outputs:
+            return super()._compute_loss(model, inputs, return_outputs)
+        if self._moves_rows and self.model.training:
+            inputs = move_kto_rows(inputs, self._train_batch_size)
+        with self._flat_forwards(inputs) as answers:
+            return super()._compute_loss(model, answers, return_outputs)
+
+    @contextmanager
+    def _flat_forwards(self, inputs: dict[str, torch.Tensor]) -> Iterator[dict[str, torch.Tensor]]:
+        """TRL's batch with each row cut to its answer and the token before it. While the block runs, the policy and the
+        reference take either set of rows and return its logits from the flattened row. The attention masks stay whole,
+        as TRL counts the trained tokens on them."""
+        prefixes = [prefix for prefix in (_ANSWERS, _KL) if f"{prefix}input_ids" in inputs]
+        cuts, answers, running = [], dict(inputs), []
+        for prefix in prefixes:
+            cuts.append(self._cut_rows(inputs, prefix, other_than=cuts[0].input_ids.size(1) if cuts else None))
+        for prefix, cut in zip(prefixes, cuts, strict=True):
+            answers |= {f"{prefix}input_ids": cut.input_ids, f"{prefix}completion_mask": cut.completion_mask}
+
+        def flatten(model, args, kwargs):
+            given = args[0] if args else kwargs["input_ids"]
+            # TRL and a wrapper may copy the batch, so the sets are told apart by their widths.
+            cut = next((cut for cut in cuts if cut.input_ids.shape == given.shape), None)
+            if cut is None:
+                raise RuntimeError(
+                    "TRL's KTO loss forwards rows other than its batch's. Re-audit FlatKTOMixin against it."
+                )
+            running.append(cut)
+            kept = {name: value for name, value in kwargs.items() if name not in ("input_ids", "attention_mask")}
+            return (), kept | cut.row.forward_kwargs
+
+        def restore(model, args, outputs):
+            cut, logits = running.pop(), outputs.logits
+            outputs.logits = logits.new_zeros(*cut.input_ids.shape, logits.size(-1)).index_put(cut.place, logits[0])
+            return outputs
+
+        hooks = []
+        for model in self._scored_models():
+            hooks += [
+                model.register_forward_pre_hook(flatten, with_kwargs=True),
+                model.register_forward_hook(restore),
+            ]
+        try:
+            yield answers
+        finally:
+            for hook in hooks:
+                hook.remove()
+
+    def _cut_rows(self, inputs: dict[str, torch.Tensor], prefix: str, other_than: int | None) -> _CutRows:
+        """``other_than`` is a width these rows must not have; they get one unscored column more instead."""
+        input_ids, attention_mask, completion_mask = (
+            inputs[f"{prefix}{name}"] for name in ("input_ids", "attention_mask", "completion_mask")
+        )
+        lengths = attention_mask.sum(dim=1)
+        starts = (lengths - completion_mask.sum(dim=1) - 1).clamp(min=0)
+        row = flatten_pairs(
+            input_ids,
+            attention_mask,
+            completion_labels(input_ids, completion_mask),
+            None,
+            config=self.model.config,
+            markers=self._segment_markers,
+            scored_only=True,
+        )
+        width = int((lengths - starts).max())
+        columns = starts.unsqueeze(1) + torch.arange(width + (width == other_than), device=starts.device)
+        inside, columns = columns < input_ids.size(1), columns.clamp(max=input_ids.size(1) - 1)
+        return _CutRows(
+            input_ids.gather(1, columns),
+            completion_mask.gather(1, columns) * inside,
+            row,
+            (row.sequence, row.column - starts[row.sequence]),
+        )
+
+
+def move_kto_rows(batch: dict[str, torch.Tensor], batch_size: int) -> dict[str, torch.Tensor]:
+    """COLLECTIVE over the default group. ``batch`` with the rows this rank trains in place of its own. Every rank keeps
+    its number of rows, so TRL's mean over a rank's rows, averaged over ranks, stays the mean over the step's rows. The
+    KL rows enter the loss through one mean over the step, so they are dealt apart from the answers. One host read."""
+    ranks, rows = dist.get_world_size(), batch["input_ids"].size(0)
+    prefixes = [prefix for prefix in (_ANSWERS, _KL) if f"{prefix}input_ids" in batch]
+    lengths = torch.stack([batch[f"{prefix}attention_mask"].sum(dim=1) for prefix in prefixes], dim=1)
+    everyone = all_gather_cat(F.pad(lengths, (0, 0, 0, batch_size - rows)), 0, None, ranks).tolist()
+    moved = dict(batch)
+    for prefix, costs in zip(prefixes, map(list, zip(*everyone, strict=True)), strict=True):
+        plan = plan_pairs(costs, ranks, equal_counts=True)
+        if plan is None:
+            continue
+        mine, width = plan[dist.get_rank()], max(costs)
+        index = torch.tensor(mine, device=lengths.device)
+        for name, value in batch.items():
+            if ("KL_" in name) != (prefix == _KL):
+                continue
+            if value.dim() == 2:
+                value = F.pad(value, (0, width - value.size(1)))
+            value = all_gather_cat(value.contiguous(), 0, None, ranks)[index]
+            moved[name] = value[:, : max(costs[row] for row in mine)] if value.dim() == 2 else value
+    return moved
