@@ -22,13 +22,19 @@ from halo.configs.preference import SMPOConfig
 from halo.data.collators.smpo import DataCollatorForSMPO
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models.attention.gpt_oss_sinks import neutralized_sink_value
+from halo.models.introspection.config_access import text_config
 from halo.trainers.preference import smpo as smpo_module
 from halo.trainers.preference.moved_pairs import plan_pairs
 from halo.trainers.preference.preference_rules import find_flattening_refusal
 from halo.trainers.preference.smpo import SMPOTrainer
 from scripts.benchmarks.reference.recording import batch_digest, count_batch, layout_digest
 from tests.common.gloo import run_gloo_ranks
-from tests.common.tiny_models import TINY_DENSE_FAMILIES, TINY_MOE_FAMILIES, tiny_family_model
+from tests.common.tiny_models import (
+    TINY_DENSE_FAMILIES,
+    TINY_MINISTRAL3_VLM_FAMILY,
+    TINY_MOE_FAMILIES,
+    tiny_family_model,
+)
 from tests.common.trees import randomize_sinks, reference_varlen
 
 FA4 = "flash_attention_4"
@@ -191,6 +197,27 @@ def test_a_batch_without_padding_trains_the_padded_step(tmp_path, clips, sinks):
 def test_the_other_families_that_share_train_the_padded_step(tmp_path, family):
     torch.manual_seed(1234)
     model = tiny_family_model({**TINY_DENSE_FAMILIES, **TINY_MOE_FAMILIES}[family])
+    shared, padded = (_trainer(model, tmp_path, padding_free=setting) for setting in (None, False))
+    assert shared._shares_prompts and not padded._flattens_rows
+    _assert_same_step(_step(shared), _step(padded))
+
+
+def query_scaling_model(name: str):
+    """A tiny tower with a llama-4 query scale that starts at its release's position, past every row here."""
+    torch.manual_seed(1234)
+    families = {"ministral3": (TINY_MINISTRAL3_VLM_FAMILY, 16384), "mistral4": (TINY_MOE_FAMILIES["mistral4"], 8192)}
+    family, start = families[name]
+    model = tiny_family_model(family, overrides={"vocab_size": VOCAB})
+    for module in model.modules():
+        rope = getattr(text_config(module.config), "rope_parameters", None) if hasattr(module, "config") else None
+        if rope and "llama_4_scaling_beta" in rope:
+            rope["original_max_position_embeddings"] = start
+    return model
+
+
+@pytest.mark.parametrize("name", ["ministral3", "mistral4"])
+def test_a_query_scale_that_starts_past_the_rows_trains_the_padded_step(tmp_path, name):
+    model = query_scaling_model(name)
     shared, padded = (_trainer(model, tmp_path, padding_free=setting) for setting in (None, False))
     assert shared._shares_prompts and not padded._flattens_rows
     _assert_same_step(_step(shared), _step(padded))
@@ -408,7 +435,10 @@ def test_a_shared_prompt_counts_once_per_answer_toward_expert_load(tmp_path):
         ({"model_type": "gpt_neo"}, "not measured"),
         ({"family": "lfm2_moe"}, "kept apart by kernels"),
         ({"remote": True}, "not measured"),
-        ({"row_positions": True}, "index in its row"),
+        ({"family": "deepseek_v4"}, "index in its row"),
+        ({"scale_start": 64, "max_length": 65}, "index in its row"),
+        ({"scale_start": 64, "max_length": None}, "index in its row"),
+        ({"scale_start": 64, "max_length": 64}, None),
         ({"balanced": True}, "counts padding tokens"),
         ({}, None),
     ],
@@ -420,15 +450,18 @@ def test_an_unverified_run_stays_padded(change, reason):
         model.__class__ = type("Remote", (type(model),), {"__module__": "transformers_modules.org.modeling"})
     model.config._attn_implementation = change.get("attn", FA4)
     model.config.model_type = change.get("model_type", model.config.model_type)
-    if change.get("row_positions"):
-        model.config.rope_parameters = {**model.config.rope_parameters, "llama_4_scaling_beta": 0.1}
+    if start := change.get("scale_start"):
+        scale = {"llama_4_scaling_beta": 0.1, "original_max_position_embeddings": start}
+        model.config.rope_parameters = {**model.config.rope_parameters, **scale}
     if change.get("balanced"):
         model.model.layers[0].balancing_biases = model.model.layers[0].expert_load_counter = None
     layout = SimpleNamespace(
         **{"cp_size": 1, "pp_size": 1, "tp_size": 1, **{k: v for k, v in change.items() if "p_size" in k}}
     )
     args = SimpleNamespace(
-        torch_compile=change.get("torch_compile", False), neftune_noise_alpha=change.get("neftune_noise_alpha")
+        torch_compile=change.get("torch_compile", False),
+        neftune_noise_alpha=change.get("neftune_noise_alpha"),
+        max_length=change.get("max_length", MAX_LENGTH),
     )
     refusal = find_flattening_refusal(
         model, args, layout, is_vlm=change.get("is_vlm", False), data_collator=change.get("data_collator")

@@ -30,6 +30,7 @@ from halo.models.introspection.config_access import text_config
 from tests.common.tiny_models import (
     TINY_DENSE_ATTENTION_FAMILIES,
     TINY_DENSE_FAMILY,
+    TINY_MINISTRAL3_VLM_FAMILY,
     TINY_MOE_FAMILIES,
     TINY_MUSE_GLIMMER_FAMILY,
     TINY_QWEN35_DENSE_FAMILY,
@@ -58,6 +59,8 @@ FAMILIES = {
     "laguna": (TINY_MOE_FAMILIES["laguna"], {"sliding_window": WINDOW}),
     "llama": (TINY_DENSE_ATTENTION_FAMILIES["llama"], {}),
     "mistral": (TINY_DENSE_ATTENTION_FAMILIES["mistral"], {"sliding_window": WINDOW}),
+    "mistral4": (TINY_MOE_FAMILIES["mistral4"], {"vocab_size": VOCAB}),
+    "ministral3": (TINY_MINISTRAL3_VLM_FAMILY, {}),
     "mixtral": (TINY_UNWRAPPED_MOE_FAMILY, {"sliding_window": WINDOW}),
     "muse_glimmer_text": (TINY_MUSE_GLIMMER_FAMILY, {"sliding_window": WINDOW}),
     "muse_spark_text": (TINY_MOE_FAMILIES["muse_spark"], {"sliding_window": WINDOW}),
