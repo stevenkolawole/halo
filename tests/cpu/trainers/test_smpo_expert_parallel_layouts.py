@@ -110,6 +110,15 @@ def _train_every_layout(rank: int, tmp_path: str) -> None:
         ]
         expected = layouts._step(whole, rows)
         shared, flat, padded = (layouts._step(trainer, rows) for trainer in split)
+        # The sharing trainer also forwards pairs for the other rank, so what every rank holds is compared averaged, as it
+        # trains. The exchange has already summed an expert's gradient.
+        assert split[0]._moves_pairs
+        for trainer, (_, grads) in zip(split, (shared, flat, padded), strict=True):
+            experts = {
+                f"{path}.{name}" for path, ep in named_ep_layers(trainer.model) for name, _ in ep.expert_named_params()
+            }
+            assert experts and experts <= grads.keys()
+            layouts._rank_mean({name: grad for name, grad in grads.items() if name not in experts})
         layouts._assert_same_step(shared, padded)
         layouts._assert_same_step(flat, padded)
 
