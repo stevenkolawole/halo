@@ -125,7 +125,7 @@ def dense_row_spans(
     return host_row_spans(table)
 
 
-def _completion_window(parts: Sequence[torch.Tensor], width: int) -> torch.Tensor:
+def completion_window(parts: Sequence[torch.Tensor], width: int) -> torch.Tensor:
     return torch.stack([F.pad(part, (0, 0) * (part.dim() - 1) + (0, width - part.size(0))) for part in parts])
 
 
@@ -271,14 +271,26 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         the first step. The gradients it leaves are dropped, and the expert loads it counted are reset so no bias
         update sees its tokens."""
         mask = torch.ones_like(input_ids)
+        self._warm_scoring_forward(
+            lambda model: self._warmup_logps(model, input_ids, mask, logits_to_keep, compute_entropy)
+        )
 
-        def score(model):
-            logps, _, _ = self._get_per_token_logps_and_entropies(
-                model, input_ids, mask, logits_to_keep, compute_entropy=compute_entropy
-            )
-            return logps
+    def _warmup_logps(self, model, input_ids, attention_mask, logits_to_keep, compute_entropy: bool) -> torch.Tensor:
+        """The log-probs :meth:`_warm_scoring_pass` runs backward from; a trainer with a scorer of its own overrides
+        it."""
+        logps, _, _ = self._get_per_token_logps_and_entropies(
+            model, input_ids, attention_mask, logits_to_keep, compute_entropy=compute_entropy
+        )
+        return logps
 
-        self._warm_scoring_forward(score)
+    def _warm_packed_row_kernels(self) -> None:
+        """COLLECTIVE. A two-document packed forward and backward, so the varlen attention and the delta-rule and conv
+        variants a packed call launches compile and load at construction (:meth:`_warm_scoring_pass`)."""
+        if not torch.cuda.is_available():
+            return
+        keep = 4
+        ids = torch.zeros(2, 2 * keep, dtype=torch.long, device=self.accelerator.device)
+        self._warm_scoring_pass(ids, keep, compute_entropy=False)
 
     @contextmanager
     def _reference_policy(self) -> Iterator[nn.Module]:
@@ -408,9 +420,9 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
             row_targets = torch.cat([row_ids[:width] for row_ids, width in zip(targets, widths, strict=True)])
             inputs = head.head_inputs(hidden)
             logps, entropies = head.logprobs(inputs, row_targets, self.temperature, compute_entropy)
-            all_logps.append(_completion_window(logps.split(widths), logits_to_keep))
+            all_logps.append(completion_window(logps.split(widths), logits_to_keep))
             all_entropies.append(
-                _completion_window(entropies.split(widths), logits_to_keep) if compute_entropy else None
+                completion_window(entropies.split(widths), logits_to_keep) if compute_entropy else None
             )
             if term is not None:
                 term_values.append(_completion_term_rows(term, head, inputs, rows, widths))
@@ -424,17 +436,27 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         picked the micro-batch). Each row's positions restart at 0, so it scores as it does alone."""
         if self._armed_completion_term is not None:
             raise RuntimeError("Packed micro-batches score no completion term for a loss that needs one.")
+        hidden, targets, widths = self._packed_completion_hidden(
+            unwrapped_model, input_ids, attention_mask, logits_to_keep
+        )
+        logps, entropies = head.logprobs(head.head_inputs(hidden), targets, self.temperature, compute_entropy)
+        return (
+            completion_window(logps.split(widths), logits_to_keep),
+            completion_window(entropies.split(widths), logits_to_keep) if compute_entropy else None,
+        )
+
+    def _packed_completion_hidden(
+        self, unwrapped_model, input_ids, attention_mask, logits_to_keep
+    ) -> tuple[torch.Tensor, torch.Tensor, list[int]]:
+        """``(hidden, targets, widths)`` of the rows' real completion tokens, row after row, from one flattened backbone
+        call. Each row's width is at least 1, so it stays autograd-connected."""
         spans, n_comps = self._row_spans_for(attention_mask, logits_to_keep)
         widths = [max(n_comp, 1) for n_comp in n_comps]
         rows = build_packed_rows(input_ids, spans, widths, segment_markers_for(unwrapped_model.config))
         hidden = self._packed_hidden_state(unwrapped_model, rows)
         completion_ids = self._scored_targets(input_ids[:, -logits_to_keep:], slice(None))
         targets = torch.cat([row_ids[:width] for row_ids, width in zip(completion_ids, widths, strict=True)])
-        logps, entropies = head.logprobs(head.head_inputs(hidden), targets, self.temperature, compute_entropy)
-        return (
-            _completion_window(logps.split(widths), logits_to_keep),
-            _completion_window(entropies.split(widths), logits_to_keep) if compute_entropy else None,
-        )
+        return hidden, targets, widths
 
     def _packed_hidden_state(self, unwrapped_model, rows):
         """Hidden states at the rows' scored positions, from one backbone call under one EP capacity scope."""
@@ -510,7 +532,7 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         """``[B, logits_to_keep, H]``: each row trimmed and forwarded alone, then right-padded into the completion
         window."""
         hidden, widths = self._dense_last_hidden_state(unwrapped_model, input_ids, attention_mask, logits_to_keep)
-        return _completion_window(hidden.split(widths), logits_to_keep)
+        return completion_window(hidden.split(widths), logits_to_keep)
 
     def _cp_chunked_logps_impl(self, unwrapped_model, input_ids, attention_mask, labels):
         if labels.shape != input_ids.shape:
