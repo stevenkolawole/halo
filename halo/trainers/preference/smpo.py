@@ -185,7 +185,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
             model=model,
         )
         model = dist_kwargs.pop("model")
-        self._flattens_rows = self._resolve_flattening(model, args)
+        self._flattens_rows = self._resolve_flattening(model, args, data_collator)
         self._shares_prompts = self._resolve_prompt_sharing(model, args)
         # padding_free: true also runs models whose forward is not known to take the argument.
         self._keeps_answer_logits = (
@@ -415,12 +415,14 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         )
         return model
 
-    def _resolve_flattening(self, model: nn.Module, args: SMPOConfig) -> bool:
+    def _resolve_flattening(self, model: nn.Module, args: SMPOConfig, data_collator: DataCollator | None) -> bool:
         """``padding_free`` as set; unset, whether this run is verified to train a flattened batch as it trains a padded
         one."""
         if args.padding_free is not None:
             return args.padding_free
-        refusal = find_flattening_refusal(model, args, self.parallelism_config, is_vlm=self.is_vlm)
+        refusal = find_flattening_refusal(
+            model, args, self.parallelism_config, is_vlm=self.is_vlm, data_collator=data_collator
+        )
         if is_global_main_process():
             logger.info(
                 "SMPO flattens each batch into one row without padding."
@@ -535,8 +537,9 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
             tokens, plan = send_to_device((tokens, plan), input_ids.device)
         else:
             tokens, plan = attention_mask.flatten().nonzero().squeeze(1), None
-        # The rows are flushed left, so a token's column is its position.
-        sequence, position_ids = tokens // input_ids.size(1), (tokens % input_ids.size(1)).unsqueeze(0)
+        sequence = tokens // input_ids.size(1)
+        # Counted off the mask: a caller's collator may leave pads between a prompt and its answer.
+        position_ids = (attention_mask.cumsum(dim=1) - 1).flatten()[tokens].unsqueeze(0)
         if plan is None:
             forward_kwargs = segment_marker_kwargs(position_ids, self._segment_markers)
         else:

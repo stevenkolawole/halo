@@ -59,6 +59,7 @@ A padded batch sends its padding through every layer. With `padding_free` unset,
 
 - VLM runs, and runs under CP, PP, TP, `torch_compile` or `neftune_noise_alpha`;
 - a remote-code model, and a family outside [Document isolation under packing](../../data/collators.md#document-isolation-under-packing), one with conv or linear-attention layers, one whose attention reads a token's index in its row, and one `padding_free: true` refuses;
+- a caller's own `data_collator`, which may not pad prompts on the left;
 - an attention backend other than FA2, FA3 or FA4;
 - a router under the bias update, whose load counts include padding tokens.
 

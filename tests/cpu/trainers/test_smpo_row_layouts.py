@@ -14,6 +14,7 @@ from transformers import PreTrainedTokenizerFast, TrainerCallback
 from transformers import modeling_flash_attention_utils as flash_utils
 
 from halo.configs.preference import SMPOConfig
+from halo.data.collators.smpo import DataCollatorForSMPO
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models.attention.gpt_oss_sinks import neutralized_sink_value
 from halo.trainers.preference.preference_rules import find_flattening_refusal
@@ -95,7 +96,7 @@ def kernel_calls(monkeypatch) -> list[dict]:
     return calls
 
 
-def _trainer(model, tmp_path, attn_implementation: str = FA4, **args) -> SMPOTrainer:
+def _trainer(model, tmp_path, attn_implementation: str = FA4, data_collator=None, **args) -> SMPOTrainer:
     """The trainer as the script builds it, on its own copy of ``model``."""
     model = copy.deepcopy(model)
     model.config._attn_implementation = attn_implementation
@@ -113,6 +114,7 @@ def _trainer(model, tmp_path, attn_implementation: str = FA4, **args) -> SMPOTra
     return SMPOTrainer(
         model=model,
         args=SMPOConfig(output_dir=str(tmp_path), **(defaults | args)),
+        data_collator=data_collator,
         processing_class=_tokenizer(),
         train_dataset=Dataset.from_list(_pairs()),
         parallelism_config=ParallelismConfig(),
@@ -128,8 +130,8 @@ def _gradients(model) -> dict[str, torch.Tensor]:
     return {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
 
 
-def _step(trainer: SMPOTrainer, rows: range = range(4)):
-    loss, metrics, rewards = trainer.get_batch_loss_metrics(trainer.model, _batch(trainer, rows))
+def _step(trainer: SMPOTrainer, rows: range = range(4), batch: dict[str, torch.Tensor] | None = None):
+    loss, metrics, rewards = trainer.get_batch_loss_metrics(trainer.model, batch or _batch(trainer, rows))
     loss.backward()
     return {"loss": loss.detach(), "pair_rewards": rewards, **metrics}, _gradients(trainer.model)
 
@@ -177,6 +179,25 @@ def test_the_other_families_that_share_train_the_padded_step(tmp_path, family):
     shared, padded = (_trainer(model, tmp_path, padding_free=setting) for setting in (None, False))
     assert shared._shares_prompts and not padded._flattens_rows
     _assert_same_step(_step(shared), _step(padded))
+
+
+class _RightPaddedPrompts(DataCollatorForSMPO):
+    def torch_call(self, examples):
+        batch = super().torch_call(examples)
+        mask = batch["prompt_attention_mask"]
+        for row, length in enumerate(mask.sum(dim=1).tolist()):
+            for name in ("prompt_input_ids", "prompt_attention_mask"):
+                batch[name][row] = batch[name][row].roll(length - mask.size(1))
+        return batch
+
+
+def test_another_collator_keeps_its_padded_batches(tmp_path):
+    """``padding_free: true`` scores the right-padded prompts as it scores left-padded ones."""
+    model, collator = _gpt_oss("neutralized"), _RightPaddedPrompts(pad_token_id=0)
+    assert not _trainer(model, tmp_path, data_collator=collator)._flattens_rows
+    right, left = (_trainer(model, tmp_path, data_collator=c, padding_free=True) for c in (collator, None))
+    assert not torch.equal(_batch(right, range(4))["prompt_input_ids"], _batch(left, range(4))["prompt_input_ids"])
+    _assert_same_step(_step(right), _step(left))
 
 
 def test_trainable_sinks_keep_both_copies_of_the_prompt(tmp_path):
@@ -355,6 +376,7 @@ def test_the_experts_see_no_padding_and_a_shared_prompt_once(tmp_path, padding_f
         ({"tp_size": 2}, "unverified"),
         ({"torch_compile": True}, "torch_compile"),
         ({"neftune_noise_alpha": 5.0}, "neftune_noise_alpha"),
+        ({"data_collator": _RightPaddedPrompts(pad_token_id=0)}, "pad prompts on the left"),
         ({"attn": "sdpa"}, "varlen attention kernel"),
         ({"attn": "eager"}, "varlen attention kernel"),
         ({"model_type": "gpt_neo"}, "not measured"),
@@ -382,7 +404,9 @@ def test_an_unverified_run_stays_padded(change, reason):
     args = SimpleNamespace(
         torch_compile=change.get("torch_compile", False), neftune_noise_alpha=change.get("neftune_noise_alpha")
     )
-    refusal = find_flattening_refusal(model, args, layout, is_vlm=change.get("is_vlm", False))
+    refusal = find_flattening_refusal(
+        model, args, layout, is_vlm=change.get("is_vlm", False), data_collator=change.get("data_collator")
+    )
     assert refusal is None if reason is None else reason in refusal
 
 

@@ -4,6 +4,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from halo.data.collators.collator_rules import reject_multi_document_rows
+from halo.data.collators.smpo import DataCollatorForSMPO
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models.attention.selection import effective_attn_implementation
 from halo.models.introspection.model_classes import remote_code_model_class
@@ -32,7 +33,9 @@ def reject_smpo_options(args, parallelism_config: ParallelismConfig | None) -> N
         )
 
 
-def find_flattening_refusal(model, args, parallelism_config: ParallelismConfig, *, is_vlm: bool) -> str | None:
+def find_flattening_refusal(
+    model, args, parallelism_config: ParallelismConfig, *, is_vlm: bool, data_collator
+) -> str | None:
     """Why a run with ``padding_free`` unset keeps its padded batches. Reads config and module types only, so every rank
     reaches the same verdict."""
     config = model.config
@@ -40,6 +43,8 @@ def find_flattening_refusal(model, args, parallelism_config: ParallelismConfig, 
         return "image placeholders must stay aligned with their patches."
     if max(parallelism_config.cp_size, parallelism_config.pp_size, parallelism_config.tp_size) > 1:
         return "context and pipeline parallelism need fixed-length rows, and tensor parallelism is unverified."
+    if data_collator is not None and type(data_collator) is not DataCollatorForSMPO:
+        return f"{type(data_collator).__name__} may not pad prompts on the left, as DataCollatorForSMPO does."
     if args.torch_compile:
         return "torch_compile is unverified on rows whose length changes every step."
     if args.neftune_noise_alpha is not None:
