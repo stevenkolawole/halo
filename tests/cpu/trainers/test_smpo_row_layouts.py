@@ -187,7 +187,7 @@ def test_a_batch_without_padding_trains_the_padded_step(tmp_path, clips, sinks):
             _assert_same_step(step, on_eager)
 
 
-@pytest.mark.parametrize("family", ["qwen3", "qwen3_moe"])
+@pytest.mark.parametrize("family", ["qwen3", "qwen3_moe", "glm4_moe_lite", "laguna", "muse_glimmer"])
 def test_the_other_families_that_share_train_the_padded_step(tmp_path, family):
     torch.manual_seed(1234)
     model = tiny_family_model({**TINY_DENSE_FAMILIES, **TINY_MOE_FAMILIES}[family])
@@ -437,7 +437,7 @@ def test_an_unverified_run_stays_padded(change, reason):
 
 
 def test_a_family_without_tree_attention_flattens_and_repeats_the_prompt(tmp_path, caplog):
-    model = tiny_family_model(TINY_MOE_FAMILIES["glm4_moe_lite"])
+    model = tiny_family_model(TINY_MOE_FAMILIES["gemma4_text"])
     with caplog.at_level(logging.INFO, logger="halo.trainers.preference.pair_rows"):
         trainer = _trainer(model, tmp_path)
     assert (trainer._flattens_rows, trainer._shares_prompts) == (True, False)

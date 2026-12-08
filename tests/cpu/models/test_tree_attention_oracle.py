@@ -26,10 +26,15 @@ from halo.models.attention.tree import (
     resolve_tree_plan_options,
 )
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY, build_node_table, build_tree_attention_plan
+from halo.models.introspection.config_access import text_config
 from tests.common.tiny_models import (
+    TINY_DENSE_ATTENTION_FAMILIES,
     TINY_DENSE_FAMILY,
     TINY_MOE_FAMILIES,
+    TINY_MUSE_GLIMMER_FAMILY,
     TINY_QWEN35_DENSE_FAMILY,
+    TINY_SLIDING_DENSE_FAMILIES,
+    TINY_UNWRAPPED_MOE_FAMILY,
     tiny_family_model,
 )
 from tests.common.trees import (
@@ -47,6 +52,17 @@ VOCAB = 1024
 # GPT-OSS gets a window that crosses node boundaries; the Qwen3.5 pair one period of its layer pattern (three
 # GatedDeltaNet layers, one attention layer).
 FAMILIES = {
+    "cohere2": (TINY_SLIDING_DENSE_FAMILIES["cohere2"], {"sliding_window": WINDOW, "vocab_size": VOCAB}),
+    "cohere2_moe": (TINY_MOE_FAMILIES["cohere2_moe"], {"sliding_window": WINDOW}),
+    "glm4_moe_lite": (TINY_MOE_FAMILIES["glm4_moe_lite"], {}),
+    "laguna": (TINY_MOE_FAMILIES["laguna"], {"sliding_window": WINDOW}),
+    "llama": (TINY_DENSE_ATTENTION_FAMILIES["llama"], {}),
+    "mistral": (TINY_DENSE_ATTENTION_FAMILIES["mistral"], {"sliding_window": None}),
+    "mixtral": (TINY_UNWRAPPED_MOE_FAMILY, {}),
+    "muse_glimmer_text": (TINY_MUSE_GLIMMER_FAMILY, {"sliding_window": WINDOW}),
+    "muse_spark_text": (TINY_MOE_FAMILIES["muse_spark"], {"sliding_window": WINDOW}),
+    "olmo3": (TINY_SLIDING_DENSE_FAMILIES["olmo3"], {"sliding_window": WINDOW, "vocab_size": VOCAB}),
+    "qwen2": (TINY_DENSE_ATTENTION_FAMILIES["qwen2"], {}),
     "gpt_oss": (TINY_MOE_FAMILIES["gpt_oss"], {"sliding_window": WINDOW, "num_hidden_layers": 4}),
     "qwen3": (TINY_DENSE_FAMILY, {"num_hidden_layers": 3}),
     "qwen3_moe": (TINY_MOE_FAMILIES["qwen3_moe"], {"num_hidden_layers": 3}),
@@ -106,13 +122,13 @@ def model(request):
     torch.manual_seed(0)
     family, overrides = FAMILIES[request.param]
     model = tiny_family_model(family, overrides=overrides).eval()
-    assert model.config.model_type == request.param
+    assert text_config(model.config).model_type == request.param
     randomize_sinks(model)
     return model
 
 
 def _window(model) -> int | None:
-    return getattr(model.config, "sliding_window", None)
+    return getattr(text_config(model.config), "sliding_window", None)
 
 
 def _oracle_masks(model, columns) -> dict[str, torch.Tensor] | torch.Tensor:
@@ -149,7 +165,7 @@ def _install_reference_flash_kernel(monkeypatch, calls: list[dict]) -> None:
 
 
 def _install(model, monkeypatch, form: str) -> TreeFamily:
-    family = TREE_FAMILIES[model.config.model_type]
+    family = TREE_FAMILIES[text_config(model.config).model_type]
     replaced = ["ALL_ATTENTION_FUNCTIONS"]
     if family.stateful is not None:
         replaced += [family.stateful.conv, family.stateful.recurrence]

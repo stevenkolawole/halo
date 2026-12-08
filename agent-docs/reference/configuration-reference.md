@@ -611,7 +611,7 @@ Base shared by all training scripts, mixing in `TorchProfilerArguments` (`enable
 | `system_prompt` | `str \| None` | `None` | System prompt if none in dialogue. |
 | `train_on_completions_only` | `bool` | `True` | Train only on assistant completions, masking prompt tokens. |
 | `train_on_last_assistant_only` | `bool` | `False` | Train only on the last assistant message. Requires `train_on_completions_only=True`. |
-| `tree_packing` | `bool` | `False` | Pack rows that share a prefix as trees: the prefix is stored once and each row's remainder attends it and itself only. Needs `packing` and `tree_share_markers`; GPT-OSS, Qwen3 and Qwen3.5/3.6 on FA4 or FA2, GLM-5 Next on SDPA. See [Tree Packing](../optimization/tree-packing.md). |
+| `tree_packing` | `bool` | `False` | Pack rows that share a prefix as trees: the prefix is stored once and each row's remainder attends it and itself only. Needs `packing` and `tree_share_markers`; verified families on FA4 or FA2, GLM-5 Next on SDPA. See [Tree Packing](../optimization/tree-packing.md). |
 | `tree_share_markers` | `list[str]` | `[]` | Tree packing: rows whose message before the final turn is identical up to and including one of these strings are examined together for a shared prefix. |
 | `tree_share_requires` | `str \| None` | `None` | Tree packing: a row is shared only if this text occurs before its marker. |
 | `tree_full_attention` | `"split" \| "gather" \| None` | `None` | Tree packing, full-attention layers: `split` (FA4, except its head_dim-256 kernel) or `gather` (FA4 or FA2). Unset takes `split` where the model's backend runs it, else `gather`. Refused on GLM-5 Next, whose sparse-attention layers attend in their own forward. |
