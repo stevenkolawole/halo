@@ -35,7 +35,7 @@ from transformers.models.step3p7.modeling_step3p7 import Step3p7TextModel
 from halo.distributed.context_parallel import ulysses_attention
 from halo.distributed.context_parallel.ulysses_attention import UlyssesAttention
 from halo.distributed.context_parallel.ulysses_model import apply_ulysses_attention
-from halo.models.attention import sdpa_flex_sliding
+from halo.models.attention import sdpa_flex_sliding, tree
 from halo.models.attention.backend_setup import FA4_BWD_PACK_GQA_ENV, WARMUP_MIN_SEQ_LEN, warm_fa4_kernels
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, apply_sinks_policy
 from halo.models.attention.layout import AttentionCall, attention_calls, non_causal_attention_calls
@@ -44,6 +44,8 @@ from halo.models.attention.sdpa_flex_sliding import (
     register_flex_sliding_attention,
     warm_flex_sliding_kernels,
 )
+from halo.models.attention.tree import install_tree_attention, resolve_tree_plan_options, warm_tree_kernels
+from halo.models.attention.tree_plan import TREE_ATTENTION_KEY, build_prefix_attention_plan
 from tests.common.attention_stubs import PACKED_ROWS, CompileCountingCute, install_compile_counting_cute
 from tests.common.flex_sliding import FLEX_ROWS, flex_layers, flex_sliding_on_cpu, no_device_check, train_row
 from tests.common.models import (
@@ -313,6 +315,29 @@ def test_every_flash_model_compiles_nothing_on_rows_of_one_tile(cute, name):
     warmed, dispatched = _warm_then_run_rows(cute, name, rows=([100], [60, 40]))
     assert any(key.single_block for key in dispatched), "no single-block backward reached the flash kernel"
     assert dispatched <= warmed, f"compiled mid-run: {sorted(dispatched - warmed, key=str)}"
+
+
+@pytest.mark.parametrize("name", ["gpt_oss", "qwen3"])
+def test_short_sequences_behind_a_prefix_compile_nothing(cute, name):
+    """A batch of sequences that each fit one tile, where one reads a gathered prefix longer than that."""
+    torch.manual_seed(0)
+    model = tiny_family_model({**TINY_DENSE_FAMILIES, **TINY_MOE_FAMILIES}[name])
+    if name == "gpt_oss":
+        apply_sinks_policy(model, model.config, policy=SinksPolicy.NEUTRALIZED, attn_implementation=FA4)
+    model = _on_fa4(model)
+    install_tree_attention(model, "gather")
+    warm_fa4_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+    with mock.patch.object(tree, "warm_fa4_kernels", partial(warm_fa4_kernels, device=torch.device("cpu"))):
+        warm_tree_kernels(model, dtype=torch.bfloat16, full_form="gather")
+    warmed = set(cute.compiled)
+    cute.calls.clear()
+    window = resolve_tree_plan_options(model.config)["sliding_window"]
+    plan = build_prefix_attention_plan([100, 90], [(0, 0), (0, 60)], sliding_window=window)
+    positions = torch.cat([torch.arange(100), torch.arange(60, 150)]).unsqueeze(0)
+    ids = torch.randint(3, 64, (1, 190))
+    model(input_ids=ids, position_ids=positions, use_cache=False, **{TREE_ATTENTION_KEY: plan})[0].sum().backward()
+    assert any(key.single_block and not key.single_key_block for key in cute.calls), "no call had the new shape"
+    assert set(cute.calls) <= warmed, sorted(set(cute.calls) - warmed, key=str)
 
 
 def test_a_reentrant_checkpoint_compiles_nothing_on_its_first_step(cute):

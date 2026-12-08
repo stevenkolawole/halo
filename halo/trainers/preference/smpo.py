@@ -41,8 +41,9 @@ from halo.data.turn_markers import resolve_eos_token_ids
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, next_token_logprobs, next_token_targets, selective_logprobs
+from halo.model_loading.dtype import resolve_training_dtype
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
-from halo.model_loading.parallel.whole_model import resolve_trainer_model
+from halo.model_loading.parallel.whole_model import resolve_trainer_model, warm_tree_attention_kernels
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.gpt_oss_sinks import is_sink_key
 from halo.models.attention.selection import effective_attn_implementation, is_flash_attn_implementation
@@ -445,6 +446,8 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
                 install_tree_attention(model, "gather")
             except ValueError as exc:
                 refusal = exc
+            else:
+                warm_tree_attention_kernels(model, dtype=resolve_training_dtype(args), full_form="gather")
         if is_global_main_process():
             logger.info(
                 "SMPO forwards each pair's prompt once."
