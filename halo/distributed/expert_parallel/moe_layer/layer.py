@@ -17,7 +17,6 @@ from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPDispatcher
 from halo.distributed.expert_parallel.moe_layer.balancing_bias import EPBalancingBiasMixin
 from halo.distributed.expert_parallel.moe_layer.compute import EPExpertComputeMixin
 from halo.distributed.expert_parallel.moe_layer.expert_lora import EPExpertLoraMixin
-from halo.distributed.expert_parallel.moe_layer.expert_seats import ExpertSeats
 from halo.distributed.expert_parallel.moe_layer.gather import EPGatherMixin
 from halo.distributed.expert_parallel.moe_layer.grad_sync import EPGradSyncMixin
 from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
@@ -58,9 +57,6 @@ class EPMoELayerBase(
 
     # Whether the run may reseat this family's experts by load (``expert_seats``).
     SUPPORTS_EXPERT_PLACEMENT: ClassVar[bool] = False
-
-    # Where each expert sits, None where the experts never leave the rank their id gives them.
-    expert_seats: ExpertSeats | None = None
 
     # The family's checkpoint name, which becomes the export key in ``replicated_named_params``; resolved per instance
     # from ``FAMILY.shared_expert_attrs`` for a family that declares one.

@@ -59,7 +59,8 @@ class EPGatherMixin:
     expert_tp_group: object
     expert_lora_scaling: float
     has_expert_lora: bool
-    expert_seats: ExpertSeats | None
+    # Where each expert sits, None where the experts never leave the rank their id gives them.
+    expert_seats: ExpertSeats | None = None
     _expert_lora_attrs: frozenset[str]
     _base_expert_named_params: Callable[[], list]
     expert_named_params: Callable[[], list]
