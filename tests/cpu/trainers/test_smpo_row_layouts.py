@@ -13,6 +13,7 @@ from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast, TrainerCallback
 from transformers import modeling_flash_attention_utils as flash_utils
 
+from halo.callbacks.moe_metrics import MoEMetricsCallback
 from halo.configs.preference import SMPOConfig
 from halo.data.collators.smpo import DataCollatorForSMPO
 from halo.distributed.parallelism_config import ParallelismConfig
@@ -379,6 +380,18 @@ def test_the_experts_see_no_padding_and_a_shared_prompt_once(tmp_path, padding_f
     )
     # Sharing repeats the last token of each of the 4 prompts, which predicts both first answer tokens.
     assert seen == [(prompt + 4 if padding_free is None else 2 * prompt) + chosen + rejected]
+
+
+def test_a_shared_prompt_counts_once_per_answer_toward_expert_load(tmp_path):
+    model, loads = _gpt_oss("neutralized"), []
+    for padding_free in (None, True):
+        trainer = _trainer(model, tmp_path, padding_free=padding_free)
+        callback = MoEMetricsCallback(topk=model.config.num_experts_per_tok, enable_router_logits=True)
+        trainer.model.train()
+        callback.on_train_begin(trainer.args, trainer.state, trainer.control, model=trainer.model)
+        trainer.concatenated_forward(trainer.model, _batch(trainer, range(4)))
+        loads.append(torch.stack(callback._counters))
+    assert loads[0].any() and torch.equal(*loads)
 
 
 @pytest.mark.parametrize(

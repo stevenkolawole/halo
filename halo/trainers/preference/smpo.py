@@ -49,6 +49,7 @@ from halo.models.attention.selection import effective_attn_implementation, is_fl
 from halo.models.attention.tree import install_tree_attention, resolve_tree_plan_options
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.models.introspection.unwrapping import base_transformers_model
+from halo.models.moe.balancing import expert_load_token_weights
 from halo.models.segment_markers import SegmentMarkers, segment_marker_kwargs, segment_markers_for
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator
@@ -553,12 +554,13 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
             targets, sequence = targets[scoring], sequence[scoring]
             forward_kwargs["logits_to_keep"] = scoring
 
-        flat_logits = model(
-            input_ids=input_ids.flatten()[tokens].unsqueeze(0),
-            position_ids=position_ids,
-            use_cache=False,
-            **forward_kwargs,
-        ).logits
+        with expert_load_token_weights(None if plan is None else plan["leaf_count"]):
+            flat_logits = model(
+                input_ids=input_ids.flatten()[tokens].unsqueeze(0),
+                position_ids=position_ids,
+                use_cache=False,
+                **forward_kwargs,
+            ).logits
 
         flat_mask = targets != LABEL_IGNORE_INDEX
         flat_logps = selective_logprobs(flat_logits, targets.masked_fill(~flat_mask, 0).unsqueeze(0))[0]

@@ -110,12 +110,17 @@ def build_prefix_attention_plan(
     lengths: list[int], prefixes: list[tuple[int, int]], *, sliding_window: int | None
 ) -> dict:
     """For a row of sequences ``lengths`` long, where sequence ``i`` continues the earlier tokens ``prefixes[i]`` names
-    as ``(start, length)``. One attention call per layer, as on a row of separate sequences."""
+    as ``(start, length)``. One attention call per layer, as on a row of separate sequences. ``leaf_count`` as in
+    :func:`build_tree_attention_plan`."""
     runs = [(sum(lengths[:i]), length) for i, length in enumerate(lengths)]
     ancestors = [[prefix] for prefix in prefixes]
+    leaf_count = torch.ones(sum(lengths), dtype=torch.int64)
+    for start, length in prefixes:
+        leaf_count[start : start + length] += 1
     plan = {
         "cu_seqlens_q": torch.tensor([0, *np.cumsum(lengths)], dtype=torch.int32),
         "max_seqlen_q": max(lengths),
+        "leaf_count": leaf_count,
         "full": _behind_tail(ancestors, runs, None),
     }
     if sliding_window is not None:
