@@ -12,6 +12,7 @@
 """SMPO: reference-free margin loss plus an optional SFT term. EP/CP/TP and PP (:class:`SMPOPipelineLoss`). ``is_vlm``
 takes raw message rows plus ``images``, processed in the collator, and excludes ``padding_free``, CP and PP."""
 
+import inspect
 import logging
 from collections.abc import Callable
 from typing import Any, Literal
@@ -46,6 +47,7 @@ from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.selection import effective_attn_implementation, is_flash_attn_implementation
 from halo.models.attention.tree import install_tree_attention, resolve_tree_plan_options
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
+from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.segment_markers import SegmentMarkers, segment_marker_kwargs, segment_markers_for
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator
@@ -184,6 +186,12 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         model = dist_kwargs.pop("model")
         self._flattens_rows = self._resolve_flattening(model, args)
         self._shares_prompts = self._resolve_prompt_sharing(model, args)
+        # padding_free: true also runs models whose forward is not known to take the argument.
+        self._keeps_answer_logits = (
+            args.padding_free is None
+            and self._flattens_rows
+            and "logits_to_keep" in inspect.signature(base_transformers_model(model).forward).parameters
+        )
         reject_cp_packed_collator(data_collator, is_cp_mode=self.parallelism_config.is_cp_mode)
 
         if data_collator is None and self.is_vlm:
@@ -528,18 +536,23 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         # The rows are flushed left, so a token's column is its position.
         sequence, position_ids = tokens // input_ids.size(1), (tokens % input_ids.size(1)).unsqueeze(0)
         if plan is None:
-            attention_kwargs = segment_marker_kwargs(position_ids, self._segment_markers)
+            forward_kwargs = segment_marker_kwargs(position_ids, self._segment_markers)
         else:
-            attention_kwargs = {TREE_ATTENTION_KEY: plan}
+            forward_kwargs = {TREE_ATTENTION_KEY: plan}
         # A document's first token is not predicted from inside its document.
         flat_labels = labels.flatten()[tokens].masked_fill(position_ids[0] == 0, LABEL_IGNORE_INDEX)
         targets = next_token_targets(flat_labels.unsqueeze(0))[0]
+        if self._keeps_answer_logits:
+            # The output layer is a vocabulary wide per position, and only an answer token's prediction is read.
+            scoring = (targets != LABEL_IGNORE_INDEX).nonzero().squeeze(1)
+            targets, sequence = targets[scoring], sequence[scoring]
+            forward_kwargs["logits_to_keep"] = scoring
 
         flat_logits = model(
             input_ids=input_ids.flatten()[tokens].unsqueeze(0),
             position_ids=position_ids,
             use_cache=False,
-            **attention_kwargs,
+            **forward_kwargs,
         ).logits
 
         flat_mask = targets != LABEL_IGNORE_INDEX

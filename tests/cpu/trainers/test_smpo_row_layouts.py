@@ -184,6 +184,23 @@ def test_each_answer_scores_as_its_row_run_alone(tmp_path):
             assert out[f"{side}_logps"][pair].item() == pytest.approx(expected.item(), abs=1e-5), (pair, side)
 
 
+@pytest.mark.parametrize("padding_free", [None, True])
+def test_the_output_layer_sees_the_answer_predictions_only(tmp_path, padding_free):
+    trainer, seen = _trainer(_gpt_oss("neutralized"), tmp_path, padding_free=padding_free), []
+    trainer.model.lm_head.register_forward_pre_hook(lambda _, args: seen.append(args[0].shape[1]))
+    batch = _batch(trainer, range(4))
+    trainer.concatenated_forward(trainer.model, batch)
+    answers = int(batch["chosen_attention_mask"].sum() + batch["rejected_attention_mask"].sum())
+    prompts = int(batch["prompt_attention_mask"].sum())
+    assert seen == [answers if padding_free is None else 2 * prompts + answers]
+
+
+def test_a_batch_of_filler_pairs_scores_nothing(tmp_path):
+    trainer = _trainer(_gpt_oss("neutralized"), tmp_path)
+    out = trainer.concatenated_forward(trainer.model, _batch(trainer, range(4)), real_pairs=0)
+    assert all(not value.any() for value in out.values())
+
+
 def test_gradient_checkpointing_trains_the_shared_step(tmp_path):
     model = _gpt_oss("neutralized")
     plain = _trainer(model, tmp_path)
