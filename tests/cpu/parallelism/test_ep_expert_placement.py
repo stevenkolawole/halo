@@ -392,5 +392,22 @@ def test_only_verified_setups_are_placed():
         assert find_placement_refusal([_refusal_layer(**change)]) is not None, change
 
 
+@pytest.mark.parametrize(
+    ("optimizer", "placed"), [(AdamWBF16, True), (torch.optim.AdamW, True), (torch.optim.SGD, False)]
+)
+def test_only_optimizers_that_update_each_expert_by_itself_are_placed(optimizer, placed):
+    layer = _refusal_layer()
+    layer.num_experts = 8
+    layer.ep_config.__dict__.update(dispatch_ep_group=None, dispatch_ep_rank=0, ep_size=8)
+    trainer = DistributedTrainerMixin.__new__(DistributedTrainerMixin)
+    trainer.parallelism_config = SimpleNamespace(
+        is_tp_mode=False, is_cp_mode=False, is_pp_mode=False, has_ep_group=True
+    )
+    trainer._supports_expert_placement, trainer._ep_layers = True, lambda: [layer]
+    trainer.optimizer = optimizer([("w", layer.expert_named_params()[0][1])], lr=1e-3)
+    trainer._install_expert_placement()
+    assert (trainer._expert_placement is not None) == placed
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

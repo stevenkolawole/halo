@@ -127,7 +127,8 @@ class ExpertPlacement:
             if seats.received is not None:
                 row[seats.seating[first : first + layer.experts_per_rank]] = torch.tensor(seats.received)
                 seats.received = None
-            row[-1] = self._steps_taken(layer)
+            # Rows can change ranks only where these agree: the optimizer keeps one count for all of a rank's experts.
+            row[-1] = int(self.optimizer.state.get(layer.expert_named_params()[0][1], {}).get("step", 0))
         mine = mine.to(self.layers[0].expert_seats.device)
         every = [torch.empty_like(mine) for _ in range(self.ranks)]
         dist.all_gather(every, mine, group=self.group)
@@ -136,22 +137,13 @@ class ExpertPlacement:
             # A rank whose experts all went unused takes no step, which a seating among other experts cannot reproduce.
             seats = len(load) // self.ranks
             idle = any(not any(load[r * seats : (r + 1) * seats]) for r in range(self.ranks))
-            steps = set(every[:, index, -1].tolist())
-            if idle or len(steps) > 1 or steps == {0}:
+            if idle or len(set(every[:, index, -1].tolist())) > 1:
                 continue
             plan = plan_seating(load, self.ranks)
             if busiest_load(load, plan, self.ranks) < busiest_load(load, self._plan[index], self.ranks) * (
                 1 - _MIN_GAIN
             ):
                 self._plan[index] = plan
-
-    def _steps_taken(self, layer: EPMoELayerBase) -> int:
-        """The optimizer steps this rank's experts have had, 0 where their state has no row per expert to move. Rows
-        can change ranks only where these agree, since the optimizer keeps one count for all of a rank's experts."""
-        param = layer.expert_named_params()[0][1]
-        state = self.optimizer.state.get(param, {})
-        movable = all(v.shape == param.shape for v in state.values() if torch.is_tensor(v) and v.numel() > 1)
-        return int(state.get("step", 0)) if movable else 0
 
     @torch.no_grad()
     def _seat(self, plan: Sequence[Sequence[int]]) -> None:

@@ -19,6 +19,7 @@ from halo.distributed.fsdp import (
 from halo.distributed.grad_reduce import agree_grad_presence, reduce_grads_bucketed
 from halo.distributed.mesh import MeshDim, mesh_dim_names, tp_group
 from halo.distributed.tensor_parallel.plain_params import hand_sliced_suffixes, per_head_norm_param_names
+from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.parallelism.ep_layers import require_ep_config
 from halo.trainers.parallelism.grad_clipping import is_clipping_enabled
@@ -158,6 +159,9 @@ class GradientSyncMixin:
         refusal = find_placement_refusal(self._ep_layers())
         if refusal is None and (config.is_tp_mode or config.is_cp_mode or config.is_pp_mode):
             refusal = "not verified with tensor, context or pipeline parallelism"
+        # Muon, for one, orthogonalizes the expert biases of a rank as one matrix, so who sits together matters.
+        if refusal is None and type(self.optimizer) not in (AdamWBF16, torch.optim.AdamW):
+            refusal = f"{type(self.optimizer).__name__} may not update each expert by itself"
         if is_global_main_process():
             logger.info(f"Expert placement by load: {'on' if refusal is None else f'off, {refusal}'}")
         if refusal is not None:
