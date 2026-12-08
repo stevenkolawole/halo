@@ -57,7 +57,7 @@ Under PP the percentile clips are refused, since a quantile over the whole batch
 
 A padded batch sends its padding through every layer. With `padding_free` unset, the trainer flattens each batch into one row of its real tokens instead, and rank 0 logs the choice once. The batch stays padded, and the line gives the reason, for:
 
-- VLM runs, and runs under CP, PP, TP or `torch_compile`;
+- VLM runs, and runs under CP, PP, TP, `torch_compile` or `neftune_noise_alpha`;
 - a remote-code model, and a family outside [Document isolation under packing](../../data/collators.md#document-isolation-under-packing), one with conv or linear-attention layers, one whose attention reads a token's index in its row, and one `padding_free: true` refuses;
 - an attention backend other than FA2, FA3 or FA4;
 - a router under the bias update, whose load counts include padding tokens.

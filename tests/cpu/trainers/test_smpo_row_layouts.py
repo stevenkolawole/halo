@@ -354,6 +354,7 @@ def test_the_experts_see_no_padding_and_a_shared_prompt_once(tmp_path, padding_f
         ({"pp_size": 2}, "fixed-length rows"),
         ({"tp_size": 2}, "unverified"),
         ({"torch_compile": True}, "torch_compile"),
+        ({"neftune_noise_alpha": 5.0}, "neftune_noise_alpha"),
         ({"attn": "sdpa"}, "varlen attention kernel"),
         ({"attn": "eager"}, "varlen attention kernel"),
         ({"model_type": "gpt_neo"}, "not measured"),
@@ -378,9 +379,10 @@ def test_an_unverified_run_stays_padded(change, reason):
     layout = SimpleNamespace(
         **{"cp_size": 1, "pp_size": 1, "tp_size": 1, **{k: v for k, v in change.items() if "p_size" in k}}
     )
-    refusal = find_flattening_refusal(
-        model, layout, is_vlm=change.get("is_vlm", False), torch_compile=change.get("torch_compile", False)
+    args = SimpleNamespace(
+        torch_compile=change.get("torch_compile", False), neftune_noise_alpha=change.get("neftune_noise_alpha")
     )
+    refusal = find_flattening_refusal(model, args, layout, is_vlm=change.get("is_vlm", False))
     assert refusal is None if reason is None else reason in refusal
 
 

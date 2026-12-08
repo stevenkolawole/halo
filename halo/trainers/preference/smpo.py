@@ -420,9 +420,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         one."""
         if args.padding_free is not None:
             return args.padding_free
-        refusal = find_flattening_refusal(
-            model, self.parallelism_config, is_vlm=self.is_vlm, torch_compile=args.torch_compile
-        )
+        refusal = find_flattening_refusal(model, args, self.parallelism_config, is_vlm=self.is_vlm)
         if is_global_main_process():
             logger.info(
                 "SMPO flattens each batch into one row without padding."

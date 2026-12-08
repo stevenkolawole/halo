@@ -32,9 +32,7 @@ def reject_smpo_options(args, parallelism_config: ParallelismConfig | None) -> N
         )
 
 
-def find_flattening_refusal(
-    model, parallelism_config: ParallelismConfig, *, is_vlm: bool, torch_compile: bool
-) -> str | None:
+def find_flattening_refusal(model, args, parallelism_config: ParallelismConfig, *, is_vlm: bool) -> str | None:
     """Why a run with ``padding_free`` unset keeps its padded batches. Reads config and module types only, so every rank
     reaches the same verdict."""
     config = model.config
@@ -42,8 +40,10 @@ def find_flattening_refusal(
         return "image placeholders must stay aligned with their patches."
     if max(parallelism_config.cp_size, parallelism_config.pp_size, parallelism_config.tp_size) > 1:
         return "context and pipeline parallelism need fixed-length rows, and tensor parallelism is unverified."
-    if torch_compile:
+    if args.torch_compile:
         return "torch_compile is unverified on rows whose length changes every step."
+    if args.neftune_noise_alpha is not None:
+        return "neftune_noise_alpha scales its noise by the row length, and a flattened batch is one long row."
     if not packing_isolation_is_measured(config) or remote_code_model_class(model) is not None:
         return f"{type(model).__name__} is not measured to keep the rows of a flattened batch apart."
     if segment_markers_for(config) != SegmentMarkers():
