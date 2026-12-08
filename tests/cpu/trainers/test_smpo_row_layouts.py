@@ -4,7 +4,10 @@ gradient, on a tiny GPT-OSS over FA4's call path with a plain-torch kernel. Eage
 
 import copy
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 import torch
@@ -84,17 +87,22 @@ def _gpt_oss(sinks: str):
     return model
 
 
-@pytest.fixture(autouse=True)
-def kernel_calls(monkeypatch) -> list[dict]:
+@contextmanager
+def reference_kernel() -> Iterator[list[dict]]:
     """Every attention call that reaches the stand-in for FA4's varlen kernel."""
+    names = ("_loaded_implementation", "_flash_fn", "_flash_varlen_fn", "_flash_with_kvcache_fn")
+    with mock.patch.multiple(flash_utils, **{name: getattr(flash_utils, name) for name in names}):
+        flash_utils.lazy_import_flash_attention(FA4)
+        calls: list[dict] = []
+        flash_utils._flash_varlen_fn, flash_utils._flash_fn = reference_varlen(calls), None
+        yield calls
+
+
+@pytest.fixture(autouse=True)
+def kernel_calls() -> Iterator[list[dict]]:
     pytest.importorskip("flash_attn.cute")
-    for name in ("_loaded_implementation", "_flash_fn", "_flash_varlen_fn", "_flash_with_kvcache_fn"):
-        monkeypatch.setattr(flash_utils, name, getattr(flash_utils, name))
-    flash_utils.lazy_import_flash_attention(FA4)
-    calls: list[dict] = []
-    monkeypatch.setattr(flash_utils, "_flash_varlen_fn", reference_varlen(calls))
-    monkeypatch.setattr(flash_utils, "_flash_fn", None)
-    return calls
+    with reference_kernel() as calls:
+        yield calls
 
 
 def _trainer(model, tmp_path, attn_implementation: str = FA4, data_collator=None, **args) -> SMPOTrainer:
