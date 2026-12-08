@@ -183,7 +183,7 @@ def test_stored_references_are_those_of_the_padded_sweep(tmp_path):
 def test_the_other_families_that_share_train_trls_step(tmp_path, family):
     torch.manual_seed(1234)
     model = tiny_family_model({**TINY_DENSE_FAMILIES, **TINY_MOE_FAMILIES}[family])
-    if family == "qwen3_moe":
+    if family in ("qwen3_moe", "laguna"):
         model.config.output_router_logits, model.config.router_aux_loss_coef = True, 0.5
     shared, padded = (_trainer(model, tmp_path, pad_pairs=pads) for pads in (False, True))
     assert shared._shares_prompts and not padded._flattens_rows

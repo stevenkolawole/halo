@@ -57,8 +57,8 @@ FAMILIES = {
     "glm4_moe_lite": (TINY_MOE_FAMILIES["glm4_moe_lite"], {}),
     "laguna": (TINY_MOE_FAMILIES["laguna"], {"sliding_window": WINDOW}),
     "llama": (TINY_DENSE_ATTENTION_FAMILIES["llama"], {}),
-    "mistral": (TINY_DENSE_ATTENTION_FAMILIES["mistral"], {"sliding_window": None}),
-    "mixtral": (TINY_UNWRAPPED_MOE_FAMILY, {}),
+    "mistral": (TINY_DENSE_ATTENTION_FAMILIES["mistral"], {"sliding_window": WINDOW}),
+    "mixtral": (TINY_UNWRAPPED_MOE_FAMILY, {"sliding_window": WINDOW}),
     "muse_glimmer_text": (TINY_MUSE_GLIMMER_FAMILY, {"sliding_window": WINDOW}),
     "muse_spark_text": (TINY_MOE_FAMILIES["muse_spark"], {"sliding_window": WINDOW}),
     "olmo3": (TINY_SLIDING_DENSE_FAMILIES["olmo3"], {"sliding_window": WINDOW, "vocab_size": VOCAB}),
@@ -131,10 +131,17 @@ def _window(model) -> int | None:
     return getattr(text_config(model.config), "sliding_window", None)
 
 
+def _windows_every_layer(model) -> bool:
+    """Mistral and Mixtral read one window off the config, for all their layers."""
+    return _window(model) is not None and getattr(text_config(model.config), "layer_types", None) is None
+
+
 def _oracle_masks(model, columns) -> dict[str, torch.Tensor] | torch.Tensor:
     full, sliding = tree_attention_masks(columns[POSITION_COLUMN], columns[DEPTH_COLUMN], _window(model))
     if sliding is None:
         return additive_mask(full)
+    if _windows_every_layer(model):
+        return additive_mask(sliding)
     return {"full_attention": additive_mask(full), "sliding_attention": additive_mask(sliding)}
 
 
@@ -230,10 +237,12 @@ def test_the_dense_tree_masks_reproduce_every_example_alone(model, tree, alone, 
         return
     full, _ = tree_attention_masks(columns[POSITION_COLUMN], columns[DEPTH_COLUMN], WINDOW)
     order = torch.arange(len(full))
-    row_window = {
-        "full_attention": additive_mask(full),
-        "sliding_attention": additive_mask(full & (order[:, None] - order[None, :] < WINDOW)),
-    }
+    windowed = additive_mask(full & (order[:, None] - order[None, :] < WINDOW))
+    row_window = (
+        windowed
+        if _windows_every_layer(model)
+        else {"full_attention": additive_mask(full), "sliding_attention": windowed}
+    )
     assert (_tree_forward(model, columns, attention_mask=row_window) - tree_logits).abs().max() > 1e-2
 
 
@@ -258,7 +267,8 @@ def test_the_kernel_plans_reproduce_every_example_alone_through_the_flash_path(m
     assert all(call["keys"] <= tokens + (WINDOW - 1) * nodes for call in sliding)
     assert all(isinstance(length, int) for call in calls for length in call["max_seqlen"])
     full = [call for call in calls if call["window"][0] is None]
-    if form == "split":
+    assert bool(full) != _windows_every_layer(model)
+    if form == "split" and full:
         # Per layer: the stock packed call (with the family's sink), then the sink-less rectangular ancestor pass.
         assert [(call["causal"], call["sink"], call["queries"]) for call in full[:2]] == [
             (True, has_sinks, tokens),
@@ -286,8 +296,9 @@ def test_a_gather_over_the_call_budget_gives_the_one_call_logits_and_gradients(m
 
     one_logits, one_grads = run()
     one_calls = len(calls)
+    part = "sliding" if _windows_every_layer(model) else "full"
     budget = max(call["keys"] for call in calls) // 3
-    longest_node = int(_plan(model, columns, "gather")[TREE_ATTENTION_KEY]["full"]["max_seqlen_k"])
+    longest_node = int(_plan(model, columns, "gather")[TREE_ATTENTION_KEY][part]["max_seqlen_k"])
     assert longest_node <= budget, "the tree must leave room for whole nodes under the budget"
     for module in (tree_plan, tree_attention):
         monkeypatch.setattr(module, "GATHER_KEYS_PER_CALL", budget)
