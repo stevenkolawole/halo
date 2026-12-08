@@ -17,6 +17,7 @@ from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPDispatcher
 from halo.distributed.expert_parallel.moe_layer.balancing_bias import EPBalancingBiasMixin
 from halo.distributed.expert_parallel.moe_layer.compute import EPExpertComputeMixin
 from halo.distributed.expert_parallel.moe_layer.expert_lora import EPExpertLoraMixin
+from halo.distributed.expert_parallel.moe_layer.expert_seats import ExpertSeats
 from halo.distributed.expert_parallel.moe_layer.gather import EPGatherMixin
 from halo.distributed.expert_parallel.moe_layer.grad_sync import EPGradSyncMixin
 from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
@@ -54,6 +55,12 @@ class EPMoELayerBase(
     # Whether the layer adopts a container the frozen loader filled per ``FAMILY.frozen_expert_slots`` as frozen
     # quantized banks; ``roster.frozen_bank_families`` unions the families that do.
     SUPPORTS_FROZEN_BANKS: ClassVar[bool] = False
+
+    # Whether the run may reseat this family's experts by load (``expert_seats``).
+    SUPPORTS_EXPERT_PLACEMENT: ClassVar[bool] = False
+
+    # Where each expert sits, None where the experts never leave the rank their id gives them.
+    expert_seats: ExpertSeats | None = None
 
     # The family's checkpoint name, which becomes the export key in ``replicated_named_params``; resolved per instance
     # from ``FAMILY.shared_expert_attrs`` for a family that declares one.
@@ -329,10 +336,16 @@ class EPMoELayerBase(
 
         flat = self._rank_uniform_dispatch_input(flat, weights)
 
+        if self.expert_seats is not None:
+            experts = self.expert_seats.route(experts)
+
         with self._perf("ep.dispatch"):
             recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = self.dispatcher.dispatch(
                 flat, experts, weights, owner=self
             )
+
+        if self.expert_seats is not None and self.training:
+            self.expert_seats.record(recv_counts)
 
         with self._perf("ep.expert_compute"):
             output = self._compute_experts(

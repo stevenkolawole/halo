@@ -16,6 +16,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
 )
+from halo.distributed.expert_parallel.moe_layer.expert_seats import EXPERT_PLACEMENT
 from halo.distributed.grad_reduce import GRAD_BUCKET_MB
 from halo.env import fs_probe_timeout, nccl_timeout, store_timeout, weight_sync_gather_ahead
 from halo.model_loading.dtype import resolved_float32_matmul_precision
@@ -35,6 +36,7 @@ def rank_uniform_settings() -> dict[str, object]:
     derives it from topology identically on every rank of a group."""
     return {
         "HALO_EP_CAPACITY_DEDUP": EP_CAPACITY_DEDUP,
+        "HALO_EP_EXPERT_PLACEMENT": EXPERT_PLACEMENT,
         "HALO_DEEPEP_GPU_TIMEOUT_SECONDS": DEEPEP_GPU_TIMEOUT_S,
         "HALO_DEEPEP_NUM_SMS": DEEPEP_NUM_SMS,
         "HALO_DEEPEP_NUM_QPS": DEEPEP_NUM_QPS,

@@ -144,6 +144,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
     LOSS_IS_OWN_MEAN = True
     # chosen ⧺ rejected ride one forward, so every MoE layer sees twice the collator's rows.
     FORWARD_ROWS_PER_EXAMPLE = 2
+    _supports_expert_placement = True
 
     def __init__(
         self,

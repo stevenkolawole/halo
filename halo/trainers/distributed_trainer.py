@@ -688,6 +688,7 @@ class DistributedTrainerMixin(
                 super().create_optimizer()
 
         self._register_grad_sync_step_hooks()
+        self._install_expert_placement()
         self._install_nonfinite_step_skip()
         return self.optimizer
 
