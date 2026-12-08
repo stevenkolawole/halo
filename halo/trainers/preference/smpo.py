@@ -57,6 +57,7 @@ from halo.trainers.loop.evaluation import split_rows_head, split_rows_mean
 from halo.trainers.metrics.stored_metrics import StoredMetricsMixin
 from halo.trainers.parallelism.pipeline_loss_adapter import PipelineLossAdapter
 from halo.trainers.preference.preference_rules import (
+    find_flattening_refusal,
     reject_smpo_options,
     reject_smpo_pp_options,
     reject_smpo_vlm_options,
@@ -184,6 +185,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
             model=model,
         )
         model = dist_kwargs.pop("model")
+        self._flattens_rows = self._resolve_flattening(model, args)
         reject_cp_packed_collator(data_collator, is_cp_mode=self.parallelism_config.is_cp_mode)
 
         if data_collator is None and self.is_vlm:
@@ -332,7 +334,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
             if key not in ("input_ids", "attention_mask", "labels", "num_chosen")
         }
 
-        if self.args.padding_free:
+        if self._flattens_rows:
             if vision_inputs:
                 raise ValueError(
                     "padding_free received a batch carrying vision tensors "
@@ -404,6 +406,22 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
             or is_flash_attn_implementation(effective_attn_implementation(model.config)),
         )
         return model
+
+    def _resolve_flattening(self, model: nn.Module, args: SMPOConfig) -> bool:
+        """``padding_free`` as set; unset, whether this run is verified to train a flattened batch as it trains a padded
+        one."""
+        if args.padding_free is not None:
+            return args.padding_free
+        refusal = find_flattening_refusal(
+            model, self.parallelism_config, is_vlm=self.is_vlm, torch_compile=args.torch_compile
+        )
+        if is_global_main_process():
+            logger.info(
+                "SMPO flattens each batch into one row without padding."
+                if refusal is None
+                else f"SMPO forwards padded batches: {refusal}"
+            )
+        return refusal is None
 
     def _prepare_dataset(
         self,

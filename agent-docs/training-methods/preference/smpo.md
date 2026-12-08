@@ -51,9 +51,18 @@ output_dir: checkpoints/smpo-gptoss-20b-tulu3-prefmix-ep
 
 `max_length` is the total budget, and `null` or a non-positive value resolves it to the context window. [SMPOConfig](../../reference/configuration-reference.md#smpoconfig) gives how it splits into the prompt and completion shares and how each one truncates.
 
-`padding_free` is SMPO's one multi-document row, so `allow_cross_document_linear_attention` without it raises. It needs a varlen Flash Attention kernel and raises on anything else, including the `sdpa` the script defaults to off Blackwell (and for a remote-code checkpoint) under `reset_sinks: true` outside CP. It is also incompatible with CP, PP and VLM runs.
-
 Under PP the percentile clips are refused, since a quantile over the whole batch half changes with the microbatch split: set `lower_clip_percentile: null` and leave `upper_clip_percentile` unset; `min_log_prob` stays. PP also rejects VLM runs and PEFT ([Rejected combinations](../../parallelism/pipeline-parallelism.md#rejected-combinations)).
+
+### Flattened batches
+
+A padded batch sends its padding through every layer. With `padding_free` unset, the trainer flattens each batch into one row of its real tokens instead, and rank 0 logs the choice once. The batch stays padded, and the line gives the reason, for:
+
+- VLM runs, and runs under CP, PP, TP or `torch_compile`;
+- a remote-code model, and a family outside [Document isolation under packing](../../data/collators.md#document-isolation-under-packing), one with conv or linear-attention layers, one whose attention reads a token's index in its row, and one `padding_free: true` refuses;
+- an attention backend other than FA2, FA3 or FA4;
+- a router under the bias update, whose load counts include padding tokens.
+
+`padding_free: false` always pads. `true` flattens or raises: it is SMPO's one explicit multi-document row, so `allow_cross_document_linear_attention` without it raises. It needs a varlen Flash Attention kernel and raises on anything else, including the `sdpa` the script defaults to off Blackwell (and for a remote-code checkpoint) under `reset_sinks: true` outside CP. It is also incompatible with CP, PP and VLM runs.
 
 Attention isolates each row of the flattened batch through `position_ids`, and so does Zaya's CCA. The LFM-2 and GatedDeltaNet (Qwen3-Next) conv / linear-attention mixers get the segment markers the SFT collators emit, and a GatedDeltaNet model is refused without the `causal_conv1d` / `fla` kernels that read them. Ring's Lightning Attention-2 layers read no marker and would carry state from each row into the next, across the chosen / rejected split too. So the trainer refuses `padding_free` on such layers unless `allow_cross_document_linear_attention: true`, as the SFT collators do. See [Document isolation under packing](../../data/collators.md#document-isolation-under-packing).
 
