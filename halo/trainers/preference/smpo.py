@@ -44,6 +44,7 @@ from halo.kernels.logprobs import LABEL_IGNORE_INDEX, next_token_logprobs, next_
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
+from halo.models.attention.gpt_oss_sinks import is_sink_key
 from halo.models.attention.selection import effective_attn_implementation, is_flash_attn_implementation
 from halo.models.attention.tree import install_tree_attention, resolve_tree_plan_options
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
@@ -346,7 +347,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
                     "padding_free received a batch carrying vision tensors "
                     f"({sorted(vision_inputs)}) — VLM SMPO does not support padding_free."
                 )
-            prompt_mask = batch["prompt_attention_mask"]
+            prompt_mask = batch["prompt_attention_mask"].to(device)
             return self._forward_padding_free(model, input_ids, attention_mask, labels, num_chosen, prompt_mask)
 
         cp_config = self.cp_config
@@ -436,10 +437,13 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         if args.padding_free is not None or not self._flattens_rows:
             return False
         refusal = None
-        try:
-            install_tree_attention(model, "gather")
-        except ValueError as exc:
-            refusal = exc
+        if any(is_sink_key(name) and param.requires_grad for name, param in model.named_parameters()):
+            refusal = "train_sinks is unverified under tree attention."
+        else:
+            try:
+                install_tree_attention(model, "gather")
+            except ValueError as exc:
+                refusal = exc
         if is_global_main_process():
             logger.info(
                 "SMPO forwards each pair's prompt once."

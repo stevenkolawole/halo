@@ -144,7 +144,7 @@ def _assert_same_step(actual, expected) -> None:
 
 
 def _assert_same_gradients(grads, expected) -> None:
-    assert grads.keys() == expected.keys() and any(".mlp.experts." in name for name in grads)
+    assert grads.keys() == expected.keys() and any(".mlp." in name for name in grads)
     for name, grad in expected.items():
         gap = (grads[name] - grad).abs().max().item() / max(grad.abs().max().item(), 1e-12)
         assert gap <= GRAD_TOL, (name, gap)
@@ -168,6 +168,22 @@ def test_a_batch_without_padding_trains_the_padded_step(tmp_path, clips, sinks):
         for step in (on_shared, on_flat):
             _assert_same_step(step, on_padded)
             _assert_same_step(step, on_eager)
+
+
+@pytest.mark.parametrize("family", ["qwen3", "qwen3_moe"])
+def test_the_other_families_that_share_train_the_padded_step(tmp_path, family):
+    torch.manual_seed(1234)
+    model = tiny_family_model({**TINY_DENSE_FAMILIES, **TINY_MOE_FAMILIES}[family])
+    shared, padded = (_trainer(model, tmp_path, padding_free=setting) for setting in (None, False))
+    assert shared._shares_prompts and not padded._flattens_rows
+    _assert_same_step(_step(shared), _step(padded))
+
+
+def test_trainable_sinks_keep_both_copies_of_the_prompt(tmp_path):
+    model = _gpt_oss("live")
+    model.model.layers[0].self_attn.sinks.requires_grad_(True)
+    trainer = _trainer(model, tmp_path)
+    assert (trainer._flattens_rows, trainer._shares_prompts) == (True, False)
 
 
 @torch.no_grad()
