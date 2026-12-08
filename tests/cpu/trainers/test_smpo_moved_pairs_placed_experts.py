@@ -15,7 +15,7 @@ from halo.distributed.expert_parallel.moe_layer.expert_seats import ExpertPlacem
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.optimizers.adamw_bf16 import AdamWBF16
-from tests.common.ep_gloo import use_gloo_dispatch
+from tests.common.ep_gloo import by_expert_id, use_gloo_dispatch
 from tests.common.gloo import run_gloo_ranks
 from tests.cpu.trainers import test_smpo_row_layouts as layouts
 
@@ -28,19 +28,6 @@ LIMITS = {0.0: {"values": 2e-6, "grads": 5e-5, "weights": 0.0}, 1e-3: {"values":
 # Adam's usual 1e-8 is the size of the rounding noise in gradients that are zero, as a few of a key bias are: it would step
 # them by a learning rate in a random direction, in two layouts that move nothing too.
 EPSILON = 1e-3
-
-
-def _by_expert_id(model: torch.nn.Module, read) -> dict[str, torch.Tensor]:
-    """COLLECTIVE. ``read`` of every parameter, an expert parameter's whole and in the order of the expert ids."""
-    out = {name: read(param).clone() for name, param in model.named_parameters()}
-    for path, layer in named_ep_layers(model):
-        for attr, param in layer.expert_named_params():
-            rows = [torch.empty_like(param) for _ in range(dist.get_world_size())]
-            dist.all_gather(rows, read(param).contiguous())
-            whole = torch.cat(rows).detach()
-            seats = layer.expert_seats
-            out[f"{path}.{attr}"] = whole if seats is None else whole[torch.tensor(seats.seating).argsort()]
-    return out
 
 
 def _train(trainer, rows: range, placed: bool, lr: float) -> SimpleNamespace:
@@ -69,14 +56,14 @@ def _train(trainer, rows: range, placed: bool, lr: float) -> SimpleNamespace:
                     dist.all_reduce(param.grad)
                 param.grad /= world
         run.values.append({name: torch.as_tensor(value).clone() for name, value in values.items()})
-        run.grads.append(_by_expert_id(trainer.model, lambda p: torch.zeros_like(p) if p.grad is None else p.grad))
+        run.grads.append(by_expert_id(trainer.model, lambda p: torch.zeros_like(p) if p.grad is None else p.grad))
         if placed:
             placement.before_step()
         optimizer.step()
         optimizer.zero_grad()
         if placed:
             placement.after_step()
-        run.weights.append(_by_expert_id(trainer.model, lambda p: p.detach()))
+        run.weights.append(by_expert_id(trainer.model, lambda p: p.detach()))
     return run
 
 

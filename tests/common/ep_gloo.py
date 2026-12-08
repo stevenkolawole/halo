@@ -9,6 +9,7 @@ import torch.distributed as dist
 
 from halo.distributed.expert_parallel.deepep import dispatcher as dispatcher_module
 from halo.distributed.expert_parallel.deepep.backends import DeepEPBackend
+from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 
 
 class GlooBackend(DeepEPBackend):
@@ -65,3 +66,16 @@ def use_gloo_dispatch() -> None:
     dispatcher_module.deep_ep_available = lambda: True
     dispatcher_module.deep_ep = lambda: SimpleNamespace(topk_idx_t=torch.int64)
     dispatcher_module.build_ep_backend = lambda dispatcher, _name: GlooBackend(dispatcher)
+
+
+def by_expert_id(model: torch.nn.Module, read) -> dict[str, torch.Tensor]:
+    """COLLECTIVE. ``read`` of every parameter, an expert parameter's whole and in the order of the expert ids."""
+    out = {name: read(param).clone() for name, param in model.named_parameters()}
+    for path, layer in named_ep_layers(model):
+        for attr, param in layer.expert_named_params():
+            rows = [torch.empty_like(param) for _ in range(dist.get_world_size())]
+            dist.all_gather(rows, read(param).contiguous())
+            whole = torch.cat(rows).detach()
+            seats = layer.expert_seats
+            out[f"{path}.{attr}"] = whole if seats is None else whole[torch.tensor(seats.seating).argsort()]
+    return out

@@ -23,7 +23,7 @@ from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
-from tests.common.ep_gloo import use_gloo_dispatch
+from tests.common.ep_gloo import by_expert_id, use_gloo_dispatch
 from tests.common.gloo import run_gloo_ranks
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
@@ -85,7 +85,7 @@ class _Trainer(DistributedTrainerMixin):
                 dist.all_reduce(param.grad)
                 param.grad.div_(dist.get_world_size())
         norm = self.accelerator.clip_grad_norm_(self.model.parameters(), 1e9)
-        grads = _by_expert_id(self.model, lambda p: torch.zeros_like(p) if p.grad is None else p.grad)
+        grads = by_expert_id(self.model, lambda p: torch.zeros_like(p) if p.grad is None else p.grad)
         self.optimizer.step()
         self.optimizer.zero_grad()
         self.state.global_step += 1
@@ -93,7 +93,7 @@ class _Trainer(DistributedTrainerMixin):
             "logps": torch.stack(logps),
             "norm": norm.detach().clone(),
             "grads": grads,
-            "weights": _by_expert_id(self.model, lambda p: p.detach()),
+            "weights": by_expert_id(self.model, lambda p: p.detach()),
             "state": self.optimizer_state(),
             "seatings": seatings,
             "received": received,
@@ -106,24 +106,12 @@ class _Trainer(DistributedTrainerMixin):
         return {
             f"{key}.{name}": tensor
             for key in ("exp_avg", "exp_avg_sq")
-            for name, tensor in _by_expert_id(self.model, entry(key)).items()
+            for name, tensor in by_expert_id(self.model, entry(key)).items()
         }
 
 
 def _seating(layer) -> list[int]:
     return list(range(EXPERTS)) if layer.expert_seats is None else list(layer.expert_seats.seating)
-
-
-def _by_expert_id(model: torch.nn.Module, read) -> dict[str, torch.Tensor]:
-    """COLLECTIVE. ``read`` of every parameter, an expert parameter's whole and in the order of the expert ids."""
-    out = {name: read(param).clone() for name, param in model.named_parameters()}
-    for path, layer in named_ep_layers(model):
-        for attr, param in layer.expert_named_params():
-            rows = [torch.empty_like(param) for _ in range(dist.get_world_size())]
-            dist.all_gather(rows, read(param).contiguous())
-            seat_of = torch.tensor(_seating(layer)).argsort()
-            out[f"{path}.{attr}"] = torch.cat(rows).detach()[seat_of]
-    return out
 
 
 def _count_received(model: torch.nn.Module) -> list[int]:
