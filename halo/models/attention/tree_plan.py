@@ -106,6 +106,23 @@ def _behind_tail(
     )
 
 
+def build_prefix_attention_plan(
+    lengths: list[int], prefixes: list[tuple[int, int]], *, sliding_window: int | None
+) -> dict:
+    """For a row of sequences ``lengths`` long, where sequence ``i`` continues the earlier tokens ``prefixes[i]`` names
+    as ``(start, length)``. One attention call per layer, as on a row of separate sequences."""
+    runs = [(sum(lengths[:i]), length) for i, length in enumerate(lengths)]
+    ancestors = [[prefix] for prefix in prefixes]
+    plan = {
+        "cu_seqlens_q": torch.tensor([0, *np.cumsum(lengths)], dtype=torch.int32),
+        "max_seqlen_q": max(lengths),
+        "full": _behind_tail(ancestors, runs, None),
+    }
+    if sliding_window is not None:
+        plan["sliding"] = _behind_tail(ancestors, runs, sliding_window - 1)
+    return plan
+
+
 def _with_call_chunks(part: dict, node_lengths: np.ndarray) -> dict:
     """Past :data:`GATHER_KEYS_PER_CALL`, adds the runs of whole nodes that each fit under ``chunks``."""
     key_bounds = part["cu_seqlens_k"].numpy().astype(np.int64)

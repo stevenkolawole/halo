@@ -32,4 +32,5 @@ def smpo_trainer(*, parallelism_config=None, cp_config=None, pad_token_id: int =
     trainer.cp_config = cp_config
     trainer.pad_token_id = pad_token_id
     trainer._flattens_rows = trainer.args.padding_free
+    trainer._shares_prompts = False
     return trainer

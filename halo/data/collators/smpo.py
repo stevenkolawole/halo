@@ -15,6 +15,7 @@ from halo.data.completion_spans import completion_labels
 from halo.data.pipeline.preferences import PROMPT_OVERLAP_COLUMN
 from halo.data.vlm_render import SEQUENCE_ALIGNED_VISION_KEYS, run_vlm_processor
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.models.attention.tree_plan import build_prefix_attention_plan
 
 # Text keys the SMPO collators emit; anything else is a VLM vision tensor.
 _PREFERENCE_BATCH_KEYS = frozenset(
@@ -185,3 +186,25 @@ def concatenate_pairs(batch: dict[str, torch.Tensor], pad_token_id: int, cp_size
             output[key] = F.pad(output[key], (0, tail), value=fills.get(key, 0))
 
     return output
+
+
+def share_pair_prompts(
+    prompt_mask: torch.Tensor, attention_mask: torch.Tensor, *, sliding_window: int | None
+) -> tuple[torch.Tensor, dict]:
+    """Which tokens of the ``concatenate_pairs`` rows to forward so each prompt runs once, as indices into the flattened
+    rows, and the attention plan of that row. A pair is its chosen row, then its rejected row from the last prompt token
+    on, which predicts the first rejected token; the rejected part reads the rest of the prompt in the chosen row."""
+    width = attention_mask.size(1)
+    # One host read for the whole layout.
+    lengths = torch.stack([prompt_mask.sum(dim=1), *attention_mask.sum(dim=1).chunk(2)], dim=1).tolist()
+    tokens, sequence_lengths, prefixes = [], [], []
+    for pair, (prompt, chosen, rejected) in enumerate(lengths):
+        shared = max(prompt - 1, 0)
+        prefixes += [(0, 0), (sum(sequence_lengths), shared)]
+        sequence_lengths += [chosen, rejected - shared]
+        chosen_start, rejected_start = pair * width, (len(lengths) + pair) * width
+        tokens += [
+            torch.arange(chosen_start, chosen_start + chosen),
+            torch.arange(rejected_start + shared, rejected_start + rejected),
+        ]
+    return torch.cat(tokens), build_prefix_attention_plan(sequence_lengths, prefixes, sliding_window=sliding_window)

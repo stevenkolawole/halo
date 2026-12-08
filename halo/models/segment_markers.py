@@ -218,11 +218,6 @@ def document_starts(seq_idx: torch.Tensor | None, batch: int, length: int, devic
     return starts.cummax(dim=1).values
 
 
-def flattened_document_positions(attention_mask: torch.Tensor) -> torch.Tensor:
-    """Each row's real tokens become one document, counted from 0 wherever the row's padding sat."""
-    return (attention_mask.cumsum(dim=1) - 1)[attention_mask.bool()].unsqueeze(0)
-
-
 def positions_restart(position_ids: torch.Tensor) -> bool:
     """transformers' own test for a packed row (``_is_packed_sequence``), where its flash path goes varlen."""
     return bool((position_ids[..., 1:] == 0).any())

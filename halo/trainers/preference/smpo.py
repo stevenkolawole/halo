@@ -18,6 +18,7 @@ from typing import Any, Literal
 
 import torch
 import torch.nn as nn
+from accelerate.utils import send_to_device
 from datasets import Dataset, IterableDataset
 from transformers import (
     DataCollator,
@@ -32,24 +33,20 @@ from transformers.trainer_utils import EvalLoopOutput
 from halo.callbacks.variable_scheduler import VariableSchedulerCallback
 from halo.configs.preference import SMPOConfig
 from halo.data.collators.collator_rules import reject_multi_document_rows
-from halo.data.collators.smpo import DataCollatorForSMPO, DataCollatorForVLMSMPO, concatenate_pairs
+from halo.data.collators.smpo import DataCollatorForSMPO, DataCollatorForVLMSMPO, concatenate_pairs, share_pair_prompts
 from halo.data.pipeline.coordinated_map import coordinated_map, resolve_map_num_proc
 from halo.data.pipeline.preferences import VLM_SMPO_FEATURES, tokenize_preference_row, tokenize_vlm_preference_row
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds
 from halo.distributed.parallelism_config import ParallelismConfig
-from halo.kernels.logprobs import LABEL_IGNORE_INDEX, next_token_logprobs, token_logprobs
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX, next_token_logprobs, next_token_targets, selective_logprobs
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.selection import effective_attn_implementation, is_flash_attn_implementation
-from halo.models.segment_markers import (
-    SegmentMarkers,
-    document_ids,
-    flattened_document_positions,
-    segment_marker_kwargs,
-    segment_markers_for,
-)
+from halo.models.attention.tree import install_tree_attention, resolve_tree_plan_options
+from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
+from halo.models.segment_markers import SegmentMarkers, segment_marker_kwargs, segment_markers_for
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
@@ -186,6 +183,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         )
         model = dist_kwargs.pop("model")
         self._flattens_rows = self._resolve_flattening(model, args)
+        self._shares_prompts = self._resolve_prompt_sharing(model, args)
         reject_cp_packed_collator(data_collator, is_cp_mode=self.parallelism_config.is_cp_mode)
 
         if data_collator is None and self.is_vlm:
@@ -340,7 +338,8 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
                     "padding_free received a batch carrying vision tensors "
                     f"({sorted(vision_inputs)}) — VLM SMPO does not support padding_free."
                 )
-            return self._forward_padding_free(model, input_ids, attention_mask, labels, num_chosen)
+            prompt_mask = batch["prompt_attention_mask"]
+            return self._forward_padding_free(model, input_ids, attention_mask, labels, num_chosen, prompt_mask)
 
         cp_config = self.cp_config
         logits = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False, **vision_inputs).logits
@@ -423,6 +422,24 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
             )
         return refusal is None
 
+    def _resolve_prompt_sharing(self, model: nn.Module, args: SMPOConfig) -> bool:
+        """Whether a pair's answers read one copy of their prompt: on every batch the trainer chose to flatten, where
+        tree attention is verified for the model."""
+        if args.padding_free is not None or not self._flattens_rows:
+            return False
+        refusal = None
+        try:
+            install_tree_attention(model, "gather")
+        except ValueError as exc:
+            refusal = exc
+        if is_global_main_process():
+            logger.info(
+                "SMPO forwards each pair's prompt once."
+                if refusal is None
+                else f"SMPO forwards each pair's prompt with both answers: {refusal}"
+            )
+        return refusal is None
+
     def _prepare_dataset(
         self,
         dataset: Dataset | IterableDataset | dict[str, Dataset] | None,
@@ -497,45 +514,56 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         attention_mask: torch.Tensor,
         labels: torch.Tensor,
         num_chosen: int,
+        prompt_mask: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
-        """The concat flattened to ``[1, total_non_pad_tokens]``: each row becomes one document whose
-        ``position_ids`` restart at 0, with the family's segment markers for mixers that read them."""
-        flat_input_ids = input_ids[attention_mask.bool()].unsqueeze(0)
-        flat_labels = labels[attention_mask.bool()].unsqueeze(0)
-        position_ids = flattened_document_positions(attention_mask)
+        """The concat flattened to one row: each of its rows becomes one document whose ``position_ids`` restart at 0,
+        with the family's segment markers for mixers that read them. Under prompt sharing a rejected document starts at
+        its last prompt token and reads the rest in the chosen one."""
+        if self._shares_prompts:
+            window = resolve_tree_plan_options(self.model.config)["sliding_window"]
+            tokens, plan = share_pair_prompts(prompt_mask, attention_mask, sliding_window=window)
+            tokens, plan = send_to_device((tokens, plan), input_ids.device)
+        else:
+            tokens, plan = attention_mask.flatten().nonzero().squeeze(1), None
+        # The rows are flushed left, so a token's column is its position.
+        sequence, position_ids = tokens // input_ids.size(1), (tokens % input_ids.size(1)).unsqueeze(0)
+        if plan is None:
+            attention_kwargs = segment_marker_kwargs(position_ids, self._segment_markers)
+        else:
+            attention_kwargs = {TREE_ATTENTION_KEY: plan}
+        # A document's first token is not predicted from inside its document.
+        flat_labels = labels.flatten()[tokens].masked_fill(position_ids[0] == 0, LABEL_IGNORE_INDEX)
+        targets = next_token_targets(flat_labels.unsqueeze(0))[0]
 
         flat_logits = model(
-            input_ids=flat_input_ids,
+            input_ids=input_ids.flatten()[tokens].unsqueeze(0),
             position_ids=position_ids,
             use_cache=False,
-            **segment_marker_kwargs(position_ids, self._segment_markers),
+            **attention_kwargs,
         ).logits
 
-        token_logps, loss_mask = token_logprobs(flat_logits, flat_labels)
-        # A document's first token is not predicted from inside its document.
-        flat_mask = loss_mask[0] & (position_ids[0, 1:] != 0)
-        flat_logps = token_logps[0].masked_fill(~flat_mask, 0)
+        flat_mask = targets != LABEL_IGNORE_INDEX
+        flat_logps = selective_logprobs(flat_logits, targets.masked_fill(~flat_mask, 0).unsqueeze(0))[0]
+        flat_logps = flat_logps.masked_fill(~flat_mask, 0)
         flat_nll = -flat_logps
 
-        shift_seq_idx = document_ids(position_ids[0])[1:]
-        is_chosen = shift_seq_idx < num_chosen
+        is_chosen = sequence < num_chosen
         flat_logps = self.objective.clip_log_probs(flat_logps, flat_mask, is_chosen)
 
         # Scatter-adds over the masked values: nonzero() would sync.
         num_seqs = 2 * num_chosen
-        logp_sums = flat_logps.new_zeros(num_seqs).scatter_add_(0, shift_seq_idx, flat_logps)
-        token_counts = flat_logps.new_zeros(num_seqs).scatter_add_(0, shift_seq_idx, flat_mask.to(flat_logps.dtype))
+        logp_sums = flat_logps.new_zeros(num_seqs).scatter_add_(0, sequence, flat_logps)
+        token_counts = flat_logps.new_zeros(num_seqs).scatter_add_(0, sequence, flat_mask.to(flat_logps.dtype))
         # padding_free is refused under CP, so these means are rank-local.
         seq_logps = cp_global_mean(logp_sums, token_counts, None)
 
-        shift_logits_flat = flat_logits[0, :-1]
         chosen_valid, rejected_valid = flat_mask & is_chosen, flat_mask & ~is_chosen
         return _side_statistics(
             seq_logps,
             num_chosen,
             None,
-            chosen=(shift_logits_flat, chosen_valid, flat_nll * chosen_valid),
-            rejected=(shift_logits_flat, rejected_valid, flat_nll * rejected_valid),
+            chosen=(flat_logits[0], chosen_valid, flat_nll * chosen_valid),
+            rejected=(flat_logits[0], rejected_valid, flat_nll * rejected_valid),
         )
 
     def _get_current_margin(self) -> float:

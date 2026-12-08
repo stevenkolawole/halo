@@ -1,6 +1,6 @@
 #!/usr/bin/env python
-"""A flattened SMPO batch trains what the padded one trains: loss, metrics and every gradient, on a tiny GPT-OSS over
-FA4's call path with a plain-torch kernel. Eager attention on the padded batch is the reference independent of it."""
+"""A flattened SMPO batch, each prompt in it twice or once, trains what the padded one trains: loss, metrics and every
+gradient, on a tiny GPT-OSS over FA4's call path with a plain-torch kernel. Eager attention on the padded batch is the reference independent of it."""
 
 import copy
 import logging
@@ -152,18 +152,62 @@ def _assert_same_gradients(grads, expected) -> None:
 
 @pytest.mark.parametrize("sinks", ["neutralized", "live"])
 @pytest.mark.parametrize("clips", sorted(CLIPS))
-def test_a_flattened_batch_trains_the_padded_step(tmp_path, clips, sinks):
+def test_a_batch_without_padding_trains_the_padded_step(tmp_path, clips, sinks):
     model = _gpt_oss(sinks)
-    flat = _trainer(model, tmp_path, **CLIPS[clips])
+    shared = _trainer(model, tmp_path, **CLIPS[clips])
+    flat = _trainer(model, tmp_path, padding_free=True, **CLIPS[clips])
     padded = _trainer(model, tmp_path, padding_free=False, **CLIPS[clips])
     eager = _trainer(model, tmp_path, "eager", **CLIPS[clips])
-    assert (flat._flattens_rows, padded._flattens_rows, eager._flattens_rows) == (True, False, False)
+    trainers = (shared, flat, padded, eager)
+    assert [trainer._flattens_rows for trainer in trainers] == [True, True, False, False]
+    assert [trainer._shares_prompts for trainer in trainers] == [True, False, False, False]
     for rows in (range(4), range(4, 8)):
-        for trainer in (flat, padded, eager):
+        for trainer in trainers:
             trainer.model.zero_grad(set_to_none=True)
-        step = _step(flat, rows)
-        _assert_same_step(step, _step(padded, rows))
-        _assert_same_step(step, _step(eager, rows))
+        on_shared, on_flat, on_padded, on_eager = (_step(trainer, rows) for trainer in trainers)
+        for step in (on_shared, on_flat):
+            _assert_same_step(step, on_padded)
+            _assert_same_step(step, on_eager)
+
+
+@torch.no_grad()
+def test_each_answer_scores_as_its_row_run_alone(tmp_path):
+    model = _gpt_oss("live")
+    shared = _trainer(model, tmp_path, **CLIPS["unclipped"])
+    alone = _trainer(model, tmp_path, "eager").model.eval()
+    out = shared.concatenated_forward(shared.model, _batch(shared, range(8)))
+    for pair, example in enumerate(shared.train_dataset.select(range(8))):
+        for side in ("chosen", "rejected"):
+            prompt, answer = example["prompt_input_ids"], example[f"{side}_input_ids"]
+            logits = alone(input_ids=torch.tensor([prompt + answer])).logits[0, len(prompt) - 1 : -1]
+            expected = logits.log_softmax(-1).gather(1, torch.tensor(answer)[:, None]).mean()
+            assert out[f"{side}_logps"][pair].item() == pytest.approx(expected.item(), abs=1e-5), (pair, side)
+
+
+def test_gradient_checkpointing_trains_the_shared_step(tmp_path):
+    model = _gpt_oss("neutralized")
+    plain = _trainer(model, tmp_path)
+    checkpointed = _trainer(model, tmp_path, gradient_checkpointing=True)
+    checkpointed.model.gradient_checkpointing_enable({"use_reentrant": False})
+    for trainer in (checkpointed, plain):
+        trainer.model.train()
+    _assert_same_step(_step(checkpointed), _step(plain))
+
+
+def test_sharing_adds_no_attention_call(tmp_path, kernel_calls):
+    trainer = _trainer(_gpt_oss("neutralized"), tmp_path)
+    batch = _batch(trainer, range(4))
+    trainer.concatenated_forward(trainer.model, batch)
+    prompt, chosen, rejected = (
+        batch[f"{side}_attention_mask"].sum(dim=1) for side in ("prompt", "chosen", "rejected")
+    )
+    queries = int((prompt + chosen + rejected + 1).sum())
+    windowed = [call for call in kernel_calls if call["window"][0] is not None]
+    full = [call for call in kernel_calls if call["window"][0] is None]
+    assert len(kernel_calls) == 4 and len(windowed) == len(full) == 2
+    assert {call["queries"] for call in kernel_calls} == {queries}
+    assert {call["keys"] for call in full} == {int((2 * prompt + chosen + rejected).sum())}
+    assert {call["keys"] for call in windowed} == {queries + int((prompt - 1).clamp(max=WINDOW - 1).sum())}
 
 
 def test_the_partial_floor_binds_on_some_rejected_tokens_only(tmp_path):
@@ -199,7 +243,7 @@ class _StepGradients(TrainerCallback):
 
 def test_two_accumulated_micro_batches_step_alike(tmp_path):
     model, runs = _gpt_oss("neutralized"), []
-    for padding_free in (None, False):
+    for padding_free in (None, True, False):
         trainer = _trainer(
             model,
             tmp_path,
@@ -218,15 +262,16 @@ def test_two_accumulated_micro_batches_step_alike(tmp_path):
         trainer.train()
         logs = [entry for entry in trainer.state.log_history if "logps/chosen" in entry]
         runs.append((recorder.steps, logs))
-    (grads, logs), (padded_grads, padded_logs) = runs
-    assert len(grads) == len(padded_grads) == len(logs) == len(padded_logs) == 2
-    for step, padded_step in zip(grads, padded_grads, strict=True):
-        _assert_same_gradients(step, padded_step)
-    for entry, padded_entry in zip(logs, padded_logs, strict=True):
-        assert entry.keys() == padded_entry.keys()
-        for name in entry:
-            if name == "loss" or "/" in name or name == "grad_norm":
-                assert entry[name] == pytest.approx(padded_entry[name], rel=1e-5, abs=1e-5), name
+    *unpadded, (padded_grads, padded_logs) = runs
+    for grads, logs in unpadded:
+        assert len(grads) == len(padded_grads) == len(logs) == len(padded_logs) == 2
+        for step, padded_step in zip(grads, padded_grads, strict=True):
+            _assert_same_gradients(step, padded_step)
+        for entry, padded_entry in zip(logs, padded_logs, strict=True):
+            assert entry.keys() == padded_entry.keys()
+            for name in entry:
+                if name == "loss" or "/" in name or name == "grad_norm":
+                    assert entry[name] == pytest.approx(padded_entry[name], rel=1e-5, abs=1e-5), name
 
 
 @torch.no_grad()
@@ -253,8 +298,9 @@ def test_the_benchmark_records_the_padded_batch(tmp_path):
         assert record(batch) == record(expected)
 
 
-def test_no_padding_token_reaches_the_experts(tmp_path):
-    trainer, seen = _trainer(_gpt_oss("neutralized"), tmp_path), []
+@pytest.mark.parametrize("padding_free", [None, True])
+def test_the_experts_see_no_padding_and_a_shared_prompt_once(tmp_path, padding_free):
+    trainer, seen = _trainer(_gpt_oss("neutralized"), tmp_path, padding_free=padding_free), []
     trainer.model.model.layers[0].mlp.register_forward_pre_hook(
         lambda _, args: seen.append(args[0].shape[:-1].numel())
     )
@@ -263,7 +309,8 @@ def test_no_padding_token_reaches_the_experts(tmp_path):
     prompt, chosen, rejected = (
         int(batch[f"{side}_attention_mask"].sum()) for side in ("prompt", "chosen", "rejected")
     )
-    assert seen == [2 * prompt + chosen + rejected]
+    # Sharing repeats the last token of each of the 4 prompts, which predicts both first answer tokens.
+    assert seen == [(prompt + 4 if padding_free is None else 2 * prompt) + chosen + rejected]
 
 
 @pytest.mark.parametrize(
@@ -304,12 +351,21 @@ def test_an_unverified_run_stays_padded(change, reason):
     assert refusal is None if reason is None else reason in refusal
 
 
+def test_a_family_without_tree_attention_flattens_and_repeats_the_prompt(tmp_path, caplog):
+    model = tiny_family_model(TINY_MOE_FAMILIES["glm4_moe_lite"])
+    with caplog.at_level(logging.INFO, logger="halo.trainers.preference.smpo"):
+        trainer = _trainer(model, tmp_path)
+    assert (trainer._flattens_rows, trainer._shares_prompts) == (True, False)
+    assert "prompt with both answers: tree packing is not available" in caplog.text
+
+
 def test_rank_zero_logs_the_choice(tmp_path, caplog):
     model = _gpt_oss("neutralized")
     with caplog.at_level(logging.INFO, logger="halo.trainers.preference.smpo"):
         _trainer(model, tmp_path)
         _trainer(model, tmp_path, "eager")
-    assert "flattens each batch" in caplog.text and "forwards padded batches: padding_free requires" in caplog.text
+    assert "flattens each batch" in caplog.text and "each pair's prompt once" in caplog.text
+    assert "forwards padded batches: padding_free requires" in caplog.text
 
 
 if __name__ == "__main__":

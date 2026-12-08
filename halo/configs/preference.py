@@ -133,7 +133,7 @@ class SMPOConfig(
         default=None,
         metadata={
             "help": "Flatten the batch into one varlen sequence instead of padding it. Unset = flatten where the model, "
-            "its attention backend and the parallel layout are verified for it, else pad. true needs a "
+            "its attention backend and the parallel layout are verified for it, else pad. true repeats each prompt and needs a "
             "varlen Flash Attention kernel (FA2/FA3/FA4) and raises on any other implementation, "
             "the sdpa the script defaults to under reset_sinks: true included. Incompatible with CP, PP and VLM runs."
         },

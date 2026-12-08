@@ -7,7 +7,8 @@ logits, language-model loss and gradients it gets when packed flat, at fewer tok
 
 ![Three rows that share a prefix, packed flat with the prefix repeated per row and packed as a tree with the prefix once and one branch per row, each branch continuing the prefix's positions; in the tree row a token attends the prefix and its own branch, never a sibling](../assets/diagrams/tree_packing_layout.png)
 
-SFT only (`scripts/training/sft.py`), raw (not pre-processed) text datasets: GPT-OSS, Qwen3 and
+`tree_packing` is SFT only (`scripts/training/sft.py`; SMPO shares a pair's prompt
+[on its own](../training-methods/preference/smpo.md#flattened-batches)), raw (not pre-processed) text datasets: GPT-OSS, Qwen3 and
 Qwen3.5/3.6 (dense and MoE) on `flash_attention_4` or `flash_attention_2`, and GLM-5 Next on its SDPA
 backend.
 
