@@ -14,7 +14,6 @@ takes raw message rows plus ``images``, processed in the collator, and excludes 
 
 import logging
 from collections.abc import Callable
-from contextlib import AbstractContextManager, nullcontext
 from typing import Any, Literal
 
 import torch
@@ -50,13 +49,11 @@ from halo.models.moe.balancing import expert_load_token_weights
 from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
-from halo.trainers.kept_layers_per_step import KeptLayersPerStep, resolve_kept_layers
 from halo.trainers.loop.evaluation import split_rows_head, split_rows_mean
 from halo.trainers.metrics.stored_metrics import StoredMetricsMixin
 from halo.trainers.parallelism.pipeline_loss_adapter import PipelineLossAdapter
 from halo.trainers.preference.moved_pairs import move_pairs
 from halo.trainers.preference.pair_rows import (
-    FlatRow,
     flat_row_markers,
     flatten_pairs,
     log_flattening,
@@ -204,13 +201,6 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         elif varlen:
             log_varlen("SMPO")
             self._segment_markers = flat_row_markers(base_transformers_model(model).config)
-        self.kept_layers_per_step = resolve_kept_layers(
-            "SMPO",
-            args.kept_layers_per_step,
-            able=bool(self._flattens_rows and args.gradient_checkpointing),
-            why_not=None if self._flattens_rows else "it forwards padded batches",
-        )
-        self._kept_layers = KeptLayersPerStep("SMPO")
         # padding_free: true is the plain flattened batch, also for models not verified for the rest.
         chose_flattening = args.padding_free is None and self._flattens_rows
         self._shares_prompts = chose_flattening and resolve_prompt_sharing("SMPO", model, args)
@@ -519,14 +509,6 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         # collator input would be pruned here alone.
         super()._set_signature_columns_if_needed()
 
-    def _keeping_layers(self, model: nn.Module, row: FlatRow) -> AbstractContextManager:
-        """COLLECTIVE on a training step with kept_layers_per_step. The step's sizes are the row's tokens and the
-        positions whose logits it computes."""
-        if not self.kept_layers_per_step:
-            return nullcontext()
-        input_ids = row.forward_kwargs["input_ids"]
-        return self._kept_layers.keeping(model, (input_ids.numel(), row.targets.numel()), input_ids.device)
-
     def _forward_padding_free(
         self,
         model: nn.Module,
@@ -556,7 +538,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
             scored_only=self._keeps_answer_logits,
         )
         targets, sequence = row.targets, row.sequence
-        with expert_load_token_weights(row.prompt_weights), self._keeping_layers(model, row):
+        with expert_load_token_weights(row.prompt_weights):
             flat_logits = model(**row.forward_kwargs, use_cache=False).logits
 
         flat_mask = targets != LABEL_IGNORE_INDEX

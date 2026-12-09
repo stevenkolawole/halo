@@ -24,8 +24,6 @@ from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models.attention.gpt_oss_sinks import neutralized_sink_value
 from halo.models.attention.selection import effective_attn_implementation
 from halo.models.introspection.config_access import text_config
-from halo.models.kept_layers import DeviceMemory
-from halo.trainers.kept_layers_per_step import KeptLayersPerStep
 from halo.trainers.preference import smpo as smpo_module
 from halo.trainers.preference.moved_pairs import plan_pairs
 from halo.trainers.preference.preference_rules import find_flattening_refusal
@@ -710,42 +708,6 @@ if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
 
 
-@pytest.mark.parametrize("usable", [0, 10**15], ids=["keeps_none", "keeps_all"])
-def test_kept_layers_train_as_full_checkpointing(tmp_path, usable):
-    model = _gpt_oss("neutralized")
-    runs = []
-    for kept in (True, False):
-        trainer = _trainer(model, tmp_path / str(kept), gradient_checkpointing=True, kept_layers_per_step=kept)
-        trainer.model.gradient_checkpointing_enable({"use_reentrant": False})
-        trainer.model.train()
-        trainer._kept_layers = KeptLayersPerStep(
-            "SMPO", DeviceMemory(lambda: 0, lambda: 0, lambda: None, lambda: usable, lambda: 1)
-        )
-        runs.append([_step(trainer) for _ in range(2)])
-        if kept:
-            assert trainer._kept_layers.count == (0 if usable == 0 else len(trainer._kept_layers.kept.layers))
-    for kept, plain in zip(*runs, strict=True):
-        _assert_same_step(kept, plain, 0.0)
-
-
-@pytest.mark.parametrize(
-    ("checkpointing", "padding_free", "expected"), [(True, None, True), (False, None, False), (True, False, False)]
-)
-def test_kept_layers_are_on_by_default_where_they_can_run(
-    tmp_path, monkeypatch, checkpointing, padding_free, expected
-):
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    trainer = _trainer(
-        _gpt_oss("neutralized"), tmp_path, gradient_checkpointing=checkpointing, padding_free=padding_free
-    )
-    assert trainer.kept_layers_per_step is expected
-
-
-def test_kept_layers_need_flattened_checkpointed_rows(tmp_path):
-    with pytest.raises(ValueError, match="kept_layers_per_step"):
-        _trainer(_gpt_oss("neutralized"), tmp_path, gradient_checkpointing=False, kept_layers_per_step=True)
-
-
 @pytest.mark.parametrize("family", ["qwen3", "llama"])
 def test_joined_rows_share_prompts_on_varlen_where_the_config_asks_for_sdpa(tmp_path, monkeypatch, family):
     """The choice only: tree rows on the CPU stand-in run on FA4's reference kernel (the tests above), and the GPU job
@@ -755,7 +717,7 @@ def test_joined_rows_share_prompts_on_varlen_where_the_config_asks_for_sdpa(tmp_
     plain = _trainer(model, tmp_path / "sdpa", "sdpa")
     assert not plain._shares_prompts and plain.model.config._attn_implementation == "sdpa"
     patched = flash_here(monkeypatch)
-    varlen = _trainer(model, tmp_path / "varlen", "sdpa", kept_layers_per_step=False)
+    varlen = _trainer(model, tmp_path / "varlen", "sdpa")
     assert varlen._flattens_rows and varlen._shares_prompts
     assert effective_attn_implementation(varlen.model.config) == "flash_attention_2"
     assert patched and set(patched) == {"flash_attention_2"}
