@@ -4,6 +4,7 @@ row's calls read the keys its plan gathers for each query's path, on the same ke
 
 from __future__ import annotations
 
+import functools
 import logging
 
 import torch
@@ -531,6 +532,64 @@ def flex_sliding_attention(
     )
 
 
+def flash_sliding_enabled() -> bool:
+    return env_flag("HALO_FLEX_SLIDING_FLASH", True)
+
+
+@functools.cache
+def _flash_varlen_kernel(capability: tuple[int, int]):
+    """FlashAttention's varlen kernel for windowed tree calls on Hopper (compute capability 9.x): FA3's interface,
+    else FA2's. ``None`` elsewhere: Blackwell keeps its tuned FlexAttention tiles, and the 99 KiB cards keep theirs."""
+    if capability[0] != 9:
+        return None
+    try:
+        from flash_attn_interface import flash_attn_varlen_func  # noqa: PLC0415  (FA3, the Hopper image)
+    except ImportError:
+        try:
+            from flash_attn import flash_attn_varlen_func  # noqa: PLC0415  (FA2)
+        except ImportError:
+            return None
+    return flash_attn_varlen_func
+
+
+def _flash_sliding_kernel(query: torch.Tensor, value: torch.Tensor, sliding_window: int | None):
+    """The varlen kernel a sliding tree call runs on, or ``None`` for FlexAttention: one row, equal head widths
+    flash takes, 16-bit inputs after autocast."""
+    if (
+        sliding_window is None
+        or not query.is_cuda
+        or query.shape[0] != 1
+        or query.shape[-1] != value.shape[-1]
+        or query.shape[-1] > FLASH_MAX_HEAD_DIM
+        or not flash_sliding_enabled()
+    ):
+        return None
+    return _flash_varlen_kernel(torch.cuda.get_device_capability(query.device))
+
+
+def _flash_sliding_attention(kernel, query, key, value, plan: dict, part: dict, window: int, scale: float):
+    """A windowed tree call on FlashAttention's varlen kernel: each sequence's queries are its own run, aligned
+    bottom-right to the keys gathered for its path, and see the ``window`` keys up to themselves, the bounds of
+    :func:`tree_key_bounds`. Grouped KV heads are read as they are. Returns ``[1, S, H, D]``."""
+    query, key, value = to_autocast_dtype(query, key, value)
+    q, k, v = (states[0].transpose(0, 1) for states in (query, key, value))
+    with torch.autocast(query.device.type, enabled=False):
+        out = kernel(
+            q,
+            k,
+            v,
+            cu_seqlens_q=plan["cu_seqlens_q"],
+            cu_seqlens_k=part["cu_seqlens_k"],
+            max_seqlen_q=int(plan["max_seqlen_q"]),
+            max_seqlen_k=int(part["max_seqlen_k"]),
+            softmax_scale=scale,
+            causal=True,
+            window_size=(window - 1, 0),
+        )
+    out = out[0] if isinstance(out, tuple) else out  # FA3 builds differ on returning the log-sum-exp
+    return out.unsqueeze(0)
+
+
 def tree_key_bounds(plan: dict, part: dict, window: int | None, q_len: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Per query of a tree row ``q_len`` tokens long, the first and last of the keys ``part`` of ``plan`` gathers for
     its sequence (its path above, then its own run), as int32 ``[Q]``: from the sequence's first key, or ``window``
@@ -568,8 +627,9 @@ def _tree_attention(
     sliding_window: int | None,
     **kwargs,
 ) -> torch.Tensor:
-    """A tree row's call on the keys its plan gathers per sequence: mem-efficient-only heads past the matmul budget on
-    mem-efficient attention per sequence, FlexAttention where :func:`_flex_serves` would take the call, and every other
+    """A tree row's call on the keys its plan gathers per sequence: windowed calls on FlashAttention's varlen kernel on
+    Hopper (:func:`_flash_sliding_kernel`), mem-efficient-only heads past the matmul budget on mem-efficient attention
+    per sequence, FlexAttention where :func:`_flex_serves` would take the call, and every other
     call under the dense mask of :func:`tree_key_bounds`. Raises ``ValueError`` on a plan it cannot read."""
     if "full" not in plan or "q_index" in plan["full"] or "sparse" in plan:
         raise ValueError(
@@ -581,6 +641,9 @@ def _tree_attention(
     key, value = (GatherTokens.apply(states, part["k_index"], 2) for states in (key, value))
     q_len = query.shape[-2]
     scale = query.shape[-1] ** -0.5 if scaling is None else scaling
+    flash = _flash_sliding_kernel(query, value, sliding_window)
+    if flash is not None:
+        return _flash_sliding_attention(flash, query, key, value, plan, part, sliding_window, scale)
     mem_efficient_only = query.is_cuda and _is_mem_efficient_only_call(query, value, sliding_window)
     if mem_efficient_only and not _fits_matmul_budget(query, key):
         sequences = (plan["cu_seqlens_q"], part["cu_seqlens_k"], plan["max_seqlen_q"], part["max_seqlen_k"])

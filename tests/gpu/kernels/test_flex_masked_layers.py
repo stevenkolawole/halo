@@ -460,6 +460,7 @@ def test_gemma4_tree_calls_match_fp64_no_worse_than_sdpa():
         module = causal_attention(group, 1, dim, 1.0, sliding_window=window)
         with (
             patch.object(sdpa_flex_sliding, "MATMUL_GLOBAL_BUDGET_BYTES", 0),
+            patch.object(sdpa_flex_sliding, "_flash_sliding_kernel", lambda *_: None),  # FlexAttention under test
             patch.object(sdpa_flex_sliding, "_compiled_flex", _counting(flex_attention, flex_calls)),
             patch.object(
                 sdpa_flex_sliding._VarlenCausalAttention,
@@ -488,6 +489,50 @@ def test_gemma4_tree_calls_match_fp64_no_worse_than_sdpa():
         sdpa = _errors(ref, (q2.grad, k2.grad, v2.grad), expected, expected_grads)
         for label, error, floor in zip(("output", "dq", "dk", "dv"), got, sdpa, strict=True):
             assert error <= 1.5 * floor + 1e-4, f"head_dim {dim} {label}: {error:.2e} against SDPA's {floor:.2e}"
+
+
+# A row of the size the kit's Gemma 4 SMPO row forwards per GPU (about 3,500 tokens, 4 pairs), and the long pairs above.
+FLASH_ROWS = ([(500, 250, 200), (900, 400, 350), (200, 150, 120), (300, 80, 50)], TREE_PAIRS)
+
+
+def _flash_or_flex(q, k, v, plan, window, grad, flash: bool):
+    """The sliding call of a shared row on FlashAttention's varlen kernel or on FlexAttention, with its gradients."""
+    q, k, v = (t.detach().clone().requires_grad_() for t in (q, k, v))
+    group = q.shape[1] // k.shape[1]
+    module = causal_attention(group, 1, q.shape[-1], 1.0, sliding_window=window)
+    flash_calls = []
+    kernel = sdpa_flex_sliding._flash_sliding_kernel(q, v, window)
+    assert kernel is not None, "premise: FlashAttention's varlen kernel loads on this GPU"
+    choice = (lambda *_: _counting(kernel, flash_calls)) if flash else (lambda *_: None)
+    with patch.object(sdpa_flex_sliding, "_flash_sliding_kernel", choice):
+        out, _ = sdpa_flex_sliding.flex_sliding_attention(
+            module, q, k, v, None, scaling=1.0, sliding_window=window, **{TREE_ATTENTION_KEY: plan}
+        )
+    assert len(flash_calls) == (1 if flash else 0), "the kernel under test ran"
+    out.backward(grad)
+    return out, (q.grad, k.grad, v.grad)
+
+
+def test_gemma4_sliding_tree_call_on_flash_matches_fp64_no_worse_than_flex():
+    """A shared-prompt row's sliding call at Gemma 4's shapes (16 query and 8 KV heads of 256, window 1,024) on
+    FlashAttention's varlen kernel, within 1.5x FlexAttention's error against fp64 under the same gathered keys."""
+    window = 1024
+    for pairs in FLASH_ROWS:
+        _, plan = _shared_row(pairs, window)
+        seq = int(plan["cu_seqlens_q"][-1])
+        generator = torch.Generator(device="cuda").manual_seed(seq)
+        q = _rms_normed(1, 16, seq, 256, generator=generator)
+        k = _rms_normed(1, 8, seq, 256, generator=generator)
+        v = _rms_normed(1, 8, seq, 256, generator=generator)
+        grad = torch.randn(1, seq, 16, 256, device="cuda", generator=generator).bfloat16()
+        q64, k64, v64 = (t.double().requires_grad_() for t in (q, k, v))
+        expected, _ = _tree_reference(q64, k64, v64, plan, window, 1.0)
+        expected.backward(grad.double())
+        expected_grads = (q64.grad, k64.grad, v64.grad)
+        flash = _errors(*_flash_or_flex(q, k, v, plan, window, grad, True), expected, expected_grads)
+        flex = _errors(*_flash_or_flex(q, k, v, plan, window, grad, False), expected, expected_grads)
+        for label, got, floor in zip(("output", "dq", "dk", "dv"), flash, flex, strict=True):
+            assert got <= 1.5 * floor + 1e-4, f"{seq} tokens {label}: flash {got:.2e} against flex {floor:.2e}"
 
 
 def test_a_warmed_gemma4_runs_shared_prompt_rows_without_compiling():
@@ -573,6 +618,11 @@ def run(ctx) -> dict:
     )
     record_check(
         checks, "gemma4_tree_calls_match_fp64_no_worse_than_sdpa", test_gemma4_tree_calls_match_fp64_no_worse_than_sdpa
+    )
+    record_check(
+        checks,
+        "gemma4_sliding_tree_call_on_flash_matches_fp64_no_worse_than_flex",
+        test_gemma4_sliding_tree_call_on_flash_matches_fp64_no_worse_than_flex,
     )
     record_check(
         checks,
