@@ -115,12 +115,7 @@ class _Fp8Linear(torch.autograd.Function):
 
 
 def _fp8_forward(self: nn.Linear, x: torch.Tensor) -> torch.Tensor:
-    if (
-        STATE.mode == "off"
-        or not torch.is_grad_enabled()
-        or x.dtype != torch.bfloat16
-        or self.weight.dtype != torch.bfloat16
-    ):
+    if STATE.mode == "off" or x.dtype != torch.bfloat16 or self.weight.dtype != torch.bfloat16:
         return F.linear(x, self.weight, self.bias)
     STATE.calls += 1
     return _Fp8Linear.apply(x, self.weight, self.bias, STATE.mode == "forward_backward", STATE.scaling == "rowwise")
@@ -128,8 +123,9 @@ def _fp8_forward(self: nn.Linear, x: torch.Tensor) -> torch.Tensor:
 
 def apply_fp8_linears(layers: Iterable[nn.Module], mode: Fp8Mode, scaling: Fp8Scaling = "tensorwise") -> int:
     """Installs the FP8 forward on every ``nn.Linear`` inside ``layers`` (the text decoder's layers) whose sizes
-    ``_scaled_mm`` accepts, and sets the mode; returns the count. Forwards without a gradient (a reference model, a
-    no-grad scoring pass) stay in bf16."""
+    ``_scaled_mm`` accepts, and sets the mode; returns the count. A no-grad forward of these layers runs as the training forward does,
+    so scores taken without a gradient (old log-probabilities) match the trained forward; a separate reference model is
+    not converted."""
     if mode not in ("forward_backward", "backward") or scaling not in ("tensorwise", "rowwise"):
         raise ValueError(
             f"fp8_linears={mode!r}, fp8_scaling={scaling!r}: expected forward_backward or backward, and tensorwise or rowwise"

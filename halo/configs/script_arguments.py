@@ -294,7 +294,7 @@ class CommonScriptArguments(TorchProfilerArguments, CheckpointArguments, ModelLo
             "help": "FP8 products (torch._scaled_mm, Hopper and newer) in the text decoder's linear layers: "
             "'forward_backward' runs all three products of each layer in FP8, 'backward' only the two backward ones, so "
             "the loss is bf16's. Norms, embeddings and the output layer stay bf16; weights and optimizer state keep their "
-            "dtype; forwards without a gradient stay bf16."
+            "dtype; no-grad forwards of the trained model use the same products, a separate reference model stays bf16."
         },
     )
     fp8_scaling: Literal["tensorwise", "rowwise"] = field(

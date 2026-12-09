@@ -60,13 +60,15 @@ def test_products_stay_near_bf16_and_backward_mode_keeps_the_forward(scaling):
     assert 0 < _relative(grad_x, reference[2]) < 0.15
 
 
-def test_no_gradient_forward_and_off_mode_are_bf16():
+def test_a_no_gradient_forward_matches_the_trained_forward_and_off_mode_is_bf16():
     x = torch.randn(3, 16, 64).to(torch.bfloat16)
     layers = _layers()
-    expected = layers[0](x)
+    plain = layers[0](x)
     apply_fp8_linears(layers, "forward_backward")
+    trained = layers[0](x)
     with torch.no_grad():
-        assert torch.equal(layers[0](x), expected)
+        assert torch.equal(layers[0](x), trained)
+    assert not torch.equal(trained, plain)
     calls = fp8_linear.STATE.calls
     with fp8_mode("off"):
         assert torch.equal(_run(layers, x)[0], _run(_layers(), x)[0])
