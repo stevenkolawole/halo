@@ -1,11 +1,13 @@
 """Gemma 4's text decoder layer with its norm-plus-residual pairs and its rotary embedding compiled: each pair (the
 attention's output norm and residual add, the MoE block's two output norms and their sum, the feed-forward output norm
 and residual add) and ``apply_rotary_pos_emb`` run as one compiled function on tensors, the norm's weight and epsilon
-passed in, so one graph serves every layer and row length."""
+passed in, so one graph serves every layer and row length. Under ``HALO_EP_SHARED_OVERLAP`` the dense MLP, which reads
+the same layer input as the experts, runs on a side stream beside the router and the expert exchange."""
 
 import torch
 from transformers.models.gemma4 import modeling_gemma4
 
+from halo.env import env_flag
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
 
@@ -13,6 +15,9 @@ _LAYER = modeling_gemma4.Gemma4TextDecoderLayer
 
 UPSTREAM_LAYER_FORWARD = _LAYER.forward
 UPSTREAM_ROTARY = modeling_gemma4.apply_rotary_pos_emb
+
+dense_overlap_enabled = env_flag("HALO_EP_SHARED_OVERLAP")
+_dense_streams: dict[int, torch.cuda.Stream] = {}
 
 
 def _rms_norm(hidden: torch.Tensor, weight: torch.Tensor | None, eps: float) -> torch.Tensor:
@@ -41,6 +46,13 @@ def _weight(norm) -> torch.Tensor | None:
     return norm.weight if norm.with_scale else None
 
 
+def _dense_stream(device: torch.device) -> torch.cuda.Stream:
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    if index not in _dense_streams:
+        _dense_streams[index] = torch.cuda.Stream(device=index)
+    return _dense_streams[index]
+
+
 def _layer_forward(
     self,
     hidden_states: torch.Tensor,
@@ -66,11 +78,26 @@ def _layer_forward(
     hidden_states = _compiled_norm_add(hidden_states, _weight(norm), norm.eps, residual)
 
     residual = hidden_states
-    hidden_states = self.mlp(self.pre_feedforward_layernorm(hidden_states))
+    side = (
+        _dense_stream(residual.device)
+        if dense_overlap_enabled and self.enable_moe_block and residual.is_cuda
+        else None
+    )
+    if side is None:
+        hidden_states = self.mlp(self.pre_feedforward_layernorm(residual))
+    else:
+        # Launched before the dispatch, whose host wait for the receive counts then leaves the GPU this work to run.
+        current = torch.cuda.current_stream()
+        side.wait_stream(current)
+        with torch.cuda.stream(side):
+            hidden_states = self.mlp(self.pre_feedforward_layernorm(residual))
     if self.enable_moe_block:
         flat = residual.reshape(-1, residual.shape[-1])
         _, top_k_weights, top_k_index = self.router(flat)
         experts = self.experts(self.pre_feedforward_layernorm_2(flat), top_k_index, top_k_weights)
+        if side is not None:
+            current.wait_stream(side)
+            hidden_states.record_stream(current)
         first, second = self.post_feedforward_layernorm_1, self.post_feedforward_layernorm_2
         hidden_states = _compiled_norm_sum(
             hidden_states, _weight(first), experts.reshape(residual.shape), _weight(second), first.eps
