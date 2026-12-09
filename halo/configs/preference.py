@@ -117,6 +117,15 @@ class SMPOConfig(
     bf16: bool | None = field(
         default=None, metadata={"help": "Use bf16 mixed precision. Defaults to True if fp16 is False."}
     )
+    kept_layers_per_step: bool | None = field(
+        default=None,
+        metadata={
+            "help": "Unset: on wherever SMPO flattens its rows under gradient_checkpointing. Before each training step, "
+            "keep the activations of as many of the last decoder layers as the step's token counts allow, from a "
+            "memory line measured in the run, one count agreed by every rank. Losses and gradients are those of full "
+            "checkpointing. See halo/trainers/kept_layers_per_step.py."
+        },
+    )
     beta: float = field(default=1.2, metadata={"help": "Scale of the margin logit before the margin loss."})
     target_margin: float = field(
         default=0.35, metadata={"help": "Target margin for chosen vs rejected log prob ratio."}

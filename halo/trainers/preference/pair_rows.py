@@ -10,13 +10,21 @@ from typing import NamedTuple
 import torch
 import torch.nn as nn
 from accelerate.utils import send_to_device
+from transformers.utils import is_flash_attn_2_available
 
 from halo.data.collators.smpo import share_pair_prompts
+from halo.hardware import supports_flash_attention
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, next_token_targets
 from halo.model_loading.dtype import resolve_training_dtype
+from halo.model_loading.model_preparation import apply_family_patches
 from halo.model_loading.parallel.whole_model import warm_tree_attention_kernels
 from halo.models.attention.gpt_oss_sinks import is_sink_key
-from halo.models.attention.selection import effective_attn_implementation, is_flash_attn_implementation
+from halo.models.attention.selection import (
+    effective_attn_implementation,
+    has_attention_logit_softcap,
+    has_head_dim_beyond_flash,
+    is_flash_attn_implementation,
+)
 from halo.models.attention.tree import install_tree_attention, resolve_tree_plan_options
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -33,6 +41,38 @@ def log_flattening(method: str, refusal: str | None) -> None:
             if refusal is None
             else f"{method} forwards padded batches: {refusal}"
         )
+
+
+def varlen_in_place_of_sdpa(models: list[nn.Module]) -> bool:
+    """Where the config asks for SDPA and FlashAttention 2 runs here, joined rows take its varlen kernel, which this sets
+    on ``models``: SDPA would need a dense block mask over every joined token, and tree attention runs on flash kernels
+    only. The attention of each row is the same; on the KTO row at batch 8 on an H200 the 8 full-attention layers took
+    11.1 ms per step against 125 ms, with outputs and gradients as near float32 (runs/dense_models/results/fa3_kto).
+    The caller sets SDPA back where its rows stay padded."""
+    if not (torch.cuda.is_available() and is_flash_attn_2_available() and supports_flash_attention()):
+        return False
+    for model in models:
+        config = base_transformers_model(model).config
+        if effective_attn_implementation(config) != "sdpa" or has_head_dim_beyond_flash(config):
+            return False
+        if has_attention_logit_softcap(config):
+            return False
+    set_attention(models, "flash_attention_2")
+    return True
+
+
+def set_attention(models: list[nn.Module], attn_implementation: str) -> None:
+    """On the loaded models' configs (each level, as the load resolves it), with the family patches the load applies."""
+    for model in models:
+        config = base_transformers_model(model).config
+        for level in {id(c): c for c in (config, config.get_text_config())}.values():
+            level._attn_implementation = attn_implementation
+        apply_family_patches(config, attn_implementation)
+
+
+def log_varlen(method: str) -> None:
+    if is_global_main_process():
+        logger.info(f"{method}'s joined rows run FlashAttention 2's varlen kernel in place of SDPA's block mask.")
 
 
 def resolve_prompt_sharing(method: str, model: nn.Module, args) -> bool:

@@ -19,6 +19,7 @@ from halo.data.collators.factory import select_data_collator
 from halo.model_loading.model_preparation import apply_family_patches
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from halo.models.segment_markers import segment_markers_for
+from halo.trainers.preference import pair_rows
 from tests.common.tiny_models import (
     TINY_DENSE_ATTENTION_FAMILIES,
     TINY_DENSE_FAMILIES,
@@ -499,3 +500,16 @@ def report(findings: list[str]) -> None:
 
 def main(name: str) -> None:
     report(family_findings(name))
+
+
+def flash_here(monkeypatch, attn_implementation: str = "flash_attention_2") -> list[str]:
+    """A CUDA host with FlashAttention 2, for the preference trainers' choice of kernel only; the kernel is the
+    reference stand-in. Returns the backends the load's family patches were applied for, which here are only recorded."""
+    install_reference_flash(attn_implementation=attn_implementation)
+    flash_utils._pad_fn, flash_utils._unpad_fn = flash_utils._pad_input, flash_utils._unpad_input
+    monkeypatch.setattr(pair_rows.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(pair_rows, "is_flash_attn_2_available", lambda: True)
+    monkeypatch.setattr(pair_rows, "supports_flash_attention", lambda: True)
+    patched = []
+    monkeypatch.setattr(pair_rows, "apply_family_patches", lambda config, attn: patched.append(attn))
+    return patched

@@ -20,8 +20,11 @@ from halo.trainers.preference.pair_rows import (
     flat_row_markers,
     flatten_pairs,
     log_flattening,
+    log_varlen,
     resolve_prompt_sharing,
+    set_attention,
     takes_logits_to_keep,
+    varlen_in_place_of_sdpa,
 )
 from halo.trainers.preference.preference_rules import find_flattening_refusal
 
@@ -46,7 +49,12 @@ class FlatDPOMixin:
 
     def _configure_distributed_modes(self) -> None:
         """COLLECTIVE. The layout is chosen before the wrap, as tree attention is installed on the bare model."""
+        varlen = varlen_in_place_of_sdpa(self._scored_models())
         refusal = self._find_flat_dpo_refusal()
+        if varlen and refusal is not None:  # the rows stay padded, so SDPA serves them as the config asked
+            set_attention(self._scored_models(), "sdpa")
+        elif varlen:
+            log_varlen("DPO")
         log_flattening("DPO", refusal)
         self._flattens_rows = refusal is None
         if self._flattens_rows:

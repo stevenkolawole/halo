@@ -12,19 +12,10 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers.utils import is_flash_attn_2_available
 from trl.trainer.kto_trainer import DataCollatorForUnpairedPreference
 
 from halo.data.completion_spans import completion_labels
-from halo.hardware import supports_flash_attention
-from halo.model_loading.model_preparation import apply_family_patches
-from halo.models.attention.selection import (
-    effective_attn_implementation,
-    has_attention_logit_softcap,
-    has_head_dim_beyond_flash,
-    is_flash_attn_implementation,
-)
-from halo.models.introspection.unwrapping import base_transformers_model
+from halo.models.attention.selection import effective_attn_implementation, is_flash_attn_implementation
 from halo.models.kept_layers import CUDA_MEMORY, DeviceMemory, KeptLayers
 from halo.runtime.collectives import all_gather_cat
 from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
@@ -34,7 +25,10 @@ from halo.trainers.preference.pair_rows import (
     flat_row_markers,
     flatten_pairs,
     log_flattening,
+    log_varlen,
+    set_attention,
     takes_logits_to_keep,
+    varlen_in_place_of_sdpa,
 )
 from halo.trainers.preference.preference_rules import find_flattening_refusal
 
@@ -70,12 +64,12 @@ class FlatKTOMixin:
         super().__init__(*args, **kwargs)
 
     def _configure_distributed_modes(self) -> None:
-        varlen = self._varlen_in_place_of_sdpa()
+        varlen = varlen_in_place_of_sdpa(self._scored_models())
         refusal = self._find_flat_kto_refusal()
         if varlen and refusal is not None:  # the rows stay padded, so SDPA serves them as the config asked
-            self._set_attention("sdpa")
-        elif varlen and is_global_main_process():
-            logger.info("KTO's joined rows run FlashAttention 2's varlen kernel in place of SDPA's block mask.")
+            set_attention(self._scored_models(), "sdpa")
+        elif varlen:
+            log_varlen("KTO")
         log_flattening("KTO", refusal)
         self._flattens_rows = refusal is None
         able = bool(self._flattens_rows and self.args.gradient_checkpointing)
@@ -94,30 +88,6 @@ class FlatKTOMixin:
             if self._moves_rows and is_global_main_process():
                 logger.info("KTO evens out rows across ranks: a row may train away from the rank that drew it.")
         super()._configure_distributed_modes()
-
-    def _varlen_in_place_of_sdpa(self) -> bool:
-        """Where the config asks for SDPA and FlashAttention 2 runs here, joined rows take its varlen kernel: SDPA would
-        need a dense block mask over every joined token. The attention of each row is the same; on the KTO row at batch
-        8 on an H200 the 8 full-attention layers took 11.1 ms per step against 125 ms, with outputs and gradients as
-        near float32 (runs/dense_models/results/fa3_kto)."""
-        if not (torch.cuda.is_available() and is_flash_attn_2_available() and supports_flash_attention()):
-            return False
-        for model in self._scored_models():
-            config = base_transformers_model(model).config
-            if effective_attn_implementation(config) != "sdpa" or has_head_dim_beyond_flash(config):
-                return False
-            if has_attention_logit_softcap(config):
-                return False
-        self._set_attention("flash_attention_2")
-        return True
-
-    def _set_attention(self, attn_implementation: str) -> None:
-        """On the loaded models' configs (each level, as the load resolves it), with the family patches the load applies."""
-        for model in self._scored_models():
-            config = base_transformers_model(model).config
-            for level in {id(c): c for c in (config, config.get_text_config())}.values():
-                level._attn_implementation = attn_implementation
-            apply_family_patches(config, attn_implementation)
 
     def _scored_models(self) -> list[nn.Module]:
         return [self.model] if self.ref_model is None else [self.model, self.ref_model]

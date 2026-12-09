@@ -390,6 +390,7 @@ The class also overrides four `TrainingArguments` defaults: `learning_rate=1e-6`
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
+| `kept_layers_per_step` | `bool \| None` | `None` | Unset: on where SMPO flattens its rows under `gradient_checkpointing` on a GPU, off elsewhere. Set `true`, it is refused without checkpointing or flattened rows. Before each training step the last decoder layers keep their activations while a memory line measured in the run says they fit, one count for every rank (`halo/trainers/kept_layers_per_step.py`). Losses and gradients are those of full checkpointing. |
 | `beta` | `float` | `1.2` | Temperature controlling loss sensitivity. Higher = stronger preference signal. |
 | `target_margin` | `float` | `0.35` | Target margin for the chosen/rejected log-prob ratio; `>= 0`. |
 | `loss_type` | `"sigmoid" \| "hinge" \| "ipo" \| "smooth_lower_bound"` | `"smooth_lower_bound"` | `sigmoid` (margin violation), `hinge` (hard margin), `ipo` (squared), `smooth_lower_bound` (squared hinge, smooth near boundary; recommended). |
