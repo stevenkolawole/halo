@@ -21,7 +21,12 @@ from halo.distributed.fsdp import (
     mixed_precision_policy,
     reshard_fsdp2_modules,
 )
-from halo.distributed.transfer_savings import EARLY_OUTPUT_LAYER_ENV, EMBEDDING_ROWS_ENV
+from halo.distributed.transfer_savings import (
+    EARLY_OUTPUT_LAYER_ENV,
+    EMBEDDING_ROWS_ENV,
+    keep_embedding_rows_on_their_owners,
+    output_layer_for_its_own_group,
+)
 from halo.runtime.dtensor import to_local
 from halo.trainers.preference import smpo as smpo_module
 from halo.trainers.preference.smpo import SMPOTrainer
@@ -210,6 +215,37 @@ def _training_rank(rank: int, tmp_path: str) -> None:
 
 def test_the_savings_take_the_same_clipped_optimizer_steps(tmp_path):
     run_gloo_ranks(_training_rank, RANKS, str(tmp_path))
+
+
+class _Tied(torch.nn.Module):
+    """A model whose output layer reads its input embedding's weight, which neither saving covers."""
+
+    def __init__(self):
+        super().__init__()
+        self.embed, self.head = torch.nn.Embedding(8, 4), torch.nn.Linear(4, 8, bias=False)
+        self.head.weight = self.embed.weight
+
+    def get_input_embeddings(self):
+        return self.embed
+
+    def get_output_embeddings(self):
+        return self.head
+
+
+def test_the_savings_are_left_out_where_they_do_not_hold_unless_asked_for(monkeypatch):
+    model, mesh = _Tied(), SimpleNamespace(ndim=1, size=lambda: 2)
+    for name in (EMBEDDING_ROWS_ENV, EARLY_OUTPUT_LAYER_ENV):
+        monkeypatch.delenv(name, raising=False)
+    assert keep_embedding_rows_on_their_owners(model, mesh) is None
+    assert output_layer_for_its_own_group(model) is None
+    for name, apply in (
+        (EMBEDDING_ROWS_ENV, lambda: keep_embedding_rows_on_their_owners(model, mesh)),
+        (EARLY_OUTPUT_LAYER_ENV, lambda: output_layer_for_its_own_group(model)),
+    ):
+        monkeypatch.setenv(name, "1")
+        with pytest.raises(ValueError, match="tied"):
+            apply()
+        monkeypatch.delenv(name)
 
 
 if __name__ == "__main__":

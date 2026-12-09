@@ -1,13 +1,14 @@
-"""Two opt-in savings on what FSDP2 moves between data-parallel ranks at every step. Both train the same step up to the
-order in which ranks' gradients are summed.
+"""Two savings on what FSDP2 moves between data-parallel ranks at every step, on by default where the model allows them.
+Both train the same step up to the order in which ranks' gradients are summed. Unset, each applies where its conditions
+hold; ``=1`` raises where they do not; ``=0`` turns it off.
 
-``HALO_FSDP_EMBEDDING_ROWS=1``: a step embeds a few hundred distinct ids, and FSDP2 gathers and reduces the whole
+``HALO_FSDP_EMBEDDING_ROWS``: a step embeds a few hundred distinct ids, and FSDP2 gathers and reduces the whole
 embedding matrix for them. Each rank keeps its dim-0 chunk of the matrix, FSDP2's own shard and DTensor placement,
 outside the shard groups. A forward fetches the rows any rank embeds, and the backward returns their gradients to the
 ranks that own them; the owner's gradient covers every row of its chunk, zero where no rank embedded one, so the
 optimizer steps the chunk as it steps FSDP2's shard.
 
-``HALO_FSDP_EARLY_OUTPUT_LAYER=1``: the output layer shares the root's shard group, gathered before the forward and
+``HALO_FSDP_EARLY_OUTPUT_LAYER``: the output layer shares the root's shard group, gathered before the forward and
 reduced after the whole backward. As a group of its own it is gathered while the layers below it run, and reduced when
 the backward leaves it."""
 
@@ -18,7 +19,7 @@ from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor, Shard
 
-from halo.env import env_flag
+from halo.env import env_flag, env_str
 from halo.runtime.dtensor import to_local
 
 EMBEDDING_ROWS_ENV = "HALO_FSDP_EMBEDDING_ROWS"
@@ -26,11 +27,17 @@ EARLY_OUTPUT_LAYER_ENV = "HALO_FSDP_EARLY_OUTPUT_LAYER"
 
 
 def embedding_rows_enabled() -> bool:
-    return env_flag(EMBEDDING_ROWS_ENV)
+    return env_flag(EMBEDDING_ROWS_ENV, default=True)
 
 
 def early_output_layer_enabled() -> bool:
-    return env_flag(EARLY_OUTPUT_LAYER_ENV)
+    return env_flag(EARLY_OUTPUT_LAYER_ENV, default=True)
+
+
+def _refuse(name: str, reason: str) -> None:
+    """Raise where the switch was asked for by name; unset, the saving is left out where it does not hold."""
+    if env_str(name):
+        raise ValueError(f"{name}=1 {reason}")
 
 
 class _EmbeddingRows:
@@ -98,22 +105,28 @@ class _EmbeddingRows:
 
 def keep_embedding_rows_on_their_owners(model: nn.Module, dp_mesh: DeviceMesh) -> nn.Parameter | None:
     """With the switch on, turn the input embedding into one fetched by rows, and return its parameter for FSDP2 to
-    leave out. Raises where the saving does not hold: a tied or adapted embedding, or a mesh that also replicates."""
+    leave out; ``None`` where the saving does not hold (a tied or adapted embedding, or a mesh that also replicates),
+    which raises when the switch was set by name."""
     if not embedding_rows_enabled():
         return None
     embedding = model.get_input_embeddings()
-    if type(embedding) is not nn.Embedding or embedding.max_norm is not None:
-        raise ValueError(f"{EMBEDDING_ROWS_ENV}=1 needs a plain nn.Embedding as the input embedding, got {embedding}.")
     head = model.get_output_embeddings()
-    if head is not None and getattr(head, "weight", None) is embedding.weight:
-        raise ValueError(f"{EMBEDDING_ROWS_ENV}=1 does not cover an embedding tied to the output layer.")
-    if dp_mesh.ndim != 1:
-        raise ValueError(f"{EMBEDDING_ROWS_ENV}=1 needs a one-dimensional data-parallel mesh, got {dp_mesh.ndim}.")
-    if embedding.weight.shape[0] % dp_mesh.size():
-        raise ValueError(
-            f"{EMBEDDING_ROWS_ENV}=1 needs the vocabulary ({embedding.weight.shape[0]}) to divide evenly over the "
-            f"{dp_mesh.size()} data-parallel ranks, as FSDP2 pads a ragged last shard."
+    if type(embedding) is not nn.Embedding or embedding.max_norm is not None:
+        reason = f"needs a plain nn.Embedding as the input embedding, got {embedding}."
+    elif head is not None and getattr(head, "weight", None) is embedding.weight:
+        reason = "does not cover an embedding tied to the output layer."
+    elif dp_mesh.ndim != 1:
+        reason = f"needs a one-dimensional data-parallel mesh, got {dp_mesh.ndim}."
+    elif embedding.weight.shape[0] % dp_mesh.size():
+        reason = (
+            f"needs the vocabulary ({embedding.weight.shape[0]}) to divide evenly over the {dp_mesh.size()} "
+            "data-parallel ranks, as FSDP2 pads a ragged last shard."
         )
+    else:
+        reason = None
+    if reason is not None:
+        _refuse(EMBEDDING_ROWS_ENV, reason)
+        return None
     rows = _EmbeddingRows(embedding, dp_mesh)
     embedding.forward = rows.forward
     return embedding.weight
@@ -124,11 +137,13 @@ def output_layer_for_its_own_group(model: nn.Module) -> nn.Module | None:
     if not early_output_layer_enabled():
         return None
     head = model.get_output_embeddings()
-    if head is None or head is model:
-        raise ValueError(f"{EARLY_OUTPUT_LAYER_ENV}=1 needs a model with an output layer of its own.")
     embedding = model.get_input_embeddings()
+    if head is None or head is model:
+        _refuse(EARLY_OUTPUT_LAYER_ENV, "needs a model with an output layer of its own.")
+        return None
     if embedding is not None and getattr(head, "weight", None) is embedding.weight:
-        raise ValueError(f"{EARLY_OUTPUT_LAYER_ENV}=1 does not cover an output layer tied to the embedding.")
+        _refuse(EARLY_OUTPUT_LAYER_ENV, "does not cover an output layer tied to the embedding.")
+        return None
     return head
 
 
