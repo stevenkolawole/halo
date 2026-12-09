@@ -34,6 +34,14 @@ def _decoder_layers(model: nn.Module) -> list[nn.Module]:
     ]
 
 
+def _runs_fused_glimmer(config) -> bool:
+    if config.model_type != "muse_glimmer_text":
+        return False
+    from halo.models.families.muse_glimmer import muse_glimmer_fused
+
+    return muse_glimmer_fused()
+
+
 def compiles_dense_layers(model: nn.Module) -> bool:
     """Whether `compile_dense_layers` compiles this model on this host: a measured family, no experts, a GPU of compute
     capability 9.0 or more."""
@@ -42,11 +50,8 @@ def compiles_dense_layers(model: nn.Module) -> bool:
         return False
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() < (9, 0):
         return False
-    if config.model_type == "muse_glimmer_text":
-        from halo.models.families.muse_glimmer import muse_glimmer_fused
-
-        if muse_glimmer_fused():
-            return False
+    if _runs_fused_glimmer(config):
+        return False
     return all(not hasattr(layer.mlp, "experts") for layer in _decoder_layers(model))
 
 
@@ -54,6 +59,9 @@ def compile_dense_layers(model: nn.Module, *, force: bool = False) -> int:
     """Compiles each decoder layer's MLP and norms in place where `compiles_dense_layers` holds (always with `force`, for
     tests). Returns the count of compiled layers; idempotent."""
     if not (force or compiles_dense_layers(model)):
+        config = text_config(model.config) if hasattr(model, "config") else None
+        if config is not None and torch.cuda.is_available() and _runs_fused_glimmer(config) and is_global_main_process():
+            logger.info("Muse Glimmer's decoder norms, residual adds and gate product run on fused Triton kernels.")
         return 0
     layers = _decoder_layers(model)
     for layer in layers:

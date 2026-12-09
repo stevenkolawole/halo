@@ -2,17 +2,12 @@
 norm in one launch, the weightless query/key norm in one launch, and the SiLU gate product in one, forward and
 backward, norm weights trained or frozen. Anything off CUDA or off float32/bfloat16 runs the upstream code."""
 
-import logging
-
 import torch
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
 from halo.kernels.glimmer_fused import norm_residual, row_norm, swiglu
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
-from halo.runtime.ranks import is_global_main_process
-
-logger = logging.getLogger(__name__)
 
 _LAYER = modeling_muse_glimmer.MuseGlimmerTextDecoderLayer
 _MLP = modeling_muse_glimmer.MuseGlimmerTextMLP
@@ -91,5 +86,3 @@ def apply_muse_glimmer_patches() -> None:
     patch_layer_forward(_NORM, _norm_forward)
     patch_layer_forward(_MLP, _mlp_forward)
     patch_layer_forward(_LAYER, _layer_forward)
-    if is_global_main_process():
-        logger.info("Muse Glimmer's decoder norms, residual adds and gate product run on fused Triton kernels.")

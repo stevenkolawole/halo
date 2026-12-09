@@ -90,7 +90,7 @@ def test_on_for_measured_families_on_hopper_or_newer(monkeypatch, family, capabi
     assert compiled_layers.compiles_dense_layers(_model(family)) is expected
 
 
-def test_off_for_muse_glimmer_on_its_fused_kernels(monkeypatch):
+def test_off_for_muse_glimmer_on_its_fused_kernels(monkeypatch, caplog):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args: (9, 0))
     model = _model("muse_glimmer")
@@ -99,6 +99,9 @@ def test_off_for_muse_glimmer_on_its_fused_kernels(monkeypatch):
     muse_glimmer.apply_muse_glimmer_patches()
     assert muse_glimmer.muse_glimmer_fused()
     assert not compiled_layers.compiles_dense_layers(model)
+    with caplog.at_level("INFO", logger=compiled_layers.__name__):
+        assert compiled_layers.compile_dense_layers(model) == 0
+    assert "run on fused Triton kernels" in caplog.text
     assert compiled_layers.compiles_dense_layers(_model("ministral3"))
 
 
