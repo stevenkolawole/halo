@@ -213,7 +213,14 @@ class GradientSyncMixin:
                 f"SUM/world_size leg is not idempotent — a second pass halves every expert gradient."
             )
         self._deferred_grad_divide = (set(), 1)
-        expert_params, world_params, replica_params = self._classify_deferred_params(ep_cfg)
+        # Which parameters train and how each is sharded is fixed once the model is wrapped; a parameter whose
+        # requires_grad changes gives a new key.
+        key = (id(self._top_level_model()), tuple(p.requires_grad for p in self._top_level_model().parameters()))
+        cached = getattr(self, "_deferred_classes_cache", None)
+        if cached is None or cached[0] != key:
+            cached = (key, self._classify_deferred_params(ep_cfg))
+            self._deferred_classes_cache = cached
+        expert_params, world_params, replica_params = cached[1]
         replica_group = ep_cfg.expert_replica_group  # None ⇔ one EP group per rank block (R==1)
         # ETP partners slice one expert and share a batch, so the DP divisor drops the ETP factor.
         expert_divisor = ep_cfg.stage_world_size // ep_cfg.expert_tp_size

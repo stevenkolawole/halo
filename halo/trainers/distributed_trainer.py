@@ -580,7 +580,13 @@ class DistributedTrainerMixin(
 
     def _top_level_model(self) -> nn.Module:
         """The full model under accelerate/DDP and ``torch.compile``; its parameters include an untied ``lm_head``."""
-        return unwrap_framework_wrappers(self.model)
+        # The walk visits every module (about 37 ms a call on an 18-layer MoE, several calls a step), so it is kept
+        # for as long as ``self.model`` is the same object.
+        cached = getattr(self, "_top_level_model_cache", None)
+        if cached is None or cached[0] is not self.model:
+            cached = (self.model, unwrap_framework_wrappers(self.model))
+            self._top_level_model_cache = cached
+        return cached[1]
 
     def get_total_train_batch_size(self, args) -> int:
         """Over the toolkit's DP width: the base Trainer's divisors read state the toolkit never sets and have no PP or
