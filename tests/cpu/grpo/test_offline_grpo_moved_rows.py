@@ -11,7 +11,7 @@ from transformers import modeling_flash_attention_utils as flash_utils
 from halo.data.collators.offline_grpo import REF_PER_TOKEN_LOGPS_COLUMN, OfflineGRPODataCollatorWithPadding
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.trainers.grpo.offline import trainer as trainer_module
-from halo.trainers.grpo.offline.moved_rows import move_rows
+from halo.trainers.grpo.offline.moved_rows import move_rows, moved_rows
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 from tests.common.gloo import run_gloo_ranks
 from tests.common.offline_grpo import make_offline_tokenizer, offline_grpo_config, skewed_length_groups
@@ -140,10 +140,10 @@ def _training_rank(rank: int, path: str, loss_type: str, kl_beta: float) -> None
     moves = []
 
     def recorded(batch):
-        moves.append((batch, moved := move_rows(batch)))
+        moves.append((batch, (moved := moved_rows(batch))[0]))
         return moved
 
-    patch.setattr(trainer_module, "move_rows", recorded)
+    patch.setattr(trainer_module, "moved_rows", recorded)
     runs = []
     for moving in (True, False):
         trainer = _trainer(f"{path}/{moving}", loss_type=loss_type, kl_beta=kl_beta)

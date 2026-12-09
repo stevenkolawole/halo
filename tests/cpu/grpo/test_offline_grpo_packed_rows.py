@@ -12,14 +12,21 @@ from transformers import modeling_flash_attention_utils as flash_utils
 
 from halo.data.collators.offline_grpo import OfflineGRPODataCollatorWithPadding
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.models.segment_markers import segment_markers_for
+from halo.trainers.grpo import logprob_scoring
+from halo.trainers.grpo.logprob_scoring import dense_row_spans, joined_row_spans
 from halo.trainers.grpo.offline import offline_rules
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 from tests.common.offline_grpo import make_offline_tokenizer, mixed_length_groups, offline_grpo_config
-from tests.common.packed_flash_varlen import install_reference_flash, set_attn_implementation
+from tests.common.packed_flash_varlen import count_derivations, install_reference_flash, set_attn_implementation
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, TINY_MOE_FAMILIES, tiny_family_model
 
 FA2, FA4 = "flash_attention_2", "flash_attention_4"
-FAMILIES = {"qwen3": TINY_DENSE_FAMILIES["qwen3"], "gpt_oss": TINY_MOE_FAMILIES["gpt_oss"]}
+FAMILIES = {
+    "qwen3": TINY_DENSE_FAMILIES["qwen3"],
+    "muse_glimmer": TINY_DENSE_FAMILIES["muse_glimmer"],
+    "gpt_oss": TINY_MOE_FAMILIES["gpt_oss"],
+}
 # (prompt, completion) lengths: a one-token prompt, an empty completion and both together.
 ROW_LENGTHS = ((9, 4), (1, 7), (5, 0), (1, 0), (3, 1))
 _FLASH_STATE = (
@@ -142,6 +149,46 @@ def test_the_packed_loss_and_gradients_equal_the_padded_ones(tmp_path, chunked, 
         torch.testing.assert_close(
             packed[name], grad, rtol=1e-3, atol=1e-6, msg=lambda text, name=name: f"{name}: {text}"
         )
+
+
+@pytest.mark.parametrize("family", ["qwen3", "muse_glimmer"])
+@pytest.mark.parametrize("checkpointing", [False, True], ids=["plain", "checkpointed"])
+def test_a_packed_flash_step_hands_every_layer_the_varlen_set_and_trains_bitwise_as_before(
+    tmp_path, monkeypatch, family, checkpointing
+):
+    """Without the set, every attention layer tests ``position_ids`` for packing and derives the set itself, each a
+    host read, again in each checkpoint recompute."""
+    trainer = _trainer(tmp_path, _model(family), use_chunked_grpo_logprobs=True, loss_type="dapo")
+    assert trainer._packs_rows, "the premise: the trainer packs by itself"
+    if checkpointing:
+        trainer.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    batch = _batch(trainer.model.config.get_text_config().vocab_size)
+    varlen_calls = []
+    kernel = flash_utils._flash_varlen_fn
+    monkeypatch.setattr(
+        flash_utils, "_flash_varlen_fn", lambda *args, **kwargs: varlen_calls.append(1) or kernel(*args, **kwargs)
+    )
+    counts = count_derivations()
+    loss, grads = _loss_and_grads(trainer, batch, packed=True)
+    layers = trainer.model.config.get_text_config().num_hidden_layers
+    assert counts == {"_is_packed_sequence": 0, "_prepare_from_posids": 0, "_upad_input": 0}
+    assert len(varlen_calls) == layers * (2 if checkpointing else 1), "every layer, and every recompute"
+    with monkeypatch.context() as before:
+        before.setattr(logprob_scoring, "packed_row_markers", segment_markers_for)
+        old_loss, old_grads = _loss_and_grads(trainer, batch, packed=True)
+    assert counts["_is_packed_sequence"] == len(varlen_calls) - layers * (2 if checkpointing else 1)
+    assert torch.equal(loss, old_loss)
+    assert grads.keys() == old_grads.keys()
+    assert all(torch.equal(grads[name], old_grads[name]) for name in grads)
+
+
+def test_host_lengths_give_the_spans_the_mask_gives():
+    batch = _batch(32)
+    width = batch["completion_input_ids"].size(1)
+    mask = torch.cat([batch["prompt_attention_mask"], batch["completion_attention_mask"]], dim=1)
+    assert joined_row_spans(ROW_LENGTHS, batch["prompt_input_ids"].size(1)) == dense_row_spans(mask, width)
+    with pytest.raises(ValueError, match="Row 1 has an empty"):
+        joined_row_spans(((2, 1), (0, 0)), 2)
 
 
 def test_bf16_logits_go_through_the_softmax_the_padded_path_uses(tmp_path):

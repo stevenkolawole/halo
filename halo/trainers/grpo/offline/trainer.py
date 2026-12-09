@@ -60,7 +60,7 @@ from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.full_logits_memory import LogitsWidth
-from halo.trainers.grpo.logprob_scoring import LogprobScoringMixin, completion_window
+from halo.trainers.grpo.logprob_scoring import LogprobScoringMixin, completion_window, joined_row_spans
 from halo.trainers.grpo.objective.advantages import GROUP_ADVANTAGE_METHODS
 from halo.trainers.grpo.objective.offline_loss import (
     LOSS_TYPES,
@@ -72,7 +72,7 @@ from halo.trainers.grpo.objective.offline_loss import (
 )
 from halo.trainers.grpo.offline.group_rows import tokenize_offline_splits
 from halo.trainers.grpo.offline.group_sampler import GroupedLoaderMixin
-from halo.trainers.grpo.offline.moved_rows import move_rows
+from halo.trainers.grpo.offline.moved_rows import moved_rows
 from halo.trainers.grpo.offline.offline_rules import (
     find_row_packing_refusal,
     forwards_rows_alone,
@@ -442,25 +442,29 @@ class OfflineGRPOTrainer(
         if self.parallelism_config.is_cp_mode:
             return self._compute_cp_loss_inner(model, inputs, normalizer)
         # Without the step's denominator a batch normalizes over its own rows, which must then stay together.
+        row_spans = nullcontext()
         if self._moves_rows and normalizer is not None:
-            inputs = move_rows(inputs)
+            inputs, lengths = moved_rows(inputs)
+            # The scorers take the rows' spans from the lengths the move read, not from another read of the mask.
+            row_spans = self._scoring_with_row_spans(joined_row_spans(lengths, inputs["prompt_input_ids"].size(1)))
         input_ids, attention_mask, logits_to_keep, vision_inputs = self._joined_rows(inputs)
         completion_mask = inputs["completion_attention_mask"]
         advantages = inputs["advantage"]  # [B], pre-computed at tokenization (no gather needed)
-        with self._keeping_layers(model, attention_mask, completion_mask):
-            logps = self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep, vision_inputs)
+        with row_spans:
+            with self._keeping_layers(model, attention_mask, completion_mask):
+                logps = self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep, vision_inputs)
 
-        ref_logps = None
-        if self.beta != 0.0:
-            if self._precompute_reference:
-                ref_logps = inputs.get(REF_PER_TOKEN_LOGPS_COLUMN)
-                if ref_logps is None:
-                    raise RuntimeError("Offline GRPO needs the checkpointed run-start reference on every row")
-            else:
-                with torch.no_grad(), self._reference_policy() as reference:
-                    ref_logps = self._get_per_token_logps(
-                        reference, input_ids, attention_mask, logits_to_keep, vision_inputs
-                    )
+            ref_logps = None
+            if self.beta != 0.0:
+                if self._precompute_reference:
+                    ref_logps = inputs.get(REF_PER_TOKEN_LOGPS_COLUMN)
+                    if ref_logps is None:
+                        raise RuntimeError("Offline GRPO needs the checkpointed run-start reference on every row")
+                else:
+                    with torch.no_grad(), self._reference_policy() as reference:
+                        ref_logps = self._get_per_token_logps(
+                            reference, input_ids, attention_mask, logits_to_keep, vision_inputs
+                        )
         per_token_loss, sample_values = self._token_objective(
             logps, advantages, ref_logps, self._live_min_log_prob
         )  # [B, T]

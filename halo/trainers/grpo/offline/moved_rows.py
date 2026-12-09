@@ -12,14 +12,22 @@ _PROMPT_PREFIX = "prompt_"
 
 
 def move_rows(batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """COLLECTIVE. :func:`moved_rows` without the lengths."""
+    return moved_rows(batch)[0]
+
+
+def moved_rows(batch: dict[str, torch.Tensor]) -> tuple[dict[str, torch.Tensor], list[tuple[int, int]]]:
     """COLLECTIVE over the default group, whose ranks hold equally many rows. The collated ``batch`` with the rows this
-    rank trains in place of its own, or ``batch`` itself where moving saves too little. One host read."""
+    rank trains in place of its own, or ``batch`` itself where moving saves too little, and each of its rows' real
+    ``(prompt, completion)`` token counts on the host. One host read."""
     ranks = dist.get_world_size()
     masks = batch["prompt_attention_mask"], batch["completion_attention_mask"]
     lengths = all_gather_cat(torch.stack([mask.sum(dim=1) for mask in masks], dim=1), 0, None, ranks).tolist()
     plan = plan_pairs([prompt + completion for prompt, completion in lengths], ranks)
     if plan is None:
-        return batch
+        own = masks[0].size(0)
+        start = dist.get_rank() * own
+        return batch, [tuple(row) for row in lengths[start : start + own]]
     mine = plan[dist.get_rank()]
     # An empty completion is collated as one masked token.
     prompt_width, completion_width = (max(1, *column) for column in zip(*lengths, strict=True))
@@ -35,4 +43,4 @@ def move_rows(batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         if value.dim() == 2:
             value = value[:, prompt_width - kept_prompt :] if is_prompt else value[:, :kept_completion]
         moved[name] = value
-    return moved
+    return moved, [tuple(lengths[row]) for row in mine]

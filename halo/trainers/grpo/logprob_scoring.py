@@ -23,13 +23,13 @@ from halo.distributed.expert_parallel.deepep.capacity import bump_forward_genera
 from halo.distributed.tensor_parallel.hf_plan import plan_shards_param
 from halo.distributed.tensor_parallel.local_linears import runs_local_forward
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
-from halo.models.attention.selection import effective_attn_implementation
+from halo.models.attention.selection import effective_attn_implementation, is_flash_attn_implementation
 from halo.models.forward_capture import capturing_forward_outputs
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import embedding_module, find_module_path, hidden_state_backbone
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.family_specs import attention_reads_row_positions
-from halo.models.segment_markers import segment_markers_for
+from halo.models.segment_markers import SegmentMarkers, segment_markers_for
 from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.full_logits_memory import LogitsWidth, verify_full_logits_fit
@@ -123,6 +123,38 @@ def dense_row_spans(
     table = row_spans_on_device(attention_mask, completion_width).cpu()
     validate_row_spans(table)
     return host_row_spans(table)
+
+
+def packed_row_markers(config) -> SegmentMarkers:
+    """The family's segment markers, plus the varlen set on a flash backend: without it every attention layer derives
+    the set from ``position_ids`` (``_is_packed_sequence``, ``prepare_fa_kwargs_from_position_ids``), host reads that
+    stall the launch queue once per layer and again in each checkpoint recompute."""
+    markers = segment_markers_for(config)
+    return SegmentMarkers(
+        seq_idx=markers.seq_idx,
+        cu_seq_lens=markers.cu_seq_lens or is_flash_attn_implementation(effective_attn_implementation(config)),
+    )
+
+
+def joined_row_spans(
+    lengths: Sequence[tuple[int, int]], prompt_width: int
+) -> tuple[list[tuple[int, int]], list[int]]:
+    """:func:`dense_row_spans` of rows that join a ``prompt_width`` left-padded prompt to a right-padded completion,
+    with the completion's columns as the completion width, from each row's real ``(prompt, completion)`` counts on the
+    host: no device read. The collator pads both sides contiguously, so a row's real tokens are one span."""
+    spans = []
+    for row, (prompt, completion) in enumerate(lengths):
+        if prompt + completion == 0:
+            raise ValueError(
+                f"Row {row} has an empty or non-contiguous attention mask; the per-row dense log-prob path "
+                f"requires one contiguous real-token span per row."
+            )
+        lo, hi = prompt_width - prompt, prompt_width + completion
+        # As row_spans_on_device: a 1-token span is widened by a neighbour so the next-token shift leaves a position.
+        if hi - lo < 2:
+            lo, hi = (lo - 1, hi) if lo > 0 else (lo, hi + 1)
+        spans.append((lo, hi))
+    return spans, [completion for _, completion in lengths]
 
 
 def completion_window(parts: Sequence[torch.Tensor], width: int) -> torch.Tensor:
@@ -452,7 +484,7 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         call. Each row's width is at least 1, so it stays autograd-connected."""
         spans, n_comps = self._row_spans_for(attention_mask, logits_to_keep)
         widths = [max(n_comp, 1) for n_comp in n_comps]
-        rows = build_packed_rows(input_ids, spans, widths, segment_markers_for(unwrapped_model.config))
+        rows = build_packed_rows(input_ids, spans, widths, packed_row_markers(unwrapped_model.config))
         hidden = self._packed_hidden_state(unwrapped_model, rows)
         completion_ids = self._scored_targets(input_ids[:, -logits_to_keep:], slice(None))
         targets = torch.cat([row_ids[:width] for row_ids, width in zip(completion_ids, widths, strict=True)])
