@@ -498,17 +498,19 @@ FLASH_ROWS = ([(500, 250, 200), (900, 400, 350), (200, 150, 120), (300, 80, 50)]
 def _flash_or_flex(q, k, v, plan, window, grad, flash: bool):
     """The sliding call of a shared row on FlashAttention's varlen kernel or on FlexAttention, with its gradients."""
     q, k, v = (t.detach().clone().requires_grad_() for t in (q, k, v))
-    group = q.shape[1] // k.shape[1]
-    module = causal_attention(group, 1, q.shape[-1], 1.0, sliding_window=window)
-    flash_calls = []
+    module = causal_attention(q.shape[1], k.shape[1], q.shape[-1], 1.0, sliding_window=window)
+    flash_calls, flex_calls = [], []
     kernel = sdpa_flex_sliding._flash_sliding_kernel(q, v, window)
     assert kernel is not None, "premise: FlashAttention's varlen kernel loads on this GPU"
     choice = (lambda *_: _counting(kernel, flash_calls)) if flash else (lambda *_: None)
-    with patch.object(sdpa_flex_sliding, "_flash_sliding_kernel", choice):
+    with (
+        patch.object(sdpa_flex_sliding, "_flash_sliding_kernel", choice),
+        patch.object(sdpa_flex_sliding, "_compiled_flex", _counting(flex_attention, flex_calls)),
+    ):
         out, _ = sdpa_flex_sliding.flex_sliding_attention(
             module, q, k, v, None, scaling=1.0, sliding_window=window, **{TREE_ATTENTION_KEY: plan}
         )
-    assert len(flash_calls) == (1 if flash else 0), "the kernel under test ran"
+    assert (len(flash_calls), len(flex_calls)) == ((1, 0) if flash else (0, 1)), "the kernel under test ran"
     out.backward(grad)
     return out, (q.grad, k.grad, v.grad)
 
