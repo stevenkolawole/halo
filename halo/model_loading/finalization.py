@@ -8,7 +8,7 @@ import triton
 from fla import backends as fla_backends
 
 from halo.kernels.fla_launch import apply_fla_launch_options, warm_fla_l2norm
-from halo.kernels.gated_delta_backward import uses_torch_gated_backward
+from halo.kernels.gated_delta_backward import uses_pinned_gated_backward, uses_torch_gated_backward
 from halo.log import warn_once
 from halo.model_loading.buffer_repair import apply_buffer_repairs, is_lightning_attention
 from halo.model_loading.external_tables import attach_external_tables
@@ -79,7 +79,7 @@ def _warn_on_torch_gated_backward(model: nn.Module) -> None:
     a model whose linear-attention layers call it trains that kernel in torch: slower, and worth naming once per run.
     With fla's dispatch disabled at its import the torch kernel cannot run, and the warning says the backward will
     raise."""
-    if not uses_torch_gated_backward() or not _has_gated_chunk_backward_layers(model):
+    if not uses_torch_gated_backward() or uses_pinned_gated_backward() or not _has_gated_chunk_backward_layers(model):
         return
     if is_global_main_process():
         outcome = (

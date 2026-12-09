@@ -42,6 +42,14 @@ Under the default `kto` loss the saved digest covers the KL completions, which `
 
 Under pipeline parallelism KTO runs only `loss_type: apo_zero_unpaired` (the default `kto` needs a world-global KL baseline no microbatch can compute), text-only, with `precompute_ref_log_probs: true` and a `ref_logps` column already in the train and every eval split; a live `ref_model` and `compute_metrics` are refused ([Rejected combinations](../../parallelism/pipeline-parallelism.md#rejected-combinations)).
 
+### Flattened batches
+
+TRL pads each batch to its longest row and forwards it four times: the policy and the reference, each on the answers and, under the `kto` loss, on the KL rows (each prompt with another row's answer). Every forward computes vocabulary logits at every position. Where the run is verified, the trainer forwards each set of rows as one row without padding instead, with logits only where an answer token is predicted (`halo/trainers/preference/flat_kto.py`). TRL's loss runs unchanged, as in [DPO](dpo.md#flattened-batches). Rank 0 logs the choice, or why the batch stays padded.
+
+In training over plain data parallelism the rows of a step are also dealt to the ranks with room, longest first, because the rank with the longest rows holds up the rest. Every rank keeps its number of rows, so the mean TRL takes over a rank's rows, averaged over ranks, is still the mean over the step's rows. The KL rows enter the loss through one mean over the step, so they are dealt apart from the answers. A step that would save under 5% of the slowest rank's tokens keeps its rows, and so does evaluation.
+
+The reasons to stay padded are [SMPO's](smpo.md#flattened-batches), with one exception, plus an active router aux loss, an image run, a collator other than TRL's text one, a reference of another architecture, and a model without `logits_to_keep`. The exception is the GatedDeltaNet hybrids (Qwen3.5). They flatten where the segment-aware kernels are installed (`causal_conv1d` and `fla`), on `sdpa` too. There the joined row needs a dense mask in the softmax layers alone, so `per_device_train_batch_size` times `max_length` may be at most 32,768. A caller that asks for the outputs, as `compute_metrics` does, gets the padded forward.
+
 ## Launch
 
 ```bash
