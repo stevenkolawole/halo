@@ -73,7 +73,8 @@ def _logprob_chunk(chunk_logits: torch.Tensor, chunk_labels: torch.Tensor) -> to
 @functools.cache
 def _quack_cross_entropy() -> Callable[..., torch.Tensor] | None:
     """quack's CuTe DSL cross-entropy (quack-kernels, in both Halo images), or None where it cannot run."""
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] not in (9, 10):
+    # Hopper only until a Blackwell run: quack ships sm100 kernels, but nothing here falls back if one fails to build.
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
         return None
     try:
         from quack.cross_entropy import cross_entropy  # noqa: PLC0415 (optional, CUDA only)
@@ -85,7 +86,7 @@ def _quack_cross_entropy() -> Callable[..., torch.Tensor] | None:
 def _quack_logprobs(logits: torch.Tensor, index: torch.Tensor) -> torch.Tensor | None:
     """Log-probs from quack's fused cross-entropy, one ``[T, V]`` row at a time: forward reads the bf16 logits once and
     saves only their log-sum-exp, and backward writes the logits' gradient in one pass, so no fp32 plane is built or
-    recomputed. None when the logits are off a Hopper or Blackwell GPU, not 16-bit floats (a float32 reference keeps torch's
+    recomputed. None when the logits are off a Hopper GPU, not 16-bit floats (a float32 reference keeps torch's
     path), or not unit-stride."""
     cross_entropy = _quack_cross_entropy() if logits.is_cuda else None
     if (
