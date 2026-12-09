@@ -7,7 +7,7 @@ import random
 import pytest
 import torch
 
-from halo.models.kept_layers import DeviceMemory, KeptLayers
+from halo.models.kept_layers import DeviceMemory, KeptLayers, _bound, _bound_with_fixed, _Measured
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
 
 GIB = 2**30
@@ -130,3 +130,14 @@ def test_a_forward_without_a_graph_measures_nothing():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def test_a_fixed_buffer_is_not_scaled_down_on_a_smaller_step():
+    """Memory of a fixed 2 GiB plus 1 MiB per token, measured at 2,000 and 1,000 tokens: a step of 500 tokens needs
+    2.5 GiB less a little. Scaling the whole measurement down forecast 1.25 GiB; the fixed part keeps it above."""
+    fixed, per_token = 2 * 2**30, 2**20
+    measured = [_Measured((tokens,), fixed + per_token * tokens) for tokens in (2000, 1000)]
+    need = fixed + per_token * 500
+    assert _bound(measured, (500,)) < need
+    assert _bound_with_fixed(measured, (500,)) >= need
+    assert _bound_with_fixed(measured, (3000,)) >= fixed + per_token * 3000

@@ -78,6 +78,20 @@ def _bound(measured: list[_Measured], sizes: tuple[int, ...]) -> int:
     return min(entry.bound(sizes) for entry in measured)
 
 
+def _bound_with_fixed(measured: list[_Measured], sizes: tuple[int, ...]) -> int:
+    """For memory with a part that does not grow with the step: that part is at most the smallest measurement, so on a
+    smaller step only what lies above it is scaled down; on a larger step all of it is scaled up, as by ``bound``.
+    Scaling all of it down made a small KTO step's forecast 0.74 GiB short of a 2.1 GiB buffer held at every size
+    (kto_glimmer_checks)."""
+    fixed = min(entry.bytes for entry in measured)
+
+    def bound(entry: _Measured) -> int:
+        ratio = max(new / max(old, 1) for new, old in zip(sizes, entry.sizes, strict=True))
+        return math.ceil(fixed + (entry.bytes - fixed) * ratio) if ratio <= 1 else entry.bound(sizes)
+
+    return min(bound(entry) for entry in measured)
+
+
 def _remember(measured: list[_Measured], entry: _Measured) -> None:
     """Keeps the newest measurements and always the one on the most trained tokens."""
     measured.append(entry)
@@ -128,7 +142,7 @@ class KeptLayers:
             first = next(n for n in range(1, count + 1) if set(self._kinds[-n:]) == set(self._kinds))
             return StepForecast(first, 0)
         grow = 1 + self.margin_share
-        peak = self.memory.allocated() + self.gradient_bytes + math.ceil(grow * _bound(self._rest, sizes))
+        peak = self.memory.allocated() + self.gradient_bytes + math.ceil(grow * _bound_with_fixed(self._rest, sizes))
         limit = self.memory.usable() - int(self.reserved_share * self.memory.total())
         kept = 0
         for kind in reversed(self._kinds):
