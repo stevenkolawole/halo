@@ -558,14 +558,15 @@ class _OnCuda(torch.Tensor):
 @pytest.mark.parametrize(
     ("flags", "triton_release", "head", "on_gpu", "gated", "accepted"),
     [
-        (HOPPER_TRITON_3_6, None, 2, True, True, True),
-        (HOPPER_TRITON_3_6, "3.5.1", 2, True, True, False),
+        (HOPPER_TRITON_3_6, None, 128, True, True, True),
+        (HOPPER_TRITON_3_6, "3.5.1", 128, True, True, False),
         (HOPPER_TRITON_3_6, None, 256, True, True, False),
-        (HOPPER_TRITON_3_6, None, 2, False, True, False),
-        (HOPPER_TRITON_3_6, None, 2, True, False, False),
-        ({**HOPPER_TRITON_3_6, "TRITON_ABOVE_3_7_1": True}, None, 2, True, True, False),
+        (HOPPER_TRITON_3_6, None, 64, True, True, False),
+        (HOPPER_TRITON_3_6, None, 128, False, True, False),
+        (HOPPER_TRITON_3_6, None, 128, True, False, False),
+        ({**HOPPER_TRITON_3_6, "TRITON_ABOVE_3_7_1": True}, None, 128, True, True, False),
     ],
-    ids=["measured_case", "other_triton", "wide_heads", "cpu", "no_gate", "triton_3_7_1"],
+    ids=["measured_case", "other_triton", "wide_heads", "narrow_heads", "cpu", "no_gate", "triton_3_7_1"],
 )
 def test_the_pinned_kernel_takes_only_the_measured_case(
     monkeypatch, flags, triton_release, head, on_gpu, gated, accepted
@@ -578,7 +579,7 @@ def test_the_pinned_kernel_takes_only_the_measured_case(
     call = {
         "q": k,
         "k": k.as_subclass(_OnCuda) if on_gpu else k,
-        "v": torch.zeros(1, 4, 1, 2),
+        "v": torch.zeros(1, 4, 1, head),
         "do": None,
         "h": None,
         "dh": None,
