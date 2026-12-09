@@ -9,7 +9,7 @@ logits, language-model loss and gradients it gets when packed flat, at fewer tok
 
 `tree_packing` is SFT only (`scripts/training/sft.py`; [SMPO](../training-methods/preference/smpo.md#flattened-batches) and
 [DPO](../training-methods/preference/dpo.md#flattened-batches) share a pair's prompt on their own), raw (not pre-processed) text datasets: GPT-OSS, Qwen2, Qwen3 and
-Qwen3.5/3.6 (dense and MoE), Llama, Mistral, Mixtral, `olmo3`, `cohere2`, Cohere2 MoE, GLM-4 MoE Lite,
+Qwen3.5/3.6 (dense and MoE), Llama, Mistral, Ministral 3, Mistral 4, Mixtral, `olmo3`, `cohere2`, Cohere2 MoE, GLM-4 MoE Lite,
 Laguna, Muse Glimmer and Muse Spark Open on `flash_attention_4` or `flash_attention_2`, and GLM-5 Next on its SDPA
 backend.
 

@@ -10,7 +10,7 @@ from halo.models.attention.layout import has_gated_delta_net_layers
 from halo.models.attention.selection import effective_attn_implementation
 from halo.models.introspection.model_classes import remote_code_model_class
 from halo.models.moe.balancing import has_balancing_routers
-from halo.models.moe.family_specs import attention_reads_row_positions
+from halo.models.moe.family_specs import attention_reads_row_positions, llama_4_query_scale_start
 from halo.models.segment_markers import SegmentMarkers, packing_isolation_is_measured, segment_markers_for
 from halo.trainers.parallelism.pipeline_rules import reject_pp_peft
 
@@ -63,7 +63,10 @@ def find_flattening_refusal(
     if not is_hybrid and segment_markers_for(config) != SegmentMarkers():
         return f"the state of model_type={config.model_type!r} layers is kept apart by kernels not every host has."
     if attention_reads_row_positions(config):
-        return f"the attention of model_type={config.model_type!r} reads a token's index in its row."
+        # Flattening moves a token's index, and a llama-4 query scale is 1 at every index before its start.
+        scale_start = llama_4_query_scale_start(config)
+        if scale_start is None or not args.max_length or args.max_length > scale_start:
+            return f"the attention of model_type={config.model_type!r} reads a token's index in its row."
     if has_balancing_routers(model):
         return "the router bias update counts padding tokens, so its steps would change."
     try:

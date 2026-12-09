@@ -29,6 +29,7 @@ from tests.cpu.trainers.test_smpo_row_layouts import (
     _gradients,
     _pairs,
     _tokenizer,
+    query_scaling_model,
     reference_kernel,
 )
 
@@ -185,6 +186,14 @@ def test_the_other_families_that_share_train_trls_step(tmp_path, family):
     model = tiny_family_model({**TINY_DENSE_FAMILIES, **TINY_MOE_FAMILIES}[family])
     if family in ("qwen3_moe", "laguna"):
         model.config.output_router_logits, model.config.router_aux_loss_coef = True, 0.5
+    shared, padded = (_trainer(model, tmp_path, pad_pairs=pads) for pads in (False, True))
+    assert shared._shares_prompts and not padded._flattens_rows
+    _assert_same_step(_step(shared, ROWS[0]), _step(padded, ROWS[0]), VALUE_TOL)
+
+
+@pytest.mark.parametrize("name", ["ministral3", "mistral4"])
+def test_a_query_scale_that_starts_past_the_rows_trains_trls_step(tmp_path, name):
+    model = query_scaling_model(name)
     shared, padded = (_trainer(model, tmp_path, pad_pairs=pads) for pads in (False, True))
     assert shared._shares_prompts and not padded._flattens_rows
     _assert_same_step(_step(shared, ROWS[0]), _step(padded, ROWS[0]), VALUE_TOL)
