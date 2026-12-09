@@ -1,7 +1,9 @@
 """Compiles the MLP and the norms of each decoder layer of the dense models where it was measured faster, on by
 default on Hopper or newer GPUs. One decoder layer's linear part at 8,192 tokens on an H200, forward and backward,
 compiled against eager: 1.15 times on Muse Glimmer, 1.09 on Qwen3.5-9B and 1.08 on Ministral 3 8B, with gradients
-nearer float32 than eager's (runs/dense_models/results/fp8_fused). Inductor fuses each norm into one kernel and the
+nearer float32 than eager's (runs/dense_models/results/fp8_fused). Muse Glimmer's layers are left eager once its
+fused Triton kernels serve them (halo/models/families/muse_glimmer.py): those kernels already cover its norms, residual
+adds and gate product, at 1.26 times eager against compiled's 1.15 (runs/dense_models/results/glimmer_fused). Inductor fuses each norm into one kernel and the
 SwiGLU product into the MLP's; the matrix products stay cuBLAS's.
 
 Each part is compiled with dynamic shapes and inlined parameters, so one graph serves every layer and every row length
@@ -40,6 +42,11 @@ def compiles_dense_layers(model: nn.Module) -> bool:
         return False
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() < (9, 0):
         return False
+    if config.model_type == "muse_glimmer_text":
+        from halo.models.families.muse_glimmer import muse_glimmer_fused
+
+        if muse_glimmer_fused():
+            return False
     return all(not hasattr(layer.mlp, "experts") for layer in _decoder_layers(model))
 
 

@@ -9,6 +9,7 @@ import torch
 from torch._dynamo.utils import counters
 
 from halo.models import compiled_layers
+from halo.models.families import muse_glimmer
 from halo.models.kept_layers import apply_saved_matmuls
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, TINY_MINISTRAL3_VLM_FAMILY, tiny_family_model
 
@@ -85,7 +86,20 @@ def test_compiling_twice_changes_nothing():
 def test_on_for_measured_families_on_hopper_or_newer(monkeypatch, family, capability, expected):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args: capability)
+    monkeypatch.setattr(muse_glimmer, "muse_glimmer_fused", lambda: False)
     assert compiled_layers.compiles_dense_layers(_model(family)) is expected
+
+
+def test_off_for_muse_glimmer_on_its_fused_kernels(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args: (9, 0))
+    model = _model("muse_glimmer")
+    for cls in (muse_glimmer._LAYER, muse_glimmer._MLP, muse_glimmer._NORM):
+        monkeypatch.setattr(cls, "forward", cls.forward)
+    muse_glimmer.apply_muse_glimmer_patches()
+    assert muse_glimmer.muse_glimmer_fused()
+    assert not compiled_layers.compiles_dense_layers(model)
+    assert compiled_layers.compiles_dense_layers(_model("ministral3"))
 
 
 def test_off_for_other_families_and_without_a_gpu(monkeypatch):
