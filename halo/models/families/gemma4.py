@@ -1,6 +1,6 @@
 """Gemma 4's text decoder layer with each output norm and the add after it (residual, or the MoE block's two branches)
-compiled as one function over the norm module, whichever forward it runs, and with a compiled rotary embedding. Under
-``HALO_EP_SHARED_OVERLAP`` the dense MLP, which reads the experts' input, runs on a side stream beside their exchange."""
+compiled as one function over the norm module, whichever forward it runs, and with a compiled rotary embedding. Unless
+``HALO_GEMMA_DENSE_OVERLAP=0``, the dense MLP, which reads the experts' input, runs on a side stream beside their exchange."""
 
 import torch
 import torch.nn as nn
@@ -15,7 +15,7 @@ _LAYER = modeling_gemma4.Gemma4TextDecoderLayer
 UPSTREAM_LAYER_FORWARD = _LAYER.forward
 UPSTREAM_ROTARY = modeling_gemma4.apply_rotary_pos_emb
 
-dense_overlap_enabled = env_flag("HALO_EP_SHARED_OVERLAP")
+dense_overlap_enabled = env_flag("HALO_GEMMA_DENSE_OVERLAP", default=True)
 _dense_streams: dict[int, torch.cuda.Stream] = {}
 
 

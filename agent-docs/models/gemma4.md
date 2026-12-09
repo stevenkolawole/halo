@@ -16,7 +16,7 @@ Per-axis support: [Compatibility matrix](README.md#compatibility-matrix).
 
     The fused loss is forced off for `Gemma4ForConditionalGeneration` checkpoints, whose own head runs ([Liger Kernels](../optimization/liger-kernels.md#fused-loss-under-a-multimodal-wrapper)).
 
-- Compiled layer (Hopper or newer, `halo/models/compiled_layers.py`): the dense MLP, the norms and the router compile, and the decoder layer forward (`halo/models/families/gemma4.py`) runs each output norm with the add after it, and the rotary, as compiled functions. Under `HALO_EP_SHARED_OVERLAP` that forward runs the dense MLP on a side stream beside the router and the expert exchange.
+- Compiled layer (Hopper or newer, `halo/models/compiled_layers.py`): the dense MLP, the norms and the router compile, and the decoder layer forward (`halo/models/families/gemma4.py`) runs each output norm with the add after it, and the rotary, as compiled functions. That forward runs the dense MLP on a side stream beside the router and the expert exchange (`HALO_GEMMA_DENSE_OVERLAP=0` runs it in line).
 - Storage: `gate_up_proj [E, H, 2M]`, `down_proj [E, M, H]` (matmul convention; the HF checkpoint is `[E, 2M, H]` / `[E, H, M]`, transposed on load). Compute via Grouped GEMM.
 
 ### Precision flags
