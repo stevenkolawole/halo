@@ -15,7 +15,9 @@ _BWD_BLOCK_V = 4096
 
 
 @triton.jit(do_not_specialize=["n_rows"])
-def _logprobs_fwd_kernel(logits_ptr, target_ptr, logp_ptr, log_z_ptr, n_rows, vocab, stride_row, BLOCK_V: tl.constexpr):
+def _logprobs_fwd_kernel(
+    logits_ptr, target_ptr, logp_ptr, log_z_ptr, n_rows, vocab, stride_row, BLOCK_V: tl.constexpr
+):
     row = tl.program_id(0).to(tl.int64)
     base = logits_ptr + row * stride_row
     running_max = -float("inf")
@@ -55,7 +57,9 @@ class _FusedLogprobs(torch.autograd.Function):
         logps = torch.empty(n_rows, device=logits.device, dtype=torch.float32)
         log_z = torch.empty(n_rows, device=logits.device, dtype=torch.float32)
         if n_rows:
-            _logprobs_fwd_kernel[(n_rows,)](logits, targets, logps, log_z, n_rows, vocab, logits.stride(0), BLOCK_V=_FWD_BLOCK_V)
+            _logprobs_fwd_kernel[(n_rows,)](
+                logits, targets, logps, log_z, n_rows, vocab, logits.stride(0), BLOCK_V=_FWD_BLOCK_V
+            )
         ctx.save_for_backward(logits, targets, log_z)
         return logps
 
@@ -67,7 +71,15 @@ class _FusedLogprobs(torch.autograd.Function):
         if n_rows:
             grid = (n_rows, triton.cdiv(vocab, _BWD_BLOCK_V))
             _logprobs_bwd_kernel[grid](
-                logits, targets, log_z, grad_logps.contiguous(), grad_logits, n_rows, vocab, logits.stride(0), BLOCK_V=_BWD_BLOCK_V
+                logits,
+                targets,
+                log_z,
+                grad_logps.contiguous(),
+                grad_logits,
+                n_rows,
+                vocab,
+                logits.stride(0),
+                BLOCK_V=_BWD_BLOCK_V,
             )
         return grad_logits, None
 

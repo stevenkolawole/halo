@@ -7,7 +7,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
-from halo.kernels.expert_bias_fold import BiasedGluCombine, BiasedWeightedUnpermute, bias_fold_applies
+from halo.kernels.expert_bias_fold import (
+    BiasedGluCombine,
+    BiasedWeightedUnpermute,
+    bias_fold_applies,
+    warm_expert_bias_grad,
+)
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 from halo.kernels.moe_permute import MoEExpertBiasGather
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
@@ -156,7 +161,12 @@ class EPGptOssMoELayer(EPMoELayerBase):
             gated = BiasedGluCombine.apply(gate, up, biases[0], biases[1], eids, self._gptoss_glu)
             down = self._expert_proj(gated.to(output_dtype), "down_proj", offs, output_dtype)
         return BiasedWeightedUnpermute.apply(
-            down.to(output_dtype).contiguous(), biases[2], eids, sorted_weights.to(output_dtype), sorted_token_idx, inv_map
+            down.to(output_dtype).contiguous(),
+            biases[2],
+            eids,
+            sorted_weights.to(output_dtype),
+            sorted_token_idx,
+            inv_map,
         )
 
     def _grouped_expert_ffn(
@@ -180,6 +190,12 @@ class EPGptOssMoELayer(EPMoELayerBase):
         bias = getattr(self, f"{weight_attr}_bias", None)
         # MoEExpertBiasGather's backward is an atomic-free GEMM: index_add's value, no bf16 atomic.
         return out if bias is None else out + MoEExpertBiasGather.apply(bias, eids)
+
+    def _warm_expert_kernels(self, device: torch.device, dtype: torch.dtype, hidden: int, top_k: int) -> None:
+        warming = not self._expert_kernels_warmed
+        super()._warm_expert_kernels(device, dtype, hidden, top_k)
+        if warming and self._expert_kernels_warmed and self.bias_fold and device.type == "cuda":
+            warm_expert_bias_grad(self.experts_per_rank, (self._expert_intermediate_width(), hidden), device, dtype)
 
     def _warm_expert_activation(self, gate_up: torch.Tensor) -> torch.Tensor:
         """Every path runs the same Triton kernel and differs only in how the halves reach it: grouped-GEMM and ETP

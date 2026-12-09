@@ -67,7 +67,9 @@ def _expert_bias_grad_kernel(
         rows = first + start + tl.arange(0, BLOCK_R)
         in_rows = rows < n_rows
         eids = tl.load(eid_ptr + rows, mask=in_rows, other=-1)
-        grad = tl.load(grad_ptr + rows[:, None] * stride_row + cols[None, :], mask=in_rows[:, None] & col_mask[None, :], other=0.0)
+        grad = tl.load(
+            grad_ptr + rows[:, None] * stride_row + cols[None, :], mask=in_rows[:, None] & col_mask[None, :], other=0.0
+        )
         onehot_t = (experts[:, None] == eids[None, :]).to(grad.dtype)
         acc = tl.dot(onehot_t, grad, acc)
     out = partial_ptr + (program.to(tl.int64) * NUM_EXPERTS + experts[:, None]) * width + cols[None, :]
@@ -78,7 +80,9 @@ def expert_bias_grad(grad: torch.Tensor, eids: torch.Tensor, num_experts: int) -
     """``onehot(eids)ᵀ @ grad``, the bias gradient of ``[rows, W]`` products sorted by expert, in ``grad``'s dtype from
     fp32 sums. On CUDA one pass reads ``grad`` at any row count (cuBLAS picks a slow kernel for an odd one, and loads it
     mid-run); the partial sums add in a fixed order, so the result repeats its bits."""
-    if not (grad.is_cuda and grad.dtype in (torch.bfloat16, torch.float16) and grad.dim() == 2 and grad.stride(-1) == 1):
+    if not (
+        grad.is_cuda and grad.dtype in (torch.bfloat16, torch.float16) and grad.dim() == 2 and grad.stride(-1) == 1
+    ):
         return _expert_onehot(eids, num_experts, grad.dtype) @ grad
     n_rows, width = grad.shape
     programs = max(1, triton.cdiv(n_rows, _BIAS_GRAD_ROWS))
@@ -98,6 +102,14 @@ def expert_bias_grad(grad: torch.Tensor, eids: torch.Tensor, num_experts: int) -
         BLOCK_W=block_w,
     )
     return partial.sum(0).to(grad.dtype)
+
+
+def warm_expert_bias_grad(num_experts: int, widths: tuple[int, ...], device: torch.device, dtype: torch.dtype) -> None:
+    """Compile :func:`expert_bias_grad` for each width, as its first launch would otherwise run inside a backward's
+    DeepEP span."""
+    eids = torch.zeros(1, device=device, dtype=torch.long)
+    for width in set(widths):
+        expert_bias_grad(torch.zeros((1, width), device=device, dtype=dtype), eids, num_experts)
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -369,4 +381,11 @@ class BiasedWeightedUnpermute(torch.autograd.Function):
                     grad_out.stride(0),
                     BLOCK_H=_BLOCK_H,
                 )
-        return grad_expert, expert_bias_grad(grad_expert, eids, bias.shape[0]), None, grad_weights.to(weights.dtype), None, None
+        return (
+            grad_expert,
+            expert_bias_grad(grad_expert, eids, bias.shape[0]),
+            None,
+            grad_weights.to(weights.dtype),
+            None,
+            None,
+        )

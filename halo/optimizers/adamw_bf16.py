@@ -170,8 +170,9 @@ def _adam_bf16_sr_kernel(
         grad_raw = tl.load(grad_base + grad_off + offsets, mask=mask)
         grad = grad_raw.to(tl.float32)
         if HAS_GRAD_MULTIPLIER:
-            # A power of two: exactly the value grad.div_(divisor) stores, so the scale below rounds as it did.
-            grad = grad * tl.load(hparam_table + _ROW_GRAD_MULTIPLIER * num_tensors + tensor)
+            # Rounded to the gradient's dtype, as grad.div_(divisor) stores it (subnormal quotients included).
+            multiplier = tl.load(hparam_table + _ROW_GRAD_MULTIPLIER * num_tensors + tensor)
+            grad = (grad * multiplier).to(grad_raw.dtype).to(tl.float32)
         if HAS_GRAD_SCALE:
             scale = tl.load(grad_scale_ptr).to(grad_raw.dtype).to(tl.float32)
             grad = (grad * scale).to(grad_raw.dtype).to(tl.float32)

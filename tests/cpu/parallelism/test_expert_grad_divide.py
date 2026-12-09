@@ -14,7 +14,7 @@ def _every_bf16() -> torch.Tensor:
     return torch.arange(-(2**15), 2**15, dtype=torch.int16).view(torch.bfloat16).clone()
 
 
-def _sweep(divisor: int, grads: list[torch.Tensor]) -> None:
+def _sweep(divisor: int, grads: list[torch.Tensor], optimizer=None) -> SimpleNamespace:
     params = [SimpleNamespace(grad=grad) for grad in grads]
     host = SimpleNamespace(
         _ep_config=SimpleNamespace(
@@ -27,8 +27,11 @@ def _sweep(divisor: int, grads: list[torch.Tensor]) -> None:
         ),
         state=SimpleNamespace(global_step=0),
         _classify_deferred_params=lambda _: (params, [], []),
+        optimizer=optimizer,
     )
+    host._grad_divide_deferring_optimizer = lambda *args: DistributedTrainerMixin._grad_divide_deferring_optimizer(host, *args)
     DistributedTrainerMixin._run_deferred_grad_sweep(host)
+    return host
 
 
 @pytest.mark.parametrize("divisor", [2, 8, 16, 6])
@@ -49,3 +52,32 @@ def test_the_divide_has_the_bits_of_a_multiply_by_the_reciprocal(divisor):
 
 def test_no_gradient_is_no_call():
     _sweep(8, [])
+
+
+class _DeferringOptimizer:
+    def __init__(self):
+        self.deferred = []
+
+    def defer_grad_divide(self, params, divisor):
+        self.deferred.append(([id(param) for param in params], divisor))
+
+    def steps_params(self, params):
+        return True
+
+
+@pytest.mark.parametrize("divisor", [8, 6])
+def test_a_deferring_optimizer_takes_a_power_of_two_divide(divisor):
+    grads = [torch.randn(33).to(torch.bfloat16), torch.randn(5).to(torch.bfloat16)]
+    before = [grad.clone() for grad in grads]
+    optimizer = _DeferringOptimizer()
+    host = _sweep(divisor, grads, optimizer)
+    deferred = divisor.bit_count() == 1
+    assert len(optimizer.deferred) == int(deferred)
+    if deferred:
+        # The gradients stay undivided; the optimizer divides them and the clip's norm scales their bucket.
+        assert all(torch.equal(grad, old) for grad, old in zip(grads, before, strict=True))
+        assert optimizer.deferred[0][1] == divisor and host._deferred_grad_divide[1] == divisor
+        assert host._deferred_grad_divide[0] == set(optimizer.deferred[0][0])
+    else:
+        assert not any(torch.equal(grad, old) for grad, old in zip(grads, before, strict=True))
+        assert host._deferred_grad_divide == (set(), 1)
