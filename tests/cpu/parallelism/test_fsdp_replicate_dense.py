@@ -20,6 +20,8 @@ from halo.distributed.fsdp import (
     reshard_fsdp2_modules,
 )
 from halo.distributed.transfer_savings import EMBEDDING_ROWS_ENV, REPLICATE_DENSE_ENV, resolve_replicate_dense
+from halo.optimizers.adamw_bf16 import AdamWBF16
+from halo.optimizers.param_groups import decay_groups
 from halo.trainers.parallelism.grad_clipping import GradientClippingMixin
 from tests.common.gloo import run_gloo_ranks
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
@@ -82,6 +84,40 @@ def _replicated_rank(rank: int) -> None:
 
 def test_replicated_groups_train_the_sharded_step_without_gathering():
     run_gloo_ranks(_replicated_rank, RANKS)
+
+
+def _adamw_run(mode: str, rank: int) -> dict[str, torch.Tensor]:
+    """COLLECTIVE. Whole weights after 4 AdamWBF16 steps of a bf16 tiny GPT-OSS under ``mode``, each rank on its own rows."""
+    patch = pytest.MonkeyPatch()
+    patch.setenv(REPLICATE_DENSE_ENV, MODES[mode])
+    torch.manual_seed(1234)
+    model = tiny_family_model(TINY_MOE_FAMILIES["gpt_oss"], overrides={"num_hidden_layers": 2, "vocab_size": VOCAB})
+    model = model.to(torch.bfloat16)
+    model.config._attn_implementation = "eager"
+    policy = mixed_precision_policy(torch.bfloat16, fp32_reduce=True, cast_forward_inputs=True)
+    apply_fsdp2_per_layer(model, init_device_mesh("cpu", (RANKS,)), policy, False, IdentityParamSet())
+    patch.undo()
+    optimizer = AdamWBF16(decay_groups(model.named_parameters(), None, 0.0), lr=1e-3)
+    for step in range(4):
+        torch.manual_seed(100 * step + rank)
+        model(input_ids=torch.randint(0, VOCAB, (2, 12))).logits.float().logsumexp(-1).mean().backward()
+        complete_fsdp2_post_backward(fsdp2_param_groups(model))
+        reshard_fsdp2_modules(model)
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+    return {name: _whole(param) for name, param in model.named_parameters()}
+
+
+def _adamw_rank(rank: int) -> None:
+    sharded, replicated = _adamw_run("sharded", rank), _adamw_run("replicated", rank)
+    assert sharded.keys() == replicated.keys()
+    # Stochastic rounding keyed by each shard's offsets: without the rounding period every weight differs here.
+    differ = [name for name, weight in sharded.items() if not torch.equal(weight, replicated[name])]
+    assert not differ, differ
+
+
+def test_replicated_weights_take_the_sharded_rounding():
+    run_gloo_ranks(_adamw_rank, RANKS)
 
 
 def _clip_rank(rank: int) -> None:
