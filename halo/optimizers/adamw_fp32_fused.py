@@ -20,7 +20,7 @@ _BLOCK = 2048
 
 # Bits of a rounding variant: which eager adds were contracted to a fused multiply-add, and how a host-scalar division
 # rounds. Set by the GPU check; ROUNDING is the variant it found bitwise equal on H200.
-FMA_EXP_AVG, FMA_EXP_AVG_SQ, FMA_PARAM, RECIPROCAL_DIV = 1, 2, 4, 8
+FMA_EXP_AVG, FMA_EXP_AVG_SQ, FMA_PARAM, RECIPROCAL_DIV, RECIPROCAL_IN_DOUBLE = 1, 2, 4, 8, 16
 ROUNDING = FMA_EXP_AVG | FMA_EXP_AVG_SQ | FMA_PARAM | RECIPROCAL_DIV
 
 
@@ -70,7 +70,7 @@ def _adam_fp32_kernel(
     if HAS_WD:
         p = p * wd_factor
     # (exp_avg_sq.sqrt() / bc2_sqrt).add_(eps); bc2 is either the fp32 reciprocal or bc2_sqrt itself.
-    if VARIANT & 8:  # noqa: SIM108 - a constexpr branch compiles one side only
+    if VARIANT & 24:  # noqa: SIM108 - a constexpr branch compiles one side only
         denom = tl.sqrt_rn(easq) * bc2
     else:
         denom = tl.div_rn(tl.sqrt_rn(easq), bc2)
@@ -108,11 +108,12 @@ def fused_adam_fp32_step(
     if not numel:
         return
     # The host scalars as ATen rounds them: Python floats become fp32 operands of each kernel.
-    bc2 = (
-        float(torch.tensor(1.0, dtype=torch.float32) / torch.tensor(bc2_sqrt, dtype=torch.float32))
-        if variant & 8
-        else bc2_sqrt
-    )
+    if variant & RECIPROCAL_IN_DOUBLE:
+        bc2 = 1.0 / bc2_sqrt
+    elif variant & RECIPROCAL_DIV:
+        bc2 = float(torch.tensor(1.0, dtype=torch.float32) / torch.tensor(bc2_sqrt, dtype=torch.float32))
+    else:
+        bc2 = bc2_sqrt
     _adam_fp32_kernel[(triton.cdiv(numel, _BLOCK),)](
         p,
         grad,
