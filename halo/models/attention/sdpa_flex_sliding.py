@@ -538,17 +538,22 @@ def flash_sliding_enabled() -> bool:
 
 @functools.cache
 def _flash_varlen_kernel(capability: tuple[int, int]):
-    """FlashAttention's varlen kernel for windowed tree calls on Hopper (compute capability 9.x): FA3's interface,
-    else FA2's. ``None`` elsewhere: Blackwell keeps its tuned FlexAttention tiles, and the 99 KiB cards keep theirs."""
-    if capability[0] != 9:
+    """FlashAttention's varlen kernel for windowed tree calls: FA3's interface on Hopper (compute capability 9.x), else
+    FA2's there and on Blackwell datacenter cards (10.x), where FA4's head_dim-256 backward refuses a window. ``None``
+    elsewhere: the 99 KiB cards (12.x) keep their tuned FlexAttention tiles."""
+    if capability[0] not in (9, 10):
         return None
-    try:
-        from flash_attn_interface import flash_attn_varlen_func  # noqa: PLC0415  (FA3, the Hopper image)
-    except ImportError:
+    if capability[0] == 9:
         try:
-            from flash_attn import flash_attn_varlen_func  # noqa: PLC0415  (FA2)
+            from flash_attn_interface import flash_attn_varlen_func  # noqa: PLC0415  (FA3, the Hopper image)
         except ImportError:
-            return None
+            pass
+        else:
+            return flash_attn_varlen_func
+    try:
+        from flash_attn import flash_attn_varlen_func  # noqa: PLC0415  (FA2)
+    except ImportError:
+        return None
     return flash_attn_varlen_func
 
 
