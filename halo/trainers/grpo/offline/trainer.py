@@ -123,6 +123,7 @@ class OfflineGRPOTrainer(
     # kept_layers_per_step: built at the first training step, when the model holds its sharded weights.
     _kept_layers: KeptLayers | None = None
     _kept_layers_memory: DeviceMemory = CUDA_MEMORY
+    _kept_count: int | None = None
 
     # Buffered per-sample key → logged sign prefixes (unclamped: negative side only, where it binds).
     _SIGN_METRIC_KEYS = {
@@ -508,6 +509,11 @@ class OfflineGRPOTrainer(
             self._kept_layers = KeptLayers(model, self._kept_layers_memory)
         sizes = (int(attention_mask.sum()), int(completion_mask.sum()))
         count = self._kept_layers.agree(self._kept_layers.forecast(sizes).kept, attention_mask.device)
+        if count != self._kept_count and is_global_main_process():
+            logger.info(
+                "Offline GRPO keeps the activations of %d of %d decoder layers.", count, len(self._kept_layers.layers)
+            )
+        self._kept_count = count
         return self._kept_layers.keeping(count, sizes)
 
     @staticmethod
