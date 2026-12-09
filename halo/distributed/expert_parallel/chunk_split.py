@@ -131,3 +131,33 @@ def build_pieces_plan(pieces: list[Piece], *, sliding_window: int | None) -> dic
     if sliding_window is not None:
         plan["sliding"] = _behind_tail(ancestors, runs, sliding_window - 1)
     return plan
+
+
+KV_STASH_KEY = "kv_stash"
+
+
+def build_chunk_plan(chunked: list[list[Piece]], index: int, *, sliding_window: int | None, stash: dict) -> dict:
+    """The attention plan of chunk ``index`` alone: its pieces as queries, keys gathered from the token stream of chunks
+    ``0..index``. The tree wrapper reads those keys from ``stash``, which holds each layer's keys and values of the
+    earlier chunks (one dict per forward, shared by all chunks), followed by this chunk's own."""
+    import numpy as np
+
+    from halo.models.attention.tree_plan import _behind_tail
+
+    start = sum(len(piece.tokens) for chunk in chunked[:index] for piece in chunk)
+    pieces = chunked[index]
+    lengths = [len(piece.tokens) for piece in pieces]
+    runs, position = [], start
+    for length in lengths:
+        runs.append((position, length))
+        position += length
+    ancestors = [list(piece.prefix_runs) for piece in pieces]
+    plan = {
+        "cu_seqlens_q": torch.tensor([0, *np.cumsum(lengths)], dtype=torch.int32),
+        "max_seqlen_q": max(lengths),
+        "full": _behind_tail(ancestors, runs, None),
+        KV_STASH_KEY: stash,
+    }
+    if sliding_window is not None:
+        plan["sliding"] = _behind_tail(ancestors, runs, sliding_window - 1)
+    return plan

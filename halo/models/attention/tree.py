@@ -306,6 +306,13 @@ class TreeAttentionRegistry(FlashInterfaceViewBase):
                 )
             if plan is None or "full" not in plan:
                 return fn(module, query, key, value, attention_mask, **kwargs)
+            if (stash := plan.get("kv_stash")) is not None:
+                # A pipeline chunk: its keys follow the earlier chunks' keys of this layer, which its plan indexes.
+                earlier = stash.setdefault(id(module), [])
+                earlier.append((key, value))
+                if len(earlier) > 1:
+                    key = torch.cat([k for k, _ in earlier], dim=2)
+                    value = torch.cat([v for _, v in earlier], dim=2)
             if kwargs.get("sliding_window") is not None:
                 return _gather_form(fn, module, query, key, value, plan, plan["sliding"], **kwargs)
             if "q_index" in plan["full"]:

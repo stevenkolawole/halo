@@ -91,3 +91,33 @@ def test_cut_documents_attend_as_whole_documents(chunks, window):
         qs, ks, vs = (x[row, :n].transpose(0, 1).unsqueeze(0) for x in (q, k, v))
         ref, _ = _eager(None, qs, ks, vs, None, [0, n], [0, n], n, n, sliding_window=window)
         assert torch.allclose(out[0, t], ref[0, col], atol=1e-12, rtol=0)
+
+
+@pytest.mark.parametrize("chunks", (2, 3, 4))
+@pytest.mark.parametrize("window", (16, None))
+def test_chunk_calls_through_the_tree_wrapper_equal_one_call(chunks, window):
+    """Each chunk attends alone, in order, with the earlier chunks' keys from the stash, as a layer-pipelined forward
+    calls it; the outputs joined equal one call over the whole shared-prompt row."""
+    from halo.data.collators.smpo import share_pair_prompts
+    from halo.distributed.expert_parallel.chunk_split import build_chunk_plan, cut_documents
+    from halo.models.attention.tree import TreeAttentionRegistry
+
+    torch.manual_seed(2)
+    pairs = len(LENGTHS)
+    q, k, v = (torch.randn(2 * pairs, W, H, D, dtype=torch.float64) for _ in range(3))
+    tokens, whole = share_pair_prompts(LENGTHS, W, sliding_window=window)
+    flat = lambda x: x.reshape(1, -1, H, D)[:, tokens].transpose(1, 2)  # noqa: E731
+    wrapped = TreeAttentionRegistry({}).wrap_flash_interface(_eager)
+    module = object()
+    reference, _ = wrapped(module, flat(q), flat(k), flat(v), None, sliding_window=window, tree_attention=whole)
+    chunked = cut_documents(LENGTHS, W, chunks)
+    stash, outs, start = {}, [], 0
+    for index in range(chunks):
+        size = sum(len(piece.tokens) for piece in chunked[index])
+        plan = build_chunk_plan(chunked, index, sliding_window=window, stash=stash)
+        part = slice(start, start + size)
+        out, _ = wrapped(module, flat(q)[:, :, part], flat(k)[:, :, part], flat(v)[:, :, part], None,
+                         sliding_window=window, tree_attention=plan)
+        outs.append(out)
+        start += size
+    assert torch.allclose(torch.cat(outs, dim=1), reference, atol=1e-12, rtol=0)

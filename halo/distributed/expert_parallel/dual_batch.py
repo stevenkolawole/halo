@@ -18,6 +18,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import os
+from itertools import pairwise
 
 import torch
 
@@ -104,6 +105,8 @@ def _taking_dual_batch(forward):
             return forward(self, hidden_states, *args, **kwargs)
         if args:
             raise ValueError(f"{SWITCH}: decoder layers take their arguments by name.")
+        if isinstance(dual, ChunkedBatch):
+            return chunked_layer_forward(self, hidden_states, dual, **kwargs)
         if os.environ.get(PROBE) == "plain_halves":
             return _plain_halves(forward, self, hidden_states, dual, **kwargs)
         return dual_layer_forward(self, hidden_states, dual, **kwargs)
@@ -245,3 +248,117 @@ def _plain_halves(forward, layer, hidden_states, dual: DualBatch, *, position_id
 def _flat(part: slice, n: int, total: int) -> slice:
     """The flat token range of one half of a one-row batch."""
     return slice(0, n) if part.start is None else slice(n, total)
+
+
+# ---- K chunks pipelined across layers (HALO_EP_CHUNKS=K): runs/why/chunk_pipeline.md ----
+
+CHUNKS = "HALO_EP_CHUNKS"
+
+
+def chunk_count() -> int:
+    return int(os.environ.get(CHUNKS, "0") or 0)
+
+
+class ChunkedBatch:
+    """Where each chunk starts in the row and each chunk's own attention arguments. A plain object, as DualBatch."""
+
+    def __init__(self, bounds: list[int], parts: list[dict]):
+        self.bounds, self.parts = bounds, parts
+
+
+def flatten_chunks(flatten, input_ids, attention_mask, labels, lengths, *, chunks: int, **options):
+    """``flatten(...)`` of the whole batch (the shared-prompt row; its tokens, targets and order are kept) with the tree
+    plan replaced by ``chunks`` per-chunk plans over equal token counts (:func:`cut_documents`)."""
+    from halo.distributed.expert_parallel.chunk_split import build_chunk_plan, cut_documents
+    from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
+    from halo.models.attention.tree import resolve_tree_plan_options
+
+    row = flatten(input_ids, attention_mask, labels, lengths, **options)
+    window = resolve_tree_plan_options(options["config"])["sliding_window"]
+    chunked = cut_documents(lengths, input_ids.size(1), chunks)
+    stash: dict = {}
+    device = input_ids.device
+    parts, bounds, position = [], [], 0
+    for index in range(chunks):
+        plan = build_chunk_plan(chunked, index, sliding_window=window, stash=stash)
+        plan = {k: _to(v, device) for k, v in plan.items()}
+        parts.append({TREE_ATTENTION_KEY: plan})
+        bounds.append(position)
+        position += sum(len(piece.tokens) for piece in chunked[index])
+    kwargs = {k: v for k, v in row.forward_kwargs.items() if k != TREE_ATTENTION_KEY}
+    kwargs[DUAL_BATCH_KEY] = ChunkedBatch(bounds + [position], parts)
+    return type(row)(kwargs, row.targets, row.sequence, row.column, row.prompt_weights)
+
+
+def _to(value, device):
+    if isinstance(value, dict) and not value:  # the stash, filled during the forward
+        return value
+    if isinstance(value, dict):
+        return {k: _to(v, device) for k, v in value.items()}
+    return value.to(device) if torch.is_tensor(value) else value
+
+
+def chunked_layer_forward(
+    layer, hidden_states, chunked: ChunkedBatch, *, attention_mask=None, position_ids=None, position_embeddings=None, **kwargs
+):
+    """:func:`dual_layer_forward` over K chunks. Issue order A0, D0, then per chunk c: A_c, E_{c-1}, D_c, C_{c-1}, so
+    chunk c-1's experts run beside chunk c's dispatch and its combine beside the next attention. Chunks alternate the two
+    dispatchers, whose arenas are then never reused while in flight: chunk c's experts finish before chunk c+2's
+    attention starts on the compute stream, and its combine precedes chunk c+2's dispatch on the communication stream."""
+    if attention_mask is not None:
+        raise ValueError(f"{CHUNKS} needs a row without an attention mask: each chunk carries its own attention plan.")
+    bounds, total = chunked.bounds, hidden_states.shape[1]
+    weights = current_expert_load_token_weights()
+    streams = _Streams(hidden_states.device)
+    mlp = layer.mlp
+    mlp.reserve_dual_capacity(max(b - a for a, b in pairwise(bounds)) * hidden_states.shape[0])
+    k = len(chunked.parts)
+    residual, stages, ready = [None] * k, [None] * k, [None] * k
+    outs = [None] * k
+
+    def attend_and_route(c):
+        part = slice(bounds[c], bounds[c + 1])
+        h = hidden_states[:, part]
+        attended, _ = layer.self_attn(
+            hidden_states=layer.input_layernorm(h),
+            attention_mask=None,
+            position_ids=position_ids[:, part],
+            position_embeddings=tuple(t[:, part] for t in position_embeddings),
+            **(kwargs | chunked.parts[c]),
+        )
+        h = h + attended
+        gen = mlp.dual_stages(layer.post_attention_layernorm(h), second=bool(c % 2))
+        token_weights = None if weights is None else weights.reshape(-1)[bounds[c] : bounds[c + 1]]
+        with expert_load_token_weights(token_weights):
+            routed = next(gen)
+        streams.hand_over(routed, "comm")
+        residual[c], stages[c] = h, gen
+        ready[c] = streams.mark("compute")
+
+    def dispatch(c):
+        with streams.on("comm", ready[c]):
+            streams.hand_over(next(stages[c]), "compute")
+        ready[c] = streams.mark("comm")
+
+    def experts(c):
+        with streams.on("compute", ready[c]):
+            streams.hand_over(next(stages[c]), "comm")
+        ready[c] = streams.mark("compute")
+
+    def combine(c):
+        with streams.on("comm", ready[c]):
+            outs[c] = _finish(stages[c])
+
+    attend_and_route(0)
+    dispatch(0)
+    for c in range(1, k):
+        attend_and_route(c)
+        experts(c - 1)
+        dispatch(c)
+        combine(c - 1)
+    experts(k - 1)
+    combine(k - 1)
+    streams.hand_over(outs, "compute")
+    if streams.cuda:
+        streams.compute.wait_stream(streams.comm)
+    return torch.cat([residual[c] + outs[c] for c in range(k)], dim=1)

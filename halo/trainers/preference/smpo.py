@@ -38,7 +38,13 @@ from halo.data.pipeline.coordinated_map import coordinated_map, resolve_map_num_
 from halo.data.pipeline.preferences import VLM_SMPO_FEATURES, tokenize_preference_row, tokenize_vlm_preference_row
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds
-from halo.distributed.expert_parallel.dual_batch import dual_batch_enabled, flatten_halves, install_dual_batch
+from halo.distributed.expert_parallel.dual_batch import (
+    chunk_count,
+    dual_batch_enabled,
+    flatten_chunks,
+    flatten_halves,
+    install_dual_batch,
+)
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, next_token_logprobs, selective_logprobs
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
@@ -524,7 +530,10 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
             "markers": self._segment_markers,
             "scored_only": self._keeps_answer_logits,
         }
-        if dual_batch_enabled() and lengths is not None and len(lengths) > 1 and torch.is_grad_enabled():
+        if chunk_count() > 1 and lengths is not None and torch.is_grad_enabled():
+            install_dual_batch(model)
+            row = flatten_chunks(flatten_pairs, input_ids, attention_mask, labels, lengths, chunks=chunk_count(), **options)
+        elif dual_batch_enabled() and lengths is not None and len(lengths) > 1 and torch.is_grad_enabled():
             install_dual_batch(model)
             row = flatten_halves(flatten_pairs, input_ids, attention_mask, labels, lengths, **options)
         else:

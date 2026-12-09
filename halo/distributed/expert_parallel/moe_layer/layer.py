@@ -9,6 +9,8 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from typing import ClassVar
 
+import os
+
 import torch
 import torch.nn as nn
 
@@ -317,6 +319,7 @@ class EPMoELayerBase(
         inside it, the strided ETP all-reduce couples DeepEP dispatch groups and times out their barrier."""
         # Before the dispatch, not inside the span: a first-call trace between dispatch and combine
         # stalls every peer in DeepEP's barrier.
+        experts = _forced_skew(experts, self.experts_per_rank)
         self._warm_expert_kernels(flat.device, input_dtype, flat.shape[-1], experts.shape[1])
 
         self._record_expert_load(experts)
@@ -378,6 +381,7 @@ class EPMoELayerBase(
             raise ValueError(
                 "HALO_EP_DUAL_BATCH needs gradient checkpointing off: a recompute replays by layer, not by half."
             )
+        experts = _forced_skew(experts, self.experts_per_rank)
         dispatcher = self.second_dispatcher() if second else self.dispatcher
         self._warm_expert_kernels(flat.device, input_dtype, flat.shape[-1], experts.shape[1])
         self._record_expert_load(experts)
@@ -437,3 +441,15 @@ def named_ep_layers(model: nn.Module) -> list[tuple[str, EPMoELayerBase]]:
     """This model's EP layers as ``(module path, layer)``. By ``isinstance``, since a PEFT ``modules_to_save`` wrapper
     forwards ``__getattr__`` to the layer it holds and a probe would match it too."""
     return [(name, module) for name, module in model.named_modules() if isinstance(module, EPMoELayerBase)]
+
+
+def _forced_skew(experts: torch.Tensor, experts_per_rank: int) -> torch.Tensor:
+    """Under ``HALO_EP_FORCE_SKEW=f``, about a share ``f`` of tokens (chosen by their own routing, so any layout picks
+    the same ones) sent to distinct experts of rank 0, for timing a skewed exchange. Changes the maths: timing only."""
+    share = float(os.environ.get("HALO_EP_FORCE_SKEW", "0") or 0)
+    if share <= 0:
+        return experts
+    k = experts.shape[1]
+    picked = (experts.sum(dim=1) % 100) < int(share * 100)
+    local = (experts[:, :1] + torch.arange(k, device=experts.device)) % experts_per_rank
+    return torch.where(picked[:, None], local.to(experts.dtype), experts)
