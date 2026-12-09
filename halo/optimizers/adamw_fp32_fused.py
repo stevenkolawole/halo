@@ -19,9 +19,10 @@ from torch import Tensor
 _BLOCK = 2048
 
 # Bits of a rounding variant: which eager adds were contracted to a fused multiply-add, and how a host-scalar division
-# rounds. Set by the GPU check; ROUNDING is the variant it found bitwise equal on H200.
+# rounds. No variant is bitwise equal to the eager step on H200 (the second moment differs); ROUNDING is the one closest to
+# it, and over 4 steps it is no further from a float64 AdamW than the eager step on weights and both moments.
 FMA_EXP_AVG, FMA_EXP_AVG_SQ, FMA_PARAM, RECIPROCAL_DIV, RECIPROCAL_IN_DOUBLE = 1, 2, 4, 8, 16
-ROUNDING = FMA_EXP_AVG | FMA_EXP_AVG_SQ | FMA_PARAM | RECIPROCAL_DIV
+ROUNDING = FMA_EXP_AVG | FMA_EXP_AVG_SQ | FMA_PARAM | RECIPROCAL_IN_DOUBLE
 
 
 @triton.jit
