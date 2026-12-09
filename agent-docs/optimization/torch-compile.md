@@ -20,6 +20,12 @@ The cached EP expert-weight quantize-dequantize round-trip is compiled for the p
 
 The chunked log-prob head's tile math is compiled on CUDA, one graph per direction serving every tile, with no fallback: a compile failure raises. Its temperature, logit scale and softcap are Python floats traced as symbolic inputs, the case of [Expert activations are not compiled](#expert-activations-are-not-compiled). `tests/cpu/kernels/test_head_logprob_tiles.py` holds each new value to the eager result on the C++ backend without a recompile, and `tests/gpu/kernels/test_chunked_logprob_precision.py` does so on CUDA. What compiles a graph, and the limit of 8 per tile function: [Chunked log-probs](../training-methods/async-grpo/performance.md#chunked-log-probs).
 
+## Compiled decoder-layer parts
+
+`compile_dense_layers` (`halo/models/compiled_layers.py`) compiles each decoder layer's MLP and norms on Hopper or newer GPUs, for the families measured faster that way. One layer's linear part at 8,192 tokens on an H200, forward and backward, compiled against eager: 1.15 times on Muse Glimmer, 1.09 on Qwen3.5-9B and 1.08 on Ministral 3 8B, with gradients nearer float32 than eager's. Inductor fuses each norm into one kernel and the SwiGLU product into the MLP's; the matrix products stay cuBLAS's. Each part compiles with dynamic shapes and inlined parameters (`torch._dynamo.config.inline_inbuilt_nn_modules`), so one graph serves every layer and row length.
+
+Muse Glimmer stays eager once its fused Triton kernels serve it: they cover its norms, residual adds and gate product at 1.26 times eager. Gemma 4 compiles its dense MLP, norms, router and attention norms beside eager experts, and takes a layer forward whose output norms and the adds after them, and the rotary, run as compiled functions ([Gemma 4](../models/gemma4.md)).
+
 ## Whole-model compilation (opt-in)
 
 ```yaml

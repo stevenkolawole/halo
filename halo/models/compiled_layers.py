@@ -1,20 +1,7 @@
-"""Compiles the MLP and the norms of each decoder layer of the dense models where it was measured faster, on by
-default on Hopper or newer GPUs. One decoder layer's linear part at 8,192 tokens on an H200, forward and backward,
-compiled against eager: 1.15 times on Muse Glimmer, 1.09 on Qwen3.5-9B and 1.08 on Ministral 3 8B, with gradients
-nearer float32 than eager's (runs/dense_models/results/fp8_fused). Muse Glimmer's layers are left eager once its
-fused Triton kernels serve them (halo/models/families/muse_glimmer.py): those kernels already cover its norms, residual
-adds and gate product, at 1.26 times eager against compiled's 1.15 (runs/dense_models/results/glimmer_fused). Inductor fuses each norm into one kernel and the
-SwiGLU product into the MLP's; the matrix products stay cuBLAS's.
-
-Gemma 4 keeps its dense MLP beside its experts (``layer.experts``, which expert parallelism replaces): its dense MLP, its
-seven layer norms, the attention's query, key and value norms and the router are compiled; the experts are not. Its
-layer forward also runs each output norm with its residual add, and the rotary embedding, as compiled functions
-(halo/models/families/gemma4.py).
-
-Each part is compiled with dynamic shapes and inlined parameters, so one graph serves every layer and every row length
-(`torch._dynamo.config.inline_inbuilt_nn_modules`, on by default). The modules keep their parameters and names, so
-checkpoints, FSDP2 and gradient checkpointing see the same model. Models whose MLP holds the experts, and every family
-not measured, are left as they are."""
+"""Compiles each decoder layer's MLP and norms, with dynamic shapes, for the dense families measured faster that way,
+on Hopper or newer GPUs; Gemma 4 also compiles its router and attention norms (its experts stay eager) and takes the
+layer forward of halo/models/families/gemma4.py. The modules keep their parameters and names, so checkpoints, FSDP2
+and gradient checkpointing see the same model; measurements are on the families' doc pages."""
 
 import logging
 
