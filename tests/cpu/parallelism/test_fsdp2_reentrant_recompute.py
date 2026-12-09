@@ -149,7 +149,6 @@ class _Trainer(DistributedTrainerMixin, _RowsBackward):
         self._pp_chain_group = None
         self._device_mesh = None
         self._memory_margin_checked = True
-        self._froze_objects = True
         self._attention_work_bound = True
         self._attention_layout = None
         self._param_id_caches = {}
