@@ -130,7 +130,9 @@ class FlatKTOMixin:
                 )
             running.append(cut)
             kept = {name: value for name, value in kwargs.items() if name not in ("input_ids", "attention_mask")}
-            return (), kept | cut.row.forward_kwargs
+            # With a cache, transformers builds a dense kernel's mask without the document borders, and TRL's reference
+            # scoring leaves use_cache to the config.
+            return (), kept | cut.row.forward_kwargs | {"use_cache": False}
 
         def restore(model, args, outputs):
             cut, logits = running.pop(), outputs.logits

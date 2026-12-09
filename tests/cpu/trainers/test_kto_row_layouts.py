@@ -9,6 +9,7 @@ import pytest
 import torch
 import torch.distributed as dist
 from datasets import Dataset
+from transformers import Qwen3_5Config, Qwen3_5ForConditionalGeneration
 from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet
 from trl import KTOConfig
@@ -20,11 +21,29 @@ from halo.trainers.preference.kto import DistributedKTOTrainer
 from halo.trainers.preference.moved_pairs import plan_pairs
 from tests.common.gloo import run_gloo_ranks
 from tests.common.packed_flash_varlen import install_reference_flash, set_attn_implementation
-from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
+from tests.common.tiny_models import (
+    TINY_DENSE_FAMILIES,
+    TINY_QWEN35_CONFIG,
+    TINY_QWEN35_VISION_CONFIG,
+    TinyFamily,
+    _composite,
+    tiny_family_model,
+)
 from tests.cpu.trainers.test_smpo_row_layouts import _assert_same_step, _gradients, _tokenizer
 
 FA2, BATCH, MAX_LENGTH = "flash_attention_2", 4, 48
 VALUE_TOL = 1e-5
+# The class the Qwen3.5 checkpoints load in. The Trainer turns use_cache off on its outer config, not on the text one.
+FAMILIES = TINY_DENSE_FAMILIES | {
+    "qwen3_5_composite": TinyFamily(
+        _composite(
+            Qwen3_5Config,
+            Qwen3_5ForConditionalGeneration,
+            TINY_QWEN35_CONFIG | {"use_cache": True},
+            TINY_QWEN35_VISION_CONFIG,
+        )
+    )
+}
 # (prompt, answer) words. The first batch holds the long rows, and one row is cut at MAX_LENGTH.
 LENGTHS = ((30, 9), (20, 12), (44, 20), (25, 3), (2, 1), (4, 6), (3, 2), (5, 4))
 
@@ -66,7 +85,7 @@ def _trainer(path, family: str = "qwen3_5", attn: str = "sdpa", **args) -> Distr
         flash_utils._pad_fn, flash_utils._unpad_fn = flash_utils._pad_input, flash_utils._unpad_input
     torch.manual_seed(1234)
     # In fp32 the recurrence's small parameters differ by its rounding, about 5e-5 of the largest gradient.
-    reference = tiny_family_model(TINY_DENSE_FAMILIES[family]).double()
+    reference = tiny_family_model(FAMILIES[family]).double()
     policy = copy.deepcopy(reference)
     generator = torch.Generator().manual_seed(7)
     with torch.no_grad():
@@ -120,7 +139,7 @@ def _flat_and_padded(trainer, batch):
 
 
 @pytest.mark.parametrize("loss_type", ["kto", "apo_zero_unpaired"])
-@pytest.mark.parametrize(("family", "attn"), [("qwen3_5", "sdpa"), ("qwen3", FA2)])
+@pytest.mark.parametrize(("family", "attn"), [("qwen3_5", "sdpa"), ("qwen3_5_composite", "sdpa"), ("qwen3", FA2)])
 def test_a_batch_without_padding_trains_trls_step(tmp_path, family, attn, loss_type):
     trainer = _trainer(tmp_path, family, attn, loss_type=loss_type)
     for rows in (range(BATCH), range(BATCH, 2 * BATCH)):
@@ -138,8 +157,11 @@ def test_rows_of_equal_width_are_told_apart(tmp_path):
     assert longest[0] == longest[1] == widths[0] == widths[1] - 1
 
 
-def test_stored_references_are_those_of_the_padded_sweep(tmp_path):
-    trainer = _trainer(tmp_path, precompute_ref_log_probs=True)
+@pytest.mark.parametrize("attn", ["sdpa", FA2])
+@pytest.mark.parametrize("family", ["qwen3_5", "qwen3_5_composite"])
+def test_stored_references_are_those_of_the_padded_sweep(tmp_path, family, attn):
+    trainer = _trainer(tmp_path, family, attn, precompute_ref_log_probs=True)
+    assert trainer._flattens_rows
     batch = _batch(trainer, range(BATCH))
     trainer._flattens_rows = False
     expected = trainer.compute_ref_log_probs(trainer.model, batch)
