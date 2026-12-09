@@ -15,6 +15,7 @@ step's denominator."""
 
 import logging
 from collections.abc import Callable
+from contextlib import nullcontext
 from typing import Any, Union
 
 import datasets
@@ -53,6 +54,7 @@ from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_p
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
 from halo.models.attention.selection import effective_attn_implementation, is_document_isolating_attn_implementation
 from halo.models.introspection.context_window import is_bounded_length
+from halo.models.kept_layers import CUDA_MEMORY, DeviceMemory, KeptLayers
 from halo.runtime.collectives import all_gather_cat
 from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns
@@ -118,6 +120,9 @@ class OfflineGRPOTrainer(
     _packs_rows = False
     # Set beside it: a training step's rows are dealt anew across the ranks by length.
     _moves_rows = False
+    # kept_layers_per_step: built at the first training step, when the model holds its sharded weights.
+    _kept_layers: KeptLayers | None = None
+    _kept_layers_memory: DeviceMemory = CUDA_MEMORY
 
     # Buffered per-sample key → logged sign prefixes (unclamped: negative side only, where it binds).
     _SIGN_METRIC_KEYS = {
@@ -323,6 +328,12 @@ class OfflineGRPOTrainer(
         self._reject_unreproducible_chunked_head()
         self._verify_full_logits_fit(self._loss_logits_width())
         self._configure_row_packing()
+        if self.args.kept_layers_per_step and not (self.args.gradient_checkpointing and self._packs_rows):
+            raise ValueError(
+                "kept_layers_per_step chooses which checkpointed layers keep their activations on packed rows; this "
+                f"run has gradient_checkpointing={self.args.gradient_checkpointing} and packs rows: {self._packs_rows}. "
+                "Drop kept_layers_per_step, or turn gradient_checkpointing on on a run whose rows pack."
+            )
         if self._precompute_reference:
             self.train_dataset = self._precompute_reference_logps(self.train_dataset, "training")
             if self.eval_dataset is not None:
@@ -420,7 +431,8 @@ class OfflineGRPOTrainer(
         input_ids, attention_mask, logits_to_keep, vision_inputs = self._joined_rows(inputs)
         completion_mask = inputs["completion_attention_mask"]
         advantages = inputs["advantage"]  # [B], pre-computed at tokenization (no gather needed)
-        logps = self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep, vision_inputs)
+        with self._keeping_layers(model, attention_mask, completion_mask):
+            logps = self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep, vision_inputs)
 
         ref_logps = None
         if self.beta != 0.0:
@@ -485,6 +497,18 @@ class OfflineGRPOTrainer(
         )
         self._record_sign_metrics(sample_values, advantages, supervised)
         return loss
+
+    def _keeping_layers(self, model, attention_mask, completion_mask):
+        """COLLECTIVE on a training step with kept_layers_per_step: every rank keeps the count the poorest one can
+        afford, since FSDP gathers a layer's weights at other times in a kept layer than in a checkpointed one. The
+        backward runs after this returns, outside the forwards it measures."""
+        if not (self.args.kept_layers_per_step and self._packs_rows and model.training and torch.is_grad_enabled()):
+            return nullcontext()
+        if self._kept_layers is None:
+            self._kept_layers = KeptLayers(model, self._kept_layers_memory)
+        sizes = (int(attention_mask.sum()), int(completion_mask.sum()))
+        count = self._kept_layers.agree(self._kept_layers.forecast(sizes).kept, attention_mask.device)
+        return self._kept_layers.keeping(count, sizes)
 
     @staticmethod
     def _joined_rows(

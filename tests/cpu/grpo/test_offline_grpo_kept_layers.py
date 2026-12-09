@@ -1,0 +1,70 @@
+#!/usr/bin/env python
+"""kept_layers_per_step on offline GRPO's packed and moved rows: every rank keeps the count the poorest one affords, and
+the run trains and logs bit for bit as with every layer checkpointed, on CPU reference flash kernels and gloo ranks."""
+
+import pytest
+import torch
+import torch.distributed as dist
+
+from halo.models.kept_layers import DeviceMemory, KeptLayers
+from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
+from tests.common.gloo import run_gloo_ranks
+from tests.cpu.grpo.test_offline_grpo_moved_rows import _AverageGradients, _trainer
+
+RICH = 10**15
+
+
+def _memory(usable: int) -> DeviceMemory:
+    """A CPU allocates nothing the reader sees, so only ``usable`` decides: 0 keeps no layer, RICH keeps them all."""
+    return DeviceMemory(lambda: 0, lambda: 0, lambda: None, lambda: usable, lambda: 1)
+
+
+def _kept_rank(rank: int, path: str, budgets: tuple[int, ...]) -> None:
+    patch = pytest.MonkeyPatch()
+    patch.setattr(OfflineGRPOTrainer, "_apply_dp_fsdp2", lambda *args, **kwargs: None)
+    counts = []
+    keeping = KeptLayers.keeping
+
+    def recorded(self, kept, sizes):
+        counts.append(kept)
+        return keeping(self, kept, sizes)
+
+    patch.setattr(KeptLayers, "keeping", recorded)
+    runs = []
+    for kept in (True, False):
+        trainer = _trainer(f"{path}/{kept}", gradient_checkpointing=True, kept_layers_per_step=kept)
+        trainer._kept_layers_memory = _memory(budgets[rank])
+        trainer.add_callback(recorder := _AverageGradients())
+        trainer.train()
+        runs.append((recorder.steps, trainer.state.log_history))
+    layers = len(trainer.accelerator.unwrap_model(trainer.model).model.layers)
+    assert len(counts) == 4, "two micro-batches in each of two steps, none in evaluation or the plain run"
+    seen = [None] * dist.get_world_size()
+    dist.all_gather_object(seen, counts)
+    assert all(found == seen[0] for found in seen), f"the ranks kept different counts: {seen}"
+    assert counts[0] == 1, "the first step keeps one layer of each kind and measures it"
+    assert counts[1:] == [layers if min(budgets) == RICH else 0] * 3, counts
+    (kept_steps, kept_logs), (plain_steps, plain_logs) = runs
+    assert len(kept_steps) == len(plain_steps) == 2
+    for kept, plain in zip(kept_steps, plain_steps, strict=True):
+        assert kept.keys() == plain.keys() and any(grad.abs().max() > 1e-5 for grad in plain.values())
+        assert all(torch.equal(kept[name], grad) for name, grad in plain.items())
+    for kept, plain in zip(kept_logs, plain_logs, strict=True):
+        assert kept.keys() == plain.keys()
+        for name in kept:
+            if name in ("loss", "eval_loss") or "/" in name:
+                assert kept[name] == plain[name], name
+
+
+@pytest.mark.parametrize("budgets", [(0, RICH), (RICH, RICH)], ids=["one_rank_poor", "both_rich"])
+def test_kept_layers_train_as_full_checkpointing_with_one_count_for_all_ranks(tmp_path, budgets):
+    run_gloo_ranks(_kept_rank, 2, str(tmp_path), budgets)
+
+
+def test_kept_layers_need_checkpointing(tmp_path):
+    with pytest.raises(ValueError, match="kept_layers_per_step"):
+        _trainer(str(tmp_path), gradient_checkpointing=False, kept_layers_per_step=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
