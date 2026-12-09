@@ -1,7 +1,6 @@
 """The trainer spine every distributed trainer composes before its TRL/HF base; each concern lives in a sibling
 module."""
 
-import gc
 import logging
 from typing import Any, ClassVar, Literal
 
@@ -308,7 +307,6 @@ class DistributedTrainerMixin(
         self._window_end_armed = True
         self._warned_empty_labels = False
         self._memory_margin_checked = False
-        self._froze_objects = False
 
         type(self).reject_undeclared_axes(cp_size=parallelism_config.cp_size, pp_size=parallelism_config.pp_size)
         reject_pp_named_optimizer(training_args, parallelism_config)
@@ -645,16 +643,7 @@ class DistributedTrainerMixin(
         self._finish_fsdp2_backward(model)
         if self.accelerator.sync_gradients:
             free_retired_ep_buffers()
-        self._freeze_long_lived_objects()
         return loss
-
-    def _freeze_long_lived_objects(self) -> None:
-        """Once, in the second step: Python's full garbage collection otherwise walks the model, the tokenizer and every
-        import again and again, which stops the launches of one step for a long time."""
-        if not self._froze_objects and self.state.global_step == 1:
-            self._froze_objects = True
-            gc.collect()
-            gc.freeze()
 
     def _warn_once_on_thin_memory_margin(self):
         """After the first optimizer step, where weights, grads, optimizer state and a backward's activations first
