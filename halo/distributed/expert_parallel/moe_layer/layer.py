@@ -23,6 +23,7 @@ from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
 from halo.env import env_flag
 from halo.hardware import current_device
+from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.family_specs import MoEFamilySpec
 from halo.runtime.ranks import is_global_main_process
 
@@ -357,6 +358,66 @@ class EPMoELayerBase(
             combined = SumAcrossGroup.apply(combined.clone(), self.expert_tp_group)
 
         return combined
+
+    def _dispatch_compute_combine_stages(
+        self,
+        flat: torch.Tensor,
+        experts: torch.Tensor,
+        weights: torch.Tensor,
+        input_dtype: torch.dtype,
+        *,
+        second: bool,
+    ):
+        """:meth:`_dispatch_compute_combine` for ``HALO_EP_DUAL_BATCH``, paused after each stage so a caller can run each
+        on its own stream. Yields the tensors each stage made for the next: the routed tokens (compute), the received
+        tokens (communication), the expert outputs (compute); returns the combined output (communication). ``second``
+        dispatches through a second dispatcher, whose arena may be in flight beside the first's."""
+        if self.expert_tp_size > 1 or self._capture_routing:
+            raise ValueError("HALO_EP_DUAL_BATCH supports neither expert tensor parallelism nor routing capture.")
+        if active_recompute_scope() is not None:
+            raise ValueError(
+                "HALO_EP_DUAL_BATCH needs gradient checkpointing off: a recompute replays by layer, not by half."
+            )
+        dispatcher = self.second_dispatcher() if second else self.dispatcher
+        self._warm_expert_kernels(flat.device, input_dtype, flat.shape[-1], experts.shape[1])
+        self._record_expert_load(experts)
+        flat = self._rank_uniform_dispatch_input(flat, weights)
+        if self.expert_seats is not None:
+            experts = self.expert_seats.route(experts)
+        yield flat, experts, weights
+
+        with self._perf("ep.dispatch"):
+            recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = dispatcher.dispatch(
+                flat, experts, weights, owner=self
+            )
+        if self.expert_seats is not None and self.training:
+            self.expert_seats.record(recv_counts)
+        yield recv_x, recv_topk_idx, recv_topk_weights
+
+        with self._perf("ep.expert_compute"):
+            output = self._compute_experts(
+                recv_x, recv_topk_idx, recv_topk_weights, input_dtype, recv_counts=recv_counts
+            )
+        yield output, recv_topk_weights
+
+        with self._perf("ep.combine"):
+            return dispatcher.combine(output, recv_topk_weights, handle, owner=self)
+
+    def second_dispatcher(self) -> DeepEPDispatcher:
+        """The dispatcher of the second micro-batch under ``HALO_EP_DUAL_BATCH``, built on first use."""
+        if getattr(self, "_second_dispatcher", None) is None:
+            first = self.dispatcher
+            self._second_dispatcher = DeepEPDispatcher(
+                first.ep_config, first.num_experts, first.hidden_dim, second_lane=True
+            )
+        return self._second_dispatcher
+
+    def reserve_dual_capacity(self, num_tokens: int) -> None:
+        """COLLECTIVE over the EP group on the forward's first layer: size both dispatchers for the larger half, since
+        the capacity is fixed by the forward's first dispatch."""
+        for dispatcher in (self.dispatcher, self.second_dispatcher()):
+            if not dispatcher._noop:
+                dispatcher.reserve(num_tokens, self.top_k)
 
     def _rank_uniform_dispatch_input(self, flat: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
         """``flat`` as a grad-requiring leaf when the experts train but no dispatch operand needs grad, so every rank

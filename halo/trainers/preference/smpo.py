@@ -38,6 +38,7 @@ from halo.data.pipeline.coordinated_map import coordinated_map, resolve_map_num_
 from halo.data.pipeline.preferences import VLM_SMPO_FEATURES, tokenize_preference_row, tokenize_vlm_preference_row
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds
+from halo.distributed.expert_parallel.dual_batch import dual_batch_enabled, flatten_halves, install_dual_batch
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, next_token_logprobs, selective_logprobs
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
@@ -518,15 +519,16 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
                 lengths = lengths.tolist()
             if moved is not None:
                 input_ids, labels, lengths = moved.input_ids, moved.labels, moved.lengths
-        row = flatten_pairs(
-            input_ids,
-            attention_mask,
-            labels,
-            lengths,
-            config=base_transformers_model(model).config,
-            markers=self._segment_markers,
-            scored_only=self._keeps_answer_logits,
-        )
+        options = {
+            "config": base_transformers_model(model).config,
+            "markers": self._segment_markers,
+            "scored_only": self._keeps_answer_logits,
+        }
+        if dual_batch_enabled() and lengths is not None and len(lengths) > 1 and torch.is_grad_enabled():
+            install_dual_batch(model)
+            row = flatten_halves(flatten_pairs, input_ids, attention_mask, labels, lengths, **options)
+        else:
+            row = flatten_pairs(input_ids, attention_mask, labels, lengths, **options)
         targets, sequence = row.targets, row.sequence
         with expert_load_token_weights(row.prompt_weights):
             flat_logits = model(**row.forward_kwargs, use_cache=False).logits

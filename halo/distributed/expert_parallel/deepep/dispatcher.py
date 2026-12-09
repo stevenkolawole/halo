@@ -152,8 +152,10 @@ class DeepEPDispatcher:
     """One MoE layer's token dispatcher. At ``ep_size <= 1`` every expert is local (and DeepEP cannot run), so dispatch
     and combine are the identity and no backend is built."""
 
-    def __init__(self, ep_config: EPConfig, num_experts: int, hidden_dim: int):
+    def __init__(self, ep_config: EPConfig, num_experts: int, hidden_dim: int, *, second_lane: bool = False):
         self.ep_config = ep_config
+        # The second micro-batch's dispatcher under HALO_EP_DUAL_BATCH, with its own arena.
+        self.second_lane = second_lane
         self.num_experts = num_experts
         self.hidden_dim = hidden_dim
         # Under expert TP each ETP group dispatches within its own sub-EP group; without it this is the EP group.
@@ -218,6 +220,10 @@ class DeepEPDispatcher:
                 recv_counts=recv_counts,
             )
         return recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts
+
+    def reserve(self, num_tokens: int, num_topk: int) -> None:
+        """COLLECTIVE over the EP group: build or size the buffer for ``num_tokens`` per rank before the first dispatch."""
+        self._ensure_buffer(num_tokens, num_topk)
 
     def _ensure_buffer(self, num_tokens: int, num_topk: int) -> None:
         """COLLECTIVE over the EP group."""
