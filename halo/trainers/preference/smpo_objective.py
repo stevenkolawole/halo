@@ -78,16 +78,6 @@ def cp_quantile(values: torch.Tensor, q: float, cp_config) -> torch.Tensor | Non
     return torch.quantile(real, q)
 
 
-def selected_quantile(values: torch.Tensor, selected: torch.Tensor, q: float, cp_config) -> torch.Tensor | None:
-    """:func:`cp_quantile` of ``values[selected]``. On one rank the mask stays on the device: ``nanquantile`` ranks the
-    values that are not NaN as ``quantile`` ranks the selected ones, where the index would make the host wait for the
-    whole forward. With nothing selected it is NaN, which no value is below or above."""
-    group = cp_config.process_group if cp_config else None
-    if group is not None and dist.get_world_size(group) > 1:
-        return cp_quantile(values[selected], q, cp_config)
-    return torch.nanquantile(values.detach().float().masked_fill(~selected, torch.nan), q)
-
-
 @dataclass(frozen=True)
 class SMPOObjective:
     """``L_margin + L_sft``: a margin loss pushing ``logp(chosen) - logp(rejected)`` past the target margin,
@@ -124,12 +114,12 @@ class SMPOObjective:
         rejected_valid = loss_mask & ~is_chosen
 
         if self.lower_clip_percentile is not None:
-            lower_bound = selected_quantile(clipped, rejected_valid, self.lower_clip_percentile, cp_config)
+            lower_bound = cp_quantile(clipped[rejected_valid], self.lower_clip_percentile, cp_config)
             if lower_bound is not None:
                 clipped = torch.where(rejected_valid & (clipped < lower_bound), lower_bound.to(clipped.dtype), clipped)
 
         if self.upper_clip_percentile is not None:
-            upper_bound = selected_quantile(clipped, chosen_valid, self.upper_clip_percentile, cp_config)
+            upper_bound = cp_quantile(clipped[chosen_valid], self.upper_clip_percentile, cp_config)
             if upper_bound is not None:
                 clipped = torch.where(chosen_valid & (clipped > upper_bound), upper_bound.to(clipped.dtype), clipped)
 
