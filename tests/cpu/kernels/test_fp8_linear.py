@@ -2,6 +2,7 @@
 """FP8 products of the decoder's linear layers stay close to bf16's, run the forward in bf16 under the backward-only mode,
 and leave forwards without a gradient unchanged. On a CPU the FP8 product is computed by dequantizing the same operands."""
 
+import statistics
 from functools import partial
 
 import pytest
@@ -11,7 +12,9 @@ from torch.utils.checkpoint import checkpoint, create_selective_checkpoint_conte
 
 from halo.kernels.lowp import fp8_linear
 from halo.kernels.lowp.fp8_linear import apply_fp8_linears, fp8_mode
+from halo.models.gradient_checkpointing_plan import plan_layers
 from halo.models.kept_layers import _matmul_policy
+from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
 
 pytestmark = pytest.mark.cpu
 
@@ -102,3 +105,29 @@ class _Checkpointed(nn.Module):
 
     def forward(self, x):
         return checkpoint(self.inner, x, use_reentrant=False, context_fn=self.context)
+
+
+# The tiny Muse Glimmer's own bf16 gradients are 0.16 from float32's (Qwen3's 0.015), so its FP8 forward is checked
+# by the replay on the real model; here it runs the backward-only version.
+@pytest.mark.parametrize(
+    ("family", "mode"), [("qwen3", "forward_backward"), ("qwen3_5", "forward_backward"), ("muse_glimmer", "backward")]
+)
+def test_a_checkpointed_bf16_decoder_runs_its_linear_layers_in_fp8(family, mode):
+    torch.manual_seed(0)
+    model = tiny_family_model(TINY_DENSE_FAMILIES[family]).to(torch.bfloat16).train()
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    ids = torch.randint(0, model.config.get_text_config().vocab_size, (2, 24))
+
+    def loss_and_gradients():
+        model.zero_grad(set_to_none=True)
+        loss = model(input_ids=ids, labels=ids).loss
+        loss.backward()
+        return loss.item(), [p.grad.float().clone() for p in model.parameters() if p.grad is not None]
+
+    plain = loss_and_gradients()
+    assert apply_fp8_linears(plan_layers(model), mode) > 0
+    calls = fp8_linear.STATE.calls
+    fp8 = loss_and_gradients()
+    assert fp8_linear.STATE.calls > calls
+    assert (fp8[0] == plain[0]) == (mode == "backward") and abs(fp8[0] - plain[0]) / plain[0] < 0.05
+    assert 0 < statistics.median(_relative(a, b) for a, b in zip(fp8[1], plain[1], strict=True)) < 0.25
