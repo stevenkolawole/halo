@@ -76,8 +76,7 @@ def _replicated_rank(rank: int) -> None:
         assert replicated == placements.keys() - ({EMBEDDING} if mode == "replicated" else set()), mode
         if mode == "replicated":
             assert placements[EMBEDDING] == (Shard(0),)
-        else:
-            assert gathers == 0, "a replicated run gathered parameters"
+        assert gathers == 0, f"{mode} gathered parameters"
     assert steps["sharded"][3] > 0, "the sharded run gathered nothing, so the gather count proves nothing"
 
 
