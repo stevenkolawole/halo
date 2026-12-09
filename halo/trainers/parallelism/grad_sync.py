@@ -213,10 +213,17 @@ class GradientSyncMixin:
                 f"SUM/world_size leg is not idempotent — a second pass halves every expert gradient."
             )
         self._deferred_grad_divide = (set(), 1)
-        # Which parameters train and how each is sharded is fixed once the model is wrapped. The key holds every
-        # parameter's identity and requires_grad, so a replaced parameter (a reshard, a load with assign) or a change of
-        # what trains classifies again; one walk of the parameters costs far less than the classification.
-        key = tuple((id(p), p.requires_grad) for p in self._top_level_model().parameters())
+        # Which parameters train and how each is sharded is fixed once the model is wrapped. The key holds the identity
+        # and requires_grad of every parameter the optimizer steps, so a replaced parameter (a reshard, a load with
+        # assign, which also rebuilds the optimizer) or a change of what trains classifies again. It reads the
+        # optimizer's flat lists, not the model: a walk of the model's modules costs as much as the classification.
+        optimizer = getattr(self, "optimizer", None)
+        params = (
+            [p for group in optimizer.param_groups for p in group["params"]]
+            if optimizer is not None
+            else list(self._top_level_model().parameters())
+        )
+        key = (id(self._top_level_model()), tuple((id(p), p.requires_grad) for p in params))
         cached = getattr(self, "_deferred_classes_cache", None)
         if cached is None or cached[0] != key:
             cached = (key, self._classify_deferred_params(ep_cfg))
