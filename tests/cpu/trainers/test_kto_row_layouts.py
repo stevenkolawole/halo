@@ -16,7 +16,9 @@ from trl import KTOConfig
 
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models import segment_markers
+from halo.models.attention.selection import effective_attn_implementation
 from halo.models.kept_layers import DeviceMemory
+from halo.trainers.preference import flat_kto
 from halo.trainers.preference.flat_kto import move_kto_rows
 from halo.trainers.preference.kto import DistributedKTOTrainer
 from halo.trainers.preference.moved_pairs import plan_pairs
@@ -263,11 +265,40 @@ def test_kept_layers_need_flattened_checkpointed_rows(tmp_path):
         _trainer(tmp_path, gradient_checkpointing=False, kept_layers_per_step=True)
 
 
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))
-
-
 @pytest.mark.parametrize(("checkpointing", "expected"), [(True, True), (False, False)])
 def test_kept_layers_are_on_by_default_where_they_can_run(tmp_path, checkpointing, expected):
     trainer = _trainer(tmp_path, gradient_checkpointing=checkpointing, kept_layers_per_step=None)
     assert trainer.kept_layers_per_step is expected
+
+
+def _flash_here(monkeypatch) -> list[str]:
+    """A CUDA host with FlashAttention 2, for the choice only; the kernel is the reference stand-in."""
+    install_reference_flash(attn_implementation=FA2)
+    flash_utils._pad_fn, flash_utils._unpad_fn = flash_utils._pad_input, flash_utils._unpad_input
+    monkeypatch.setattr(flat_kto.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(flat_kto, "is_flash_attn_2_available", lambda: True)
+    monkeypatch.setattr(flat_kto, "supports_flash_attention", lambda: True)
+    # The load's patches for FlashAttention are the GPU image's; here only the call is recorded.
+    patched = []
+    monkeypatch.setattr(flat_kto, "apply_family_patches", lambda config, attn: patched.append(attn))
+    return patched
+
+
+@pytest.mark.parametrize("family", ["qwen3_5", "qwen3"])
+def test_joined_rows_run_varlen_where_the_config_asks_for_sdpa(tmp_path, monkeypatch, family):
+    plain = _trainer(tmp_path / "sdpa", family, "sdpa")
+    assert plain.model.config._attn_implementation == "sdpa"
+    patched = _flash_here(monkeypatch)
+    varlen = _trainer(tmp_path / "varlen", family, "sdpa")
+    assert varlen._flattens_rows and effective_attn_implementation(varlen.model.config) == FA2
+    assert patched and set(patched) == {FA2}
+    if (
+        family == "qwen3"
+    ):  # attention only. Qwen3.5's gated delta layers on the CPU stand-ins differ by 2e-4 of dt_bias's
+        # gradient between the two paths (open; the GPU job checks the row's signals against shipped).
+        batch = _batch(plain, range(BATCH))
+        _assert_same_step(_step(varlen, batch), _step(plain, batch), VALUE_TOL)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
