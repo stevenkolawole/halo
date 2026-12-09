@@ -293,6 +293,27 @@ def _split_form(module, query, key, value, plan, *, dropout=0.0, scaling=None, s
 
 
 _DUMPED_CALLS: list[int] = []
+_NOTED: list[int] = []
+
+
+def _note_branch(module, plan, kwargs) -> None:
+    """Under ``HALO_DUMP_ATTENTION``, one line per call of layer 0 for the first 4 calls: whether a plan arrived and
+    which kwargs did (round 7 of runs/why/dual_loss_check.md). Diagnosis only."""
+    import json
+    import os
+
+    folder = os.environ.get("HALO_DUMP_ATTENTION")
+    if not folder or getattr(module, "layer_idx", None) != 0 or len(_NOTED) >= 4:
+        return
+    os.makedirs(folder, exist_ok=True)
+    line = {
+        "rank": int(os.environ.get("RANK", "0")), "call": len(_NOTED), "grad": torch.is_grad_enabled(),
+        "plan": None if plan is None else sorted(plan), "kwargs": sorted(kwargs),
+        "sliding_window": kwargs.get("sliding_window"), "module": type(module).__name__,
+    }
+    with open(f"{folder}/branches.jsonl", "a") as out:
+        out.write(json.dumps(line) + "\n")
+    _NOTED.append(1)
 
 
 def _dump_attention_call(module, query, key, value, plan, part, out, kwargs) -> None:
@@ -327,6 +348,7 @@ class TreeAttentionRegistry(FlashInterfaceViewBase):
         @functools.wraps(fn)
         def with_tree_plan(module, query, key, value, attention_mask, **kwargs):
             plan = kwargs.pop(TREE_ATTENTION_KEY, None)
+            _note_branch(module, plan, kwargs)
             if plan is not None and "sparse" in plan:
                 # A sparse family's plan carries no flash parts, so a flash layer would run it as one sequence.
                 raise ValueError(
