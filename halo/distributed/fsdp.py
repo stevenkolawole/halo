@@ -460,6 +460,8 @@ def _apply_fsdp2(
         logger.info(f"    - Mixed precision: {mp_policy.param_dtype}")
         logger.info(f"    - reshard_after_forward: {reshard_after_forward}")
         logger.info(f"    - Decoder layers per shard group: {layers_per_shard_group(reshard_after_forward)}")
+        if (replicated := resolve_replicate_dense()) is not None:
+            logger.info(f"    - Non-expert weights replicated ({replicated}), gradients averaged by all-reduce")
         if not mp_policy.cast_forward_inputs:
             logger.info("    - cast_forward_inputs: False (model maintains an fp32 inter-layer residual)")
         if ignored_params:
