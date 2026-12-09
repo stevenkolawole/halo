@@ -4,7 +4,7 @@ Hopper codegen corrupts the kernel's ``dk`` and ``dg`` (fla #640). fla's TileLan
 runs first; anywhere else fla's Triton kernel runs.
 
 Ahead of the torch version, fla's own Triton kernel at one pinned config (``num_warps=4, num_stages=3``) serves those
-calls where it was measured right: Triton 3.6.0 (Halo's Hopper image) with key and value heads of at most 128. On an
+calls where it was measured right: Triton 3.6.0 (Halo's Hopper image) with key and value heads of 128. On an
 H200 at Qwen3.5-9B's sizes every pinned config matched the torch backward's distance to float32 on dq, dk, dw and dg,
 in joined and padded rows, at 13 times its speed (runs/dense_models/results/gdn_backward). The autotuner is skipped, so
 no other config can be picked."""
@@ -197,7 +197,7 @@ class TorchGatedBackwardBackend(BaseBackend):
 
 
 # The config and Triton release measured right on SM90 (see the module docstring).
-_PINNED_WARPS, _PINNED_STAGES, _PINNED_TRITON, _PINNED_MAX_HEAD = 4, 3, "3.6.0", 128
+_PINNED_WARPS, _PINNED_STAGES, _PINNED_TRITON, _PINNED_HEAD = 4, 3, "3.6.0", 128
 _PINNED_LOGGED: list[bool] = []  # once per process
 
 
@@ -274,7 +274,7 @@ def chunk_bwd_dqkwg_pinned(
 
 
 def uses_pinned_gated_backward() -> bool:
-    """Whether fla refuses its kernel here and the pinned config serves in its place (heads of at most 128)."""
+    """Whether fla refuses its kernel here and the pinned config serves in its place (the verifier also asks for heads of 128)."""
     return uses_torch_gated_backward() and triton.__version__ == _PINNED_TRITON
 
 
@@ -294,8 +294,8 @@ class PinnedTritonGatedBackwardBackend(BaseBackend):
             return False, "the pinned kernel runs on a GPU"
         if not uses_pinned_gated_backward():
             return False, f"the pinned config was measured right on Triton {_PINNED_TRITON} only"
-        if max(k.shape[-1], v.shape[-1]) > _PINNED_MAX_HEAD:
-            return False, f"the pinned config was measured right on heads of at most {_PINNED_MAX_HEAD}"
+        if k.shape[-1] != _PINNED_HEAD or v.shape[-1] != _PINNED_HEAD:
+            return False, f"the pinned config was measured right on key and value heads of {_PINNED_HEAD}"
         return True, None
 
     chunk_bwd_dqkwg = staticmethod(chunk_bwd_dqkwg_pinned)
