@@ -127,6 +127,15 @@ class SMPOConfig(
     chosen_sft_ratio: float = field(
         default=0.8, metadata={"help": "Weight for chosen completions in combined SFT loss (1.0 = only chosen)."}
     )
+    kept_layers_per_step: bool | None = field(
+        default=None,
+        metadata={
+            "help": "Unset: on wherever SMPO flattens its pairs under gradient_checkpointing on a model without experts. "
+            "Before each training step, keep the activations of as many of the last decoder layers as the step's token "
+            "counts allow, from a memory line measured in the run, one count agreed by every rank. Losses and gradients "
+            "are those of full checkpointing. See halo/models/kept_layers.py."
+        },
+    )
     use_margin_schedule: bool = field(
         default=True, metadata={"help": "Linearly increase target_margin during training."}
     )
