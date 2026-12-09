@@ -16,13 +16,15 @@ from halo.runtime.collectives import all_gather_cat
 MIN_SHARE_SAVED = 0.05
 
 
-def plan_pairs(costs: list[int], ranks: int) -> list[list[int]] | None:
+def plan_pairs(costs: list[int], ranks: int, *, equal_counts: bool = False) -> list[list[int]] | None:
     """Per rank, the pairs it forwards, numbered across ranks in rank order: longest first, each to the least loaded
-    rank. ``None`` keeps every pair at home: too little to save, or a short batch, whose missing pairs cost 0."""
+    rank. ``None`` keeps every pair at home: too little to save, or a short batch, whose missing pairs cost 0.
+    ``equal_counts`` gives every rank as many as it brought."""
     per_rank = len(costs) // ranks
     load, plan = [0] * ranks, [[] for _ in range(ranks)]
     for pair in sorted(range(len(costs)), key=lambda pair: -costs[pair]):
-        rank = load.index(min(load))
+        open_ranks = [rank for rank in range(ranks) if not equal_counts or len(plan[rank]) < per_rank]
+        rank = min(open_ranks, key=load.__getitem__)
         load[rank] += costs[pair]
         plan[rank].append(pair)
     slowest = max(sum(costs[start : start + per_rank]) for start in range(0, len(costs), per_rank))

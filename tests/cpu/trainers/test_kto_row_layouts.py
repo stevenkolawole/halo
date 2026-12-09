@@ -1,0 +1,273 @@
+#!/usr/bin/env python
+"""A KTO batch without padding, its rows at home or dealt to the ranks with room, trains what TRL's padded batch trains:
+loss, every metric and every gradient. GatedDeltaNet's segment-aware kernels need a GPU, so here a layer that gets their
+markers runs each document on its own."""
+
+import copy
+
+import pytest
+import torch
+import torch.distributed as dist
+from datasets import Dataset
+from transformers import Qwen3_5Config, Qwen3_5ForConditionalGeneration
+from transformers import modeling_flash_attention_utils as flash_utils
+from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet
+from trl import KTOConfig
+
+from halo.distributed.parallelism_config import ParallelismConfig
+from halo.models import segment_markers
+from halo.models.kept_layers import DeviceMemory
+from halo.trainers.preference.flat_kto import move_kto_rows
+from halo.trainers.preference.kto import DistributedKTOTrainer
+from halo.trainers.preference.moved_pairs import plan_pairs
+from tests.common.gloo import run_gloo_ranks
+from tests.common.packed_flash_varlen import install_reference_flash, set_attn_implementation
+from tests.common.tiny_models import (
+    TINY_DENSE_FAMILIES,
+    TINY_QWEN35_CONFIG,
+    TINY_QWEN35_VISION_CONFIG,
+    TinyFamily,
+    _composite,
+    tiny_family_model,
+)
+from tests.cpu.trainers.test_smpo_row_layouts import _assert_same_step, _gradients, _tokenizer
+
+FA2, BATCH, MAX_LENGTH = "flash_attention_2", 4, 48
+VALUE_TOL = 1e-5
+# The class the Qwen3.5 checkpoints load in. The Trainer turns use_cache off on its outer config, not on the text one.
+FAMILIES = TINY_DENSE_FAMILIES | {
+    "qwen3_5_composite": TinyFamily(
+        _composite(
+            Qwen3_5Config,
+            Qwen3_5ForConditionalGeneration,
+            TINY_QWEN35_CONFIG | {"use_cache": True},
+            TINY_QWEN35_VISION_CONFIG,
+        )
+    )
+}
+# (prompt, answer) words. The first batch holds the long rows, and one row is cut at MAX_LENGTH.
+LENGTHS = ((30, 9), (20, 12), (44, 20), (25, 3), (2, 1), (4, 6), (3, 2), (5, 4))
+
+
+@pytest.fixture(autouse=True)
+def segment_kernels(monkeypatch):
+    _install_segment_kernels(monkeypatch)
+
+
+def _install_segment_kernels(patch) -> None:
+    forward = Qwen3_5GatedDeltaNet.forward
+
+    def per_document(self, hidden_states, cache=None, attention_mask=None, seq_idx=None, cu_seq_lens_q=None, **kwargs):
+        if cu_seq_lens_q is None:
+            return forward(self, hidden_states, cache, attention_mask, **kwargs)
+        assert seq_idx.shape == hidden_states.shape[:2]
+        documents = hidden_states.split(cu_seq_lens_q.diff().tolist(), dim=1)
+        return torch.cat([forward(self, document) for document in documents], dim=1)
+
+    patch.setattr(Qwen3_5GatedDeltaNet, "forward", per_document)
+    patch.setattr(segment_markers, "GDN_SEGMENT_AWARE_BACKENDS", (("stand-in", lambda: True),))
+
+
+def _rows() -> list[dict]:
+    generator = torch.Generator().manual_seed(3)
+
+    def words(count):
+        return " ".join(f"w{i}" for i in torch.randint(3, 15, (count,), generator=generator).tolist())
+
+    return [
+        {"prompt": words(prompt), "completion": " " + words(answer), "label": index % 3 != 0}
+        for index, (prompt, answer) in enumerate(LENGTHS)
+    ]
+
+
+def _trainer(path, family: str = "qwen3_5", attn: str = "sdpa", **args) -> DistributedKTOTrainer:
+    if attn == FA2:
+        install_reference_flash(attn_implementation=FA2)
+        flash_utils._pad_fn, flash_utils._unpad_fn = flash_utils._pad_input, flash_utils._unpad_input
+    torch.manual_seed(1234)
+    # In fp32 the recurrence's small parameters differ by its rounding, about 5e-5 of the largest gradient.
+    reference = tiny_family_model(FAMILIES[family]).double()
+    policy = copy.deepcopy(reference)
+    generator = torch.Generator().manual_seed(7)
+    with torch.no_grad():
+        for parameter in policy.parameters():
+            parameter += 0.02 * torch.randn(parameter.shape, generator=generator)
+    for model in (policy, reference):
+        set_attn_implementation(model.config, attn)
+    kept = args.pop("kept_layers_per_step", False)
+    stored = args.get("precompute_ref_log_probs", False)
+    defaults = {
+        "per_device_train_batch_size": BATCH,
+        "per_device_eval_batch_size": BATCH,
+        "max_length": MAX_LENGTH,
+        "gradient_checkpointing": False,
+        "bf16": False,
+        "use_cpu": True,
+        "report_to": "none",
+        "disable_tqdm": True,
+    }
+    return DistributedKTOTrainer(
+        model=policy,
+        ref_model=None if stored else reference,
+        args=KTOConfig(output_dir=str(path), **(defaults | args)),
+        train_dataset=Dataset.from_list(_rows()),
+        processing_class=_tokenizer(),
+        parallelism_config=ParallelismConfig(),
+        kept_layers_per_step=kept,
+    )
+
+
+def _batch(trainer, rows) -> dict[str, torch.Tensor]:
+    return trainer.data_collator([trainer.train_dataset[row] for row in rows])
+
+
+def _step(trainer, batch):
+    trainer.model.train()
+    trainer.model.zero_grad(set_to_none=True)
+    trainer._metrics["train"].clear()
+    trainer._total_train_tokens = 0
+    loss = trainer.compute_loss(trainer.model, batch)
+    loss.backward()
+    metrics = {name: values[-1] for name, values in trainer._metrics["train"].items()}
+    return {"loss": loss.detach(), **metrics}, _gradients(trainer.model)
+
+
+def _flat_and_padded(trainer, batch):
+    assert trainer._flattens_rows
+    flat = _step(trainer, batch)
+    trainer._flattens_rows = False
+    padded = _step(trainer, batch)
+    trainer._flattens_rows = True
+    return flat, padded
+
+
+@pytest.mark.parametrize("loss_type", ["kto", "apo_zero_unpaired"])
+@pytest.mark.parametrize(("family", "attn"), [("qwen3_5", "sdpa"), ("qwen3_5_composite", "sdpa"), ("qwen3", FA2)])
+def test_a_batch_without_padding_trains_trls_step(tmp_path, family, attn, loss_type):
+    trainer = _trainer(tmp_path, family, attn, loss_type=loss_type)
+    for rows in (range(BATCH), range(BATCH, 2 * BATCH)):
+        flat, padded = _flat_and_padded(trainer, _batch(trainer, rows))
+        _assert_same_step(flat, padded, VALUE_TOL)
+
+
+def test_rows_of_equal_width_are_told_apart(tmp_path):
+    """The KL rows then hold the same answers in another order, so only their prompts differ."""
+    trainer = _trainer(tmp_path)
+    batch = _batch(trainer, range(BATCH, 2 * BATCH))
+    with trainer._flat_forwards(batch) as answers:
+        widths = [answers[f"{prefix}input_ids"].size(1) for prefix in ("", "KL_")]
+    longest = [int(batch[f"{prefix}completion_mask"].sum(dim=1).max()) + 1 for prefix in ("", "KL_")]
+    assert longest[0] == longest[1] == widths[0] == widths[1] - 1
+
+
+@pytest.mark.parametrize("attn", ["sdpa", FA2])
+@pytest.mark.parametrize("family", ["qwen3_5", "qwen3_5_composite"])
+def test_stored_references_are_those_of_the_padded_sweep(tmp_path, family, attn):
+    trainer = _trainer(tmp_path, family, attn, precompute_ref_log_probs=True)
+    assert trainer._flattens_rows
+    batch = _batch(trainer, range(BATCH))
+    trainer._flattens_rows = False
+    expected = trainer.compute_ref_log_probs(trainer.model, batch)
+    for column, values in zip(trainer.REFERENCE_COLUMNS, expected, strict=True):
+        torch.testing.assert_close(batch[column].float(), values.float(), rtol=VALUE_TOL, atol=VALUE_TOL)
+
+
+def test_each_forward_takes_real_tokens_and_scores_answers_only(tmp_path):
+    trainer, seen = _trainer(tmp_path), []
+    for model in (trainer.model, trainer.ref_model):
+        model.model.embed_tokens.register_forward_pre_hook(lambda _, args: seen.append(args[0].numel()))
+        model.lm_head.register_forward_pre_hook(lambda _, args: seen.append(args[0].shape[1]))
+    batch = _batch(trainer, range(BATCH))
+    kept = {name: value.clone() for name, value in batch.items()}
+    trainer.compute_loss(trainer.model, batch)
+    sizes = [
+        [int(batch[f"{prefix}{mask}"].sum()) for mask in ("attention_mask", "completion_mask")]
+        for prefix in ("KL_", "")
+    ]
+    assert seen == sum(sizes, []) * 2
+    assert batch.keys() == kept.keys() and all(torch.equal(batch[name], kept[name]) for name in kept)
+    assert not trainer.model._forward_hooks and not trainer.ref_model._forward_pre_hooks
+
+
+def test_a_caller_that_reads_the_logits_gets_the_padded_ones(tmp_path):
+    trainer = _trainer(tmp_path)
+    batch = _batch(trainer, range(BATCH))
+    _, outputs = trainer.compute_loss(trainer.model, batch, return_outputs=True)
+    assert outputs.logits.shape[:2] == batch["input_ids"].shape
+
+
+def test_rows_stay_padded_where_they_cannot_be_joined(tmp_path, monkeypatch):
+    assert not _trainer(tmp_path, "qwen3", "sdpa")._flattens_rows, "every layer would pay for a dense mask"
+    assert not _trainer(tmp_path, max_length=2**14)._flattens_rows, "the joined row would pass the mask's limit"
+    monkeypatch.setattr(segment_markers, "GDN_SEGMENT_AWARE_BACKENDS", (("stand-in", lambda: False),))
+    assert not _trainer(tmp_path)._flattens_rows, "the torch fallback carries state across documents"
+
+
+def test_an_equal_count_plan_gives_every_rank_as_many_rows():
+    costs = [90, 80, 70, 60, 5, 4, 3, 2]
+    plan = plan_pairs(costs, 4, equal_counts=True)
+    assert sorted(sum(plan, [])) == list(range(8)) and {len(rows) for rows in plan} == {2}
+    assert max(sum(costs[row] for row in rows) for rows in plan) < 170
+    assert plan_pairs([9, 9, 9, 0], 2, equal_counts=True) is None
+
+
+def _moved_rank(rank: int, path: str, stored: bool) -> None:
+    patch = pytest.MonkeyPatch()
+    _install_segment_kernels(patch)
+    patch.setattr(DistributedKTOTrainer, "_apply_dp_fsdp2", lambda *args, **kwargs: None)
+    trainer = _trainer(path, precompute_ref_log_probs=stored)
+    assert trainer._moves_rows
+    batch = _batch(trainer, range(rank * BATCH, (rank + 1) * BATCH))
+    moved = move_kto_rows(batch, BATCH)
+    assert moved["label"].shape == batch["label"].shape and moved.keys() == batch.keys()
+    for prefix in ("", "KL_"):
+        tokens = torch.stack([b[f"{prefix}attention_mask"].sum() for b in (batch, moved)])
+        totals, most = tokens.clone(), tokens.clone()
+        dist.all_reduce(totals)
+        dist.all_reduce(most, op=dist.ReduceOp.MAX)
+        assert totals[0] == totals[1] and most[1] < most[0]
+    steps = []
+    for moving in (True, False):
+        trainer._moves_rows = moving
+        values, grads = _step(trainer, batch)
+        for value in (values["loss"], *grads.values()):
+            dist.all_reduce(value)
+            value /= dist.get_world_size()
+        steps.append((values, grads))
+    _assert_same_step(*steps, VALUE_TOL)
+
+
+@pytest.mark.parametrize("stored", [False, True])
+def test_a_step_with_moved_rows_trains_as_at_home(tmp_path, stored):
+    run_gloo_ranks(_moved_rank, 2, str(tmp_path), stored)
+
+
+@pytest.mark.parametrize("usable", [0, 10**15], ids=["keeps_none", "keeps_all"])
+def test_kept_layers_train_as_full_checkpointing(tmp_path, usable):
+    batch = None
+    runs = []
+    for kept in (True, False):
+        trainer = _trainer(tmp_path / str(kept), gradient_checkpointing=True, kept_layers_per_step=kept)
+        trainer.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        trainer._kept_layers_memory = DeviceMemory(lambda: 0, lambda: 0, lambda: None, lambda: usable, lambda: 1)
+        batch = batch or _batch(trainer, range(BATCH))
+        runs.append([_step(trainer, batch) for _ in range(2)])
+        if kept:
+            assert trainer._kept_count == (0 if usable == 0 else len(trainer._kept_layers.layers))
+    for kept, plain in zip(*runs, strict=True):
+        _assert_same_step(kept, plain, 0.0)
+
+
+def test_kept_layers_need_flattened_checkpointed_rows(tmp_path):
+    with pytest.raises(ValueError, match="kept_layers_per_step"):
+        _trainer(tmp_path, gradient_checkpointing=False, kept_layers_per_step=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+@pytest.mark.parametrize(("checkpointing", "expected"), [(True, True), (False, False)])
+def test_kept_layers_are_on_by_default_where_they_can_run(tmp_path, checkpointing, expected):
+    trainer = _trainer(tmp_path, gradient_checkpointing=checkpointing, kept_layers_per_step=None)
+    assert trainer.kept_layers_per_step is expected

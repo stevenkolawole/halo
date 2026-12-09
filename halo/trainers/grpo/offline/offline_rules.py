@@ -7,7 +7,7 @@ from transformers import ProcessorMixin
 
 from halo.data.collators.offline_grpo import REF_PER_TOKEN_LOGPS_COLUMN
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
-from halo.models.attention.selection import effective_attn_implementation
+from halo.models.attention.selection import declares_flash_attention, effective_attn_implementation
 from halo.models.introspection.context_window import is_bounded_length
 from halo.models.moe.config_fields import has_routed_experts
 from halo.models.moe.family_specs import attention_reads_row_positions
@@ -135,21 +135,36 @@ def forwards_rows_alone(args, parallelism_config, config) -> bool:
     return False
 
 
+def _find_family_packing_refusal(config) -> str | None:
+    if not packing_isolation_is_measured(config):
+        return f"model_type={config.model_type!r} is not measured to keep packed documents apart."
+    # In bf16 another layout rounds the router's inputs otherwise, which can move the first loss past a strict check.
+    if has_routed_experts(config):
+        return "a model with routed experts can choose others in bf16 without the padding."
+    return None
+
+
 def find_row_packing_refusal(model, *, resolve_head: Callable) -> str | None:
     """Why ``model``'s rows stay padded: the rules of the on-policy trainers' packed rows, a family whose documents were
     never measured apart (packing here is no one's opt-in), or a head ``resolve_head`` raises on. Reads config and
     module types only, so every rank reaches the same verdict."""
-    if not packing_isolation_is_measured(model.config):
-        return f"model_type={model.config.model_type!r} is not measured to keep packed documents apart."
-    # In bf16 another layout rounds the router's inputs otherwise, which can move the first loss past a strict check.
-    if has_routed_experts(model.config):
-        return "a model with routed experts can choose others in bf16 without the padding."
+    if (refusal := _find_family_packing_refusal(model.config)) is not None:
+        return refusal
     try:
         reject_unpackable_model(model, effective_attn_implementation(model.config))
         resolve_head(model)
     except ValueError as exc:
         return str(exc)
     return None
+
+
+def supports_packed_rows_on_flash(config) -> bool:
+    """Whether a checkpoint's rows would pack if its policy loaded on a FlashAttention backend."""
+    return (
+        _find_family_packing_refusal(config) is None
+        and not attention_reads_row_positions(config)
+        and declares_flash_attention(config)
+    )
 
 
 def resolve_pp_max_length(args, parallelism_config) -> int | None:

@@ -6,6 +6,7 @@ from typing import Any
 from halo.data.collators.collator_rules import reject_multi_document_rows
 from halo.data.collators.smpo import DataCollatorForSMPO
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.models.attention.layout import has_gated_delta_net_layers
 from halo.models.attention.selection import effective_attn_implementation
 from halo.models.introspection.model_classes import remote_code_model_class
 from halo.models.moe.balancing import has_balancing_routers
@@ -34,11 +35,19 @@ def reject_smpo_options(args, parallelism_config: ParallelismConfig | None) -> N
 
 
 def find_flattening_refusal(
-    model, args, parallelism_config: ParallelismConfig, *, is_vlm: bool, data_collator
+    model,
+    args,
+    parallelism_config: ParallelismConfig,
+    *,
+    is_vlm: bool,
+    data_collator,
+    allow_gated_delta_net: bool = False,
 ) -> str | None:
     """Why a run with ``padding_free`` unset keeps its padded batches. Reads config and module types only, so every rank
-    reaches the same verdict."""
+    reaches the same verdict. ``allow_gated_delta_net`` admits the GatedDeltaNet hybrids where the segment-aware kernels
+    are installed, on a dense attention kernel too: only their few softmax layers pay for its mask."""
     config = model.config
+    is_hybrid = allow_gated_delta_net and has_gated_delta_net_layers(config)
     if is_vlm:
         return "image placeholders must stay aligned with their patches."
     if max(parallelism_config.cp_size, parallelism_config.pp_size, parallelism_config.tp_size) > 1:
@@ -51,7 +60,7 @@ def find_flattening_refusal(
         return "neftune_noise_alpha scales its noise by the row length, and a flattened batch is one long row."
     if not packing_isolation_is_measured(config) or remote_code_model_class(model) is not None:
         return f"{type(model).__name__} is not measured to keep the rows of a flattened batch apart."
-    if segment_markers_for(config) != SegmentMarkers():
+    if not is_hybrid and segment_markers_for(config) != SegmentMarkers():
         return f"the state of model_type={config.model_type!r} layers is kept apart by kernels not every host has."
     if attention_reads_row_positions(config):
         return f"the attention of model_type={config.model_type!r} reads a token's index in its row."
@@ -60,7 +69,7 @@ def find_flattening_refusal(
     try:
         reject_multi_document_rows(
             config,
-            "padding_free",
+            "packing" if is_hybrid else "padding_free",
             attn_impl=effective_attn_implementation(config),
             allow_cross_document_linear_attention=False,
             keeps_packed_rows=False,

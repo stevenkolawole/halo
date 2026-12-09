@@ -6,6 +6,9 @@ tokenizes them with the processor. It supports neither CP nor PP."""
 
 from functools import partial
 
+import torch
+from transformers.utils import is_flash_attn_2_available
+
 from halo.callbacks.generate_examples import GenerateExamplesCallback
 from halo.config_validation import reject_unsupported_args
 from halo.configs.grpo_offline import OfflineGRPOConfig, OfflineGRPOScriptArguments
@@ -42,10 +45,11 @@ from halo.entrypoints.script import (
     run_trainer,
     with_distributed_teardown,
 )
+from halo.hardware import supports_flash_attention
 from halo.model_loading.dtype import resolve_training_dtype
 from halo.model_loading.parallel.frozen_models import load_frozen_reference_model
 from halo.model_loading.parallel.loader import resolve_policy_attn_implementation
-from halo.model_loading.parallel.model_source import probe_checkpoint
+from halo.model_loading.parallel.model_source import fetch_checkpoint_config, probe_checkpoint
 from halo.model_loading.parallel.peft_setup import configure_adapter_training, wraps_in_peft_model
 from halo.models.attention.gpt_oss_sinks import SinksPolicy
 from halo.runtime.collectives import barrier
@@ -54,6 +58,7 @@ from halo.trainers.grpo.offline.offline_rules import (
     reject_image_batches_cut_per_row,
     reject_offline_vlm_parallelism,
     reject_unsupported_reference_input,
+    supports_packed_rows_on_flash,
 )
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 
@@ -127,6 +132,25 @@ def _reject_image_batches_cut_per_row(
     reject_image_batches_cut_per_row(offline_grpo_config, checkpoint_config, planned_attn)
 
 
+def _flash_for_packed_rows(
+    requested_attn: str | None, offline_grpo_config, model_config, parallelism_config
+) -> str | None:
+    """``flash_attention_2`` in place of the padded batches' unpinned ``sdpa`` where the trainer would then pack them,
+    else ``requested_attn``. COLLECTIVE past the checks that need no config."""
+    if (
+        requested_attn != "sdpa"
+        or model_config.attn_implementation
+        or offline_grpo_config.per_device_train_batch_size == 1
+        or parallelism_config.is_cp_mode
+        or parallelism_config.is_pp_mode
+        or resolve_training_dtype(offline_grpo_config) == torch.float32
+        or not (supports_flash_attention() and is_flash_attn_2_available())
+    ):
+        return requested_attn
+    checkpoint_config = fetch_checkpoint_config(model_config, tag="packed_rows_attn_default")
+    return "flash_attention_2" if supports_packed_rows_on_flash(checkpoint_config) else requested_attn
+
+
 def main():
     args, offline_grpo_config, model_config, dist_args = parse_script_args(
         OfflineGRPOScriptArguments, OfflineGRPOConfig, ModelArguments, ParallelismArguments
@@ -184,6 +208,8 @@ def main():
     requested_attn = default_padded_attn_implementation(
         model_config, sinks_reset=args.reset_sinks, context_parallel=parallelism_config.is_cp_mode
     )
+    if not is_vlm:
+        requested_attn = _flash_for_packed_rows(requested_attn, offline_grpo_config, model_config, parallelism_config)
     if is_vlm:
         _reject_image_batches_cut_per_row(
             args, offline_grpo_config, model_config, dist_args, parallelism_config, requested_attn
