@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import os
 
 import torch
 
@@ -29,6 +30,9 @@ from halo.models.moe.balancing import current_expert_load_token_weights, expert_
 SWITCH = "HALO_EP_DUAL_BATCH"
 # Runs both halves on the compute stream: the same order with no overlap, to tell a stream race from the halves' maths.
 ONE_STREAM = "HALO_EP_DUAL_BATCH_ONE_STREAM"
+# A diagnosis switch for the loss gap (runs/why/dual_loss_check.md): "plain_halves" runs the layer's own forward on each
+# half in turn (no stages, one dispatcher); "one_dispatcher" runs the stages with the first dispatcher for both halves.
+PROBE = "HALO_EP_DUAL_BATCH_PROBE"
 DUAL_BATCH_KEY = "halo_dual_batch"
 _streams: dict[int, torch.cuda.Stream] = {}
 
@@ -100,6 +104,8 @@ def _taking_dual_batch(forward):
             return forward(self, hidden_states, *args, **kwargs)
         if args:
             raise ValueError(f"{SWITCH}: decoder layers take their arguments by name.")
+        if os.environ.get(PROBE) == "plain_halves":
+            return _plain_halves(forward, self, hidden_states, dual, **kwargs)
         return dual_layer_forward(self, hidden_states, dual, **kwargs)
 
     taking.takes_dual_batch = True
@@ -193,7 +199,7 @@ def dual_layer_forward(
 
     a_res, a = attend_and_route(slice(None, n), dual.first, False)
     a_ready = streams.mark("compute")
-    b_res, b = attend_and_route(slice(n, None), dual.second, True)
+    b_res, b = attend_and_route(slice(n, None), dual.second, os.environ.get(PROBE) != "one_dispatcher")
     b_ready = streams.mark("compute")
 
     with streams.on("comm", a_ready):  # beside B's attention
@@ -216,6 +222,24 @@ def dual_layer_forward(
     if streams.cuda:
         streams.compute.wait_stream(streams.comm)
     return torch.cat([a_res + a_out, b_res + b_out], dim=1)
+
+
+def _plain_halves(forward, layer, hidden_states, dual: DualBatch, *, position_ids=None, position_embeddings=None, **kwargs):
+    """The layer's own forward on each half in turn, each with its own attention plan and expert-load weights."""
+    n, total = dual.split, hidden_states.shape[1]
+    weights = current_expert_load_token_weights()
+    outs = []
+    for part, own in ((slice(None, n), dual.first), (slice(n, None), dual.second)):
+        with expert_load_token_weights(None if weights is None else weights.reshape(-1)[_flat(part, n, total)]):
+            out = forward(
+                layer,
+                hidden_states[:, part],
+                position_ids=position_ids[:, part],
+                position_embeddings=tuple(t[:, part] for t in position_embeddings),
+                **(kwargs | own),
+            )
+        outs.append(out[0] if isinstance(out, tuple) else out)
+    return torch.cat(outs, dim=1)
 
 
 def _flat(part: slice, n: int, total: int) -> slice:
