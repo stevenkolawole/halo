@@ -133,7 +133,8 @@ def keep_embedding_rows_on_their_owners(model: nn.Module, dp_mesh: DeviceMesh) -
 
 
 def output_layer_for_its_own_group(model: nn.Module) -> nn.Module | None:
-    """The output layer to shard apart from the root, or ``None`` with the switch off or where it shares its weight."""
+    """The output layer to shard apart from the root, or ``None`` with the switch off, where it shares a parameter with
+    the input embedding, or where it is not a plain ``nn.Linear`` (an adapted head stays in the root group)."""
     if not early_output_layer_enabled():
         return None
     head = model.get_output_embeddings()
@@ -141,8 +142,12 @@ def output_layer_for_its_own_group(model: nn.Module) -> nn.Module | None:
     if head is None or head is model:
         _refuse(EARLY_OUTPUT_LAYER_ENV, "needs a model with an output layer of its own.")
         return None
-    if embedding is not None and getattr(head, "weight", None) is embedding.weight:
+    # Compared by identity: reading ``weight`` on a PEFT token wrapper merges its deltas into the base weight.
+    if embedding is not None and {id(p) for p in head.parameters()} & {id(p) for p in embedding.parameters()}:
         _refuse(EARLY_OUTPUT_LAYER_ENV, "does not cover an output layer tied to the embedding.")
+        return None
+    if type(head) is not nn.Linear:
+        _refuse(EARLY_OUTPUT_LAYER_ENV, f"needs a plain nn.Linear as the output layer, got {type(head).__name__}.")
         return None
     return head
 
