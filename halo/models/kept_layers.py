@@ -25,7 +25,7 @@ MARGIN_SHARE = 0.02
 # Kept by every checkpointed layer under saved matmuls, with torch's own attention kernels: everything between them
 # (norms, activations, rotary, gates) is recomputed in the backward.
 SAVED_MATMUL_OPS = frozenset(
-    {torch.ops.aten.mm.default, torch.ops.aten.addmm.default, torch.ops.aten.bmm.default}
+    {torch.ops.aten.mm.default, torch.ops.aten.addmm.default, torch.ops.aten.bmm.default, torch.ops.aten._scaled_mm.default}
     | {
         getattr(torch.ops.aten, name).default
         for name in (
