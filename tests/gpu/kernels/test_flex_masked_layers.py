@@ -495,13 +495,32 @@ def test_gemma4_tree_calls_match_fp64_no_worse_than_sdpa():
 FLASH_ROWS = ([(500, 250, 200), (900, 400, 350), (200, 150, 120), (300, 80, 50)], TREE_PAIRS)
 
 
-def _flash_or_flex(q, k, v, plan, window, grad, flash: bool):
-    """The sliding call of a shared row on FlashAttention's varlen kernel or on FlexAttention, with its gradients."""
+def _flash_kernels() -> dict:
+    """FA3's and FA2's varlen kernels, each that imports: the first is the one the module picks, the second its fallback."""
+    kernels = {}
+    try:
+        from flash_attn_interface import flash_attn_varlen_func as fa3  # noqa: PLC0415
+
+        kernels["fa3"] = fa3
+    except ImportError:
+        pass
+    try:
+        from flash_attn import flash_attn_varlen_func as fa2  # noqa: PLC0415
+
+        kernels["fa2"] = fa2
+    except ImportError:
+        pass
+    assert kernels, "premise: a FlashAttention varlen kernel imports on this GPU"
+    return kernels
+
+
+def _flash_or_flex(q, k, v, plan, window, grad, kernel):
+    """The sliding call of a shared row on a FlashAttention varlen ``kernel``, or on FlexAttention for ``None``, with
+    its gradients."""
     q, k, v = (t.detach().clone().requires_grad_() for t in (q, k, v))
     module = causal_attention(q.shape[1], k.shape[1], q.shape[-1], 1.0, sliding_window=window)
     flash_calls, flex_calls = [], []
-    kernel = sdpa_flex_sliding._flash_sliding_kernel(q, v, window)
-    assert kernel is not None, "premise: FlashAttention's varlen kernel loads on this GPU"
+    flash = kernel is not None
     choice = (lambda *_: _counting(kernel, flash_calls)) if flash else (lambda *_: None)
     with (
         patch.object(sdpa_flex_sliding, "_flash_sliding_kernel", choice),
@@ -531,10 +550,56 @@ def test_gemma4_sliding_tree_call_on_flash_matches_fp64_no_worse_than_flex():
         expected, _ = _tree_reference(q64, k64, v64, plan, window, 1.0)
         expected.backward(grad.double())
         expected_grads = (q64.grad, k64.grad, v64.grad)
-        flash = _errors(*_flash_or_flex(q, k, v, plan, window, grad, True), expected, expected_grads)
-        flex = _errors(*_flash_or_flex(q, k, v, plan, window, grad, False), expected, expected_grads)
-        for label, got, floor in zip(("output", "dq", "dk", "dv"), flash, flex, strict=True):
-            assert got <= 1.5 * floor + 1e-4, f"{seq} tokens {label}: flash {got:.2e} against flex {floor:.2e}"
+        flex = _errors(*_flash_or_flex(q, k, v, plan, window, grad, None), expected, expected_grads)
+        for name, kernel in _flash_kernels().items():
+            flash = _errors(*_flash_or_flex(q, k, v, plan, window, grad, kernel), expected, expected_grads)
+            for label, got, floor in zip(("output", "dq", "dk", "dv"), flash, flex, strict=True):
+                assert got <= 1.5 * floor + 1e-4, f"{name}, {seq} tokens {label}: {got:.2e} against flex {floor:.2e}"
+
+
+def test_gemma4_sliding_flash_matches_whole_documents_in_fp64():
+    """Independent of the plan's bounds: each pair's chosen and rejected documents forwarded whole, fp64 eager attention
+    with a causal window of 1,024, against the shared row's sliding call on FA3, FA2 and FlexAttention. The rejected
+    runs hold fewer queries than the keys they read (their prompt sits in the chosen run), so the kernels must align
+    them bottom-right under the window. Outputs at every forwarded token, within 1.5x FlexAttention's error."""
+    window, heads, kv_heads, dim = 1024, 16, 8, 256
+    for pairs in FLASH_ROWS:
+        rows = [[prompt, prompt + chosen, prompt + rejected] for prompt, chosen, rejected in pairs]
+        width = max(max(row) for row in rows)
+        _, plan = _shared_row(pairs, window)
+        flat_index = share_pair_prompts(rows, width, sliding_window=window)[0].cuda()
+        generator = torch.Generator(device="cuda").manual_seed(width)
+        padded = [
+            _rms_normed(2 * len(pairs), count, width, dim, generator=generator) for count in (heads, kv_heads, kv_heads)
+        ]
+        # Fp64 eager attention per whole document, each row to its own length.
+        expected = torch.zeros(2 * len(pairs), width, heads, dim, dtype=torch.float64, device="cuda")
+        for row in range(2 * len(pairs)):
+            prompt, chosen, rejected = rows[row % len(pairs)]
+            n = chosen if row < len(pairs) else rejected
+            if row >= len(pairs):  # a rejected row holds the same prompt as its chosen row
+                padded[0][row, :, :prompt], padded[1][row, :, :prompt], padded[2][row, :, :prompt] = (
+                    padded[0][row - len(pairs), :, :prompt],
+                    padded[1][row - len(pairs), :, :prompt],
+                    padded[2][row - len(pairs), :, :prompt],
+                )
+            q, k, v = (states[row, :, :n].double() for states in padded)
+            k, v = (t.repeat_interleave(heads // kv_heads, 0) for t in (k, v))
+            pos = torch.arange(n, device="cuda")
+            allowed = (pos[None] <= pos[:, None]) & (pos[:, None] - pos[None] < window)
+            scores = (q @ k.transpose(-1, -2)).masked_fill(~allowed, float("-inf"))
+            expected[row, :n] = (scores.softmax(-1) @ v).transpose(0, 1)
+        expected = expected.reshape(-1, heads, dim)[flat_index][None]
+
+        def flat(states):
+            return states.transpose(1, 2).reshape(-1, states.shape[1], dim)[flat_index].transpose(0, 1)[None]
+
+        q, k, v = (flat(states) for states in padded)
+        grad = torch.zeros(1, q.shape[2], heads, dim, device="cuda", dtype=torch.bfloat16)
+        flex = fro_rel_err(_flash_or_flex(q, k, v, plan, window, grad, None)[0], expected)
+        for name, kernel in _flash_kernels().items():
+            got = fro_rel_err(_flash_or_flex(q, k, v, plan, window, grad, kernel)[0], expected)
+            assert got <= 1.5 * flex + 1e-4, f"{name}, {q.shape[2]} tokens: {got:.2e} against flex {flex:.2e}"
 
 
 def test_a_warmed_gemma4_runs_shared_prompt_rows_without_compiling():
@@ -625,6 +690,11 @@ def run(ctx) -> dict:
         checks,
         "gemma4_sliding_tree_call_on_flash_matches_fp64_no_worse_than_flex",
         test_gemma4_sliding_tree_call_on_flash_matches_fp64_no_worse_than_flex,
+    )
+    record_check(
+        checks,
+        "gemma4_sliding_flash_matches_whole_documents_in_fp64",
+        test_gemma4_sliding_flash_matches_whole_documents_in_fp64,
     )
     record_check(
         checks,
