@@ -26,14 +26,6 @@ class DPOScriptArguments(VisionTrainingArguments, GenerationEvalArguments, Commo
         },
     )
 
-    pad_pairs: bool = field(
-        default=False,
-        metadata={
-            "help": "Forward padded batches. Off, the trainer flattens each batch into one row without padding, each "
-            "pair's prompt in it once, where the run is verified to train the same step."
-        },
-    )
-
     images_field: str | None = field(
         default=None,
         metadata={
