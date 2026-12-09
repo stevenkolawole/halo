@@ -27,6 +27,8 @@ from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import current_expert_load_token_weights, expert_load_token_weights
 
 SWITCH = "HALO_EP_DUAL_BATCH"
+# Runs both halves on the compute stream: the same order with no overlap, to tell a stream race from the halves' maths.
+ONE_STREAM = "HALO_EP_DUAL_BATCH_ONE_STREAM"
 DUAL_BATCH_KEY = "halo_dual_batch"
 _streams: dict[int, torch.cuda.Stream] = {}
 
@@ -116,7 +118,7 @@ class _Streams:
     def __init__(self, device: torch.device):
         self.cuda = device.type == "cuda"
         self.compute = torch.cuda.current_stream(device) if self.cuda else None
-        self.comm = _side_stream(device) if self.cuda else None
+        self.comm = (self.compute if env_flag(ONE_STREAM) else _side_stream(device)) if self.cuda else None
 
     @contextlib.contextmanager
     def on(self, stream_name: str, after: torch.cuda.Event | None):
