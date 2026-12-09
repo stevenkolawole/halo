@@ -19,6 +19,7 @@ from typing import Any, Union
 
 import datasets
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from peft import PeftConfig
 from torch import nn
@@ -53,7 +54,7 @@ from halo.model_loading.parallel.whole_model import resolve_trainer_model
 from halo.models.attention.selection import effective_attn_implementation, is_document_isolating_attn_implementation
 from halo.models.introspection.context_window import is_bounded_length
 from halo.runtime.collectives import all_gather_cat
-from halo.runtime.ranks import is_global_main_process
+from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.full_logits_memory import LogitsWidth
@@ -69,6 +70,7 @@ from halo.trainers.grpo.objective.offline_loss import (
 )
 from halo.trainers.grpo.offline.group_rows import tokenize_offline_splits
 from halo.trainers.grpo.offline.group_sampler import GroupedLoaderMixin
+from halo.trainers.grpo.offline.moved_rows import move_rows
 from halo.trainers.grpo.offline.offline_rules import (
     find_row_packing_refusal,
     forwards_rows_alone,
@@ -114,6 +116,8 @@ class OfflineGRPOTrainer(
 
     # Set by :meth:`_configure_row_packing`: every scoring forward flattens its rows in place of padding them.
     _packs_rows = False
+    # Set beside it: a training step's rows are dealt anew across the ranks by length.
+    _moves_rows = False
 
     # Buffered per-sample key → logged sign prefixes (unclamped: negative side only, where it binds).
     _SIGN_METRIC_KEYS = {
@@ -352,6 +356,14 @@ class OfflineGRPOTrainer(
         if refusal is None:
             self._packs_rows = True
             self._warm_packed_row_kernels()
+            # TP peers forward one batch together, so only ranks that all hold their own rows can trade them.
+            self._moves_rows = (
+                is_multi_rank_run() and self.parallelism_config.data_parallel_size == dist.get_world_size()
+            )
+            if self._moves_rows and is_global_main_process():
+                logger.info(
+                    "Offline GRPO evens out rows across ranks: a row may train away from the rank that drew it."
+                )
 
     def _loss_logits_width(self) -> LogitsWidth | None:
         """One logit past the completion is kept for the next-token shift. ``None`` under PP, where the last stage's
@@ -402,6 +414,9 @@ class OfflineGRPOTrainer(
         """``normalizer`` is the train loop's share of the step's denominator; evaluation batches normalize alone."""
         if self.parallelism_config.is_cp_mode:
             return self._compute_cp_loss_inner(model, inputs, normalizer)
+        # Without the step's denominator a batch normalizes over its own rows, which must then stay together.
+        if self._moves_rows and normalizer is not None:
+            inputs = move_rows(inputs)
         input_ids, attention_mask, logits_to_keep, vision_inputs = self._joined_rows(inputs)
         completion_mask = inputs["completion_attention_mask"]
         advantages = inputs["advantage"]  # [B], pre-computed at tokenization (no gather needed)
