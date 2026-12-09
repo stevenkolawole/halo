@@ -19,6 +19,7 @@ from typing import Any, Union
 
 import datasets
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from peft import PeftConfig
 from torch import nn
@@ -52,6 +53,7 @@ from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_p
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
 from halo.models.attention.selection import effective_attn_implementation, is_document_isolating_attn_implementation
 from halo.models.introspection.context_window import is_bounded_length
+from halo.models.segment_markers import segment_markers_for
 from halo.runtime.collectives import all_gather_cat
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns
@@ -69,9 +71,11 @@ from halo.trainers.grpo.objective.offline_loss import (
 )
 from halo.trainers.grpo.offline.group_rows import tokenize_offline_splits
 from halo.trainers.grpo.offline.group_sampler import GroupedLoaderMixin
+from halo.trainers.grpo.offline.moved_rows import move_rows
 from halo.trainers.grpo.offline.offline_rules import (
     find_row_packing_refusal,
     forwards_rows_alone,
+    packs_in_place_of_rows_alone,
     reject_encoder_decoder,
     reject_image_batches_cut_per_row,
     reject_offline_cp_options,
@@ -84,6 +88,7 @@ from halo.trainers.grpo.offline.offline_rules import (
 )
 from halo.trainers.grpo.offline.pipeline_loss import OfflineGRPOPipelineMixin
 from halo.trainers.grpo.offline.reference import OfflineGRPOReferenceMixin
+from halo.trainers.grpo.packed_forward import build_packed_rows
 from halo.trainers.hidden_state_forward import reject_backbone_without_image_inputs
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
@@ -116,6 +121,7 @@ class OfflineGRPOTrainer(
 
     # Set by :meth:`_configure_row_packing`: every scoring forward flattens its rows in place of padding them.
     _packs_rows = False
+    _moves_rows = False
 
     # Buffered per-sample key → logged sign prefixes (unclamped: negative side only, where it binds).
     _SIGN_METRIC_KEYS = {
@@ -330,16 +336,20 @@ class OfflineGRPOTrainer(
                 self.ref_model = None
 
     def _configure_row_packing(self) -> None:
-        """COLLECTIVE when it packs. Flatten the rows of each batch this run would forward padded, training, evaluation
-        and reference alike, unless the model, its backend or its head cannot. A run that forwards one row at a time
-        holds no padding and keeps its path, and an image run keeps its padded batches, whose pixels no flattened row
-        carries."""
+        """COLLECTIVE when it packs. Flatten the rows of each batch into one forward, training, evaluation and
+        reference alike, unless the model, its backend or its head cannot. That replaces the padded forward and, for a
+        tower with a llama-4 query scale, the per-row one: a packed row restarts each row's positions as the per-row
+        path does, in one forward per rank. A batch of one row, an image run, whose pixels no flattened row carries,
+        and any other run whose rows go alone (FA4) keep their path."""
         if (
             self._is_vlm
             or self.args.per_device_train_batch_size == 1
             or self.parallelism_config.is_cp_mode
             or self._pp_runner is not None
-            or self._trains_rows_densely
+            or (
+                self._trains_rows_densely
+                and not packs_in_place_of_rows_alone(self.accelerator.unwrap_model(self.model).config)
+            )
         ):
             return
         refusal = find_row_packing_refusal(
@@ -353,6 +363,14 @@ class OfflineGRPOTrainer(
             )
         if refusal is None:
             self._packs_rows = True
+            # The ranks meet in every MoE layer, so a step lasts as long as the rank holding the most tokens.
+            self._moves_rows = (
+                dist.is_initialized()
+                and dist.get_world_size() > 1
+                and packs_in_place_of_rows_alone(self.accelerator.unwrap_model(self.model).config)
+            )
+            if self._moves_rows and is_global_main_process():
+                logger.info("Offline GRPO forwards each step's rows on the rank with room.")
             self._warm_packed_row_kernels()
 
     def _loss_logits_width(self) -> LogitsWidth | None:
@@ -523,6 +541,17 @@ class OfflineGRPOTrainer(
         """``(scores, targets, widths)`` of the rows' real completion tokens: their logits where the padded forward
         builds logits, so the same softmax scores both layouts, else their log-probs from the chunked sweep."""
         head = self._head_projector(unwrapped_model)
+        moves = self._moves_rows and self.model.training and self._armed_candidate_ids is None
+        if moves and not self._scores_full_logits:
+            spans, widths, targets = self._packed_row_targets(input_ids, attention_mask, logits_to_keep)
+            moved = move_rows(input_ids, spans, widths, targets, self.args.per_device_train_batch_size)
+            if moved is not None:
+                rows = build_packed_rows(
+                    moved.tokens, moved.spans, moved.widths, segment_markers_for(unwrapped_model.config)
+                )
+                hidden = self._packed_hidden_state(unwrapped_model, rows)
+                logps = head.logprobs(head.head_inputs(hidden), moved.targets, self.temperature)[0]
+                return torch.cat(moved.return_home(logps)), targets, widths
         hidden, targets, widths = self._packed_completion_hidden(
             unwrapped_model, input_ids, attention_mask, logits_to_keep
         )

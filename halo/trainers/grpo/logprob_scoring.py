@@ -450,13 +450,20 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
     ) -> tuple[torch.Tensor, torch.Tensor, list[int]]:
         """``(hidden, targets, widths)`` of the rows' real completion tokens, row after row, from one flattened backbone
         call. Each row's width is at least 1, so it stays autograd-connected."""
+        spans, widths, targets = self._packed_row_targets(input_ids, attention_mask, logits_to_keep)
+        rows = build_packed_rows(input_ids, spans, widths, segment_markers_for(unwrapped_model.config))
+        return self._packed_hidden_state(unwrapped_model, rows), targets, widths
+
+    def _packed_row_targets(
+        self, input_ids, attention_mask, logits_to_keep
+    ) -> tuple[list[tuple[int, int]], list[int], torch.Tensor]:
+        """``(spans, widths, targets)``: each row's real tokens, its scored positions (at least 1) and their targets,
+        row after row."""
         spans, n_comps = self._row_spans_for(attention_mask, logits_to_keep)
         widths = [max(n_comp, 1) for n_comp in n_comps]
-        rows = build_packed_rows(input_ids, spans, widths, segment_markers_for(unwrapped_model.config))
-        hidden = self._packed_hidden_state(unwrapped_model, rows)
         completion_ids = self._scored_targets(input_ids[:, -logits_to_keep:], slice(None))
         targets = torch.cat([row_ids[:width] for row_ids, width in zip(completion_ids, widths, strict=True)])
-        return hidden, targets, widths
+        return spans, widths, targets
 
     def _packed_hidden_state(self, unwrapped_model, rows):
         """Hidden states at the rows' scored positions, from one backbone call under one EP capacity scope."""

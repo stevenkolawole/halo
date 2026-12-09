@@ -140,6 +140,16 @@ def test_a_family_a_row_would_cross_or_misread_is_refused(case, kernels_present)
         reject_unpackable_model(_model(TINY_MOE_FAMILIES[name]), attn)
 
 
+def test_rows_whose_positions_restart_admit_a_llama_4_query_scale_but_not_a_row_index_family(kernels_present):
+    reject_unpackable_model(
+        _model(TINY_MOE_FAMILIES["mistral4"]), "flash_attention_2", positions_restart_per_document=True
+    )
+    with pytest.raises(ValueError, match="row index"):
+        reject_unpackable_model(
+            _model(TINY_MOE_FAMILIES["deepseek_v4"]), "flash_attention_2", positions_restart_per_document=True
+        )
+
+
 def test_inkling2_packs_on_its_own_kernel_only(kernels_present):
     """Its short convolutions read the documents through the family's patches; only its own kernel carries the
     relative logits and sinks and reads the documents off position_ids."""

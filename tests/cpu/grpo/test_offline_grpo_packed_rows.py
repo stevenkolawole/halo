@@ -8,12 +8,15 @@ from types import SimpleNamespace
 import pytest
 import torch
 from peft import LoraConfig, get_peft_model
+from transformers import Mistral4Config, Mistral4ForCausalLM
 from transformers import modeling_flash_attention_utils as flash_utils
+from transformers.models.mistral4.modeling_mistral4 import get_llama_4_attn_scale
 
 from halo.data.collators.offline_grpo import OfflineGRPODataCollatorWithPadding
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.trainers.grpo.offline import offline_rules
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
+from tests.common.models import TINY_MISTRAL4_CONFIG
 from tests.common.offline_grpo import make_offline_tokenizer, mixed_length_groups, offline_grpo_config
 from tests.common.packed_flash_varlen import install_reference_flash, set_attn_implementation
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, TINY_MOE_FAMILIES, tiny_family_model
@@ -22,6 +25,50 @@ FA2, FA4 = "flash_attention_2", "flash_attention_4"
 FAMILIES = {"qwen3": TINY_DENSE_FAMILIES["qwen3"], "gpt_oss": TINY_MOE_FAMILIES["gpt_oss"]}
 # (prompt, completion) lengths: a one-token prompt, an empty completion and both together.
 ROW_LENGTHS = ((9, 4), (1, 7), (5, 0), (1, 0), (3, 1))
+# Mistral 4's llama-4 query scale steps every this many positions in these tests, so each row crosses several steps.
+SCALE_STEP = 4
+# The release's text config (mistralai/Mistral-Small-4-119B-2603 at a11f36be) cut to 12 layers, as the timing copy is,
+# with 8 experts of width 64 and a 512-token vocabulary so a CPU forwards it. Attention and rope are the release's.
+RELEASE_12_LAYERS = {
+    "hidden_size": 4096,
+    "num_hidden_layers": 12,
+    "num_attention_heads": 32,
+    "num_key_value_heads": 32,
+    "head_dim": 128,
+    "q_lora_rank": 1024,
+    "kv_lora_rank": 256,
+    "qk_nope_head_dim": 64,
+    "qk_rope_head_dim": 64,
+    "qk_head_dim": 128,
+    "v_head_dim": 128,
+    "rope_interleave": True,
+    "max_position_embeddings": 1048576,
+    "rope_parameters": {
+        "rope_type": "yarn",
+        "rope_theta": 10000.0,
+        "factor": 128.0,
+        "original_max_position_embeddings": 8192,
+        "beta_fast": 32.0,
+        "beta_slow": 1.0,
+        "mscale": 1.0,
+        "mscale_all_dim": 1.0,
+        "llama_4_scaling_beta": 0.1,
+    },
+    "n_group": 1,
+    "topk_group": 1,
+    "first_k_dense_replace": 0,
+    "n_shared_experts": 1,
+    "norm_topk_prob": True,
+    "routed_scaling_factor": 1.0,
+    "rms_norm_eps": 1e-06,
+    "hidden_act": "silu",
+    "n_routed_experts": 8,
+    "num_experts_per_tok": 4,
+    "moe_intermediate_size": 64,
+    "intermediate_size": 64,
+    "vocab_size": 512,
+    "pad_token_id": 0,
+}
 _FLASH_STATE = (
     "_loaded_implementation",
     "_flash_fn",
@@ -211,9 +258,8 @@ def _dora_head_model():
     [
         (lambda: _model(attn="sdpa"), "attn_implementation='sdpa'"),
         (_dora_head_model, "DoRA"),
-        (lambda: _model("gpt_oss"), "routed experts"),
     ],
-    ids=["dense_backend", "dora_head", "experts"],
+    ids=["dense_backend", "dora_head"],
 )
 def test_a_run_that_cannot_pack_stays_padded_and_says_why(tmp_path, caplog, build, reason):
     with caplog.at_level(logging.INFO, logger="halo.trainers.grpo.offline.trainer"):
@@ -230,13 +276,94 @@ def test_a_family_never_measured_packed_stays_padded():
     assert "not measured" in refusal
 
 
-@pytest.mark.parametrize(
-    ("attn", "overrides"),
-    [(FA2, {"batch_size": 1}), (FA4, {"use_chunked_grpo_logprobs": True})],
-    ids=["batch_of_one", "fa4_chunked_rows_run_alone"],
-)
-def test_a_run_that_forwards_no_padding_keeps_its_path(tmp_path, attn, overrides):
-    assert not _trainer(tmp_path, _model(attn=attn), **overrides)._packs_rows
+def test_a_batch_of_one_row_keeps_its_path(tmp_path):
+    assert not _trainer(tmp_path, _model(), batch_size=1)._packs_rows
+
+
+def test_fa4_chunked_rows_run_alone_outside_llama_4_towers(tmp_path):
+    assert not _trainer(tmp_path, _model(attn=FA4), use_chunked_grpo_logprobs=True)._packs_rows
+
+
+def test_a_routed_experts_model_outside_llama_4_towers_stays_padded():
+    refusal = offline_rules.find_row_packing_refusal(_model("gpt_oss"), resolve_head=lambda _model: None)
+    assert "routed experts" in refusal
+
+
+def test_mistral4_fa4_chunked_rows_pack_in_place_of_one_forward_per_row(tmp_path, monkeypatch):
+    # No FA4 on a CPU: the warm-up's packed pass is a GPU test's to run.
+    monkeypatch.setattr(OfflineGRPOTrainer, "_warm_packed_row_kernels", lambda self: None)
+    model = _mistral4_model()
+    set_attn_implementation(model.config, FA4)
+    assert _trainer(tmp_path, model, use_chunked_grpo_logprobs=True)._packs_rows
+
+
+def _mistral4_model():
+    torch.manual_seed(0)
+    rope = TINY_MISTRAL4_CONFIG["rope_parameters"] | {"original_max_position_embeddings": SCALE_STEP}
+    model = tiny_family_model(
+        TINY_MOE_FAMILIES["mistral4"], make_offline_tokenizer(), overrides={"rope_parameters": rope}
+    )
+    set_attn_implementation(model.float().config, FA2)
+    return model
+
+
+@pytest.mark.parametrize("formulation", ["prob_weighted", "reinforce"])
+def test_mistral4_packed_rows_train_as_its_rows_forwarded_alone(tmp_path, formulation):
+    trainer = _trainer(
+        tmp_path,
+        _mistral4_model(),
+        use_chunked_grpo_logprobs=True,
+        policy_gradient_formulation=formulation,
+        loss_type="dapo",
+        min_log_prob=-4.0,
+    )
+    assert trainer._packs_rows, "the premise: the llama-4 query scale no longer keeps Mistral 4 on the per-row path"
+    batch = _batch(trainer.model.config.vocab_size)
+    forwards = _recorded_forwards(trainer.model)
+    alone_loss, alone = _loss_and_grads(trainer, batch, packed=False)
+    per_row = len(forwards)
+    packed_loss, packed = _loss_and_grads(trainer, batch, packed=True)
+    real = int(batch["prompt_attention_mask"].sum() + batch["completion_attention_mask"].sum())
+    assert per_row > 1 and all(shape[0] == 1 for shape, _ in forwards[:per_row]), "the per-row path is the reference"
+    assert forwards[per_row:] == [((1, real + 1), False)]
+    assert alone_loss.abs() > 1e-4
+    torch.testing.assert_close(packed_loss, alone_loss, rtol=1e-5, atol=1e-7)
+    assert packed.keys() == alone.keys() and any(grad.abs().max() > 1e-4 for grad in alone.values())
+    for name, grad in alone.items():
+        torch.testing.assert_close(
+            packed[name], grad, rtol=1e-3, atol=1e-6, msg=lambda text, name=name: f"{name}: {text}"
+        )
+
+
+@pytest.mark.parametrize("scale_step", [8192, SCALE_STEP], ids=["release_rope", "scale_steps_inside_each_row"])
+def test_mistral4_packed_logits_equal_each_row_forwarded_alone_on_the_12_layer_config(scale_step):
+    rope = RELEASE_12_LAYERS["rope_parameters"] | {"original_max_position_embeddings": scale_step}
+    torch.manual_seed(0)
+    model = Mistral4ForCausalLM(Mistral4Config(**RELEASE_12_LAYERS | {"rope_parameters": rope})).float().eval()
+    set_attn_implementation(model.config, FA2)
+    lengths = (23, 9, 31)
+    generator = torch.Generator().manual_seed(2)
+    rows = [torch.randint(1, RELEASE_12_LAYERS["vocab_size"], (length,), generator=generator) for length in lengths]
+    restarted = torch.cat([torch.arange(length) for length in lengths])
+    if scale_step == SCALE_STEP:  # the scale differs between restarted and running positions, so the check has teeth
+        running = torch.arange(sum(lengths))
+        assert not torch.equal(
+            get_llama_4_attn_scale(restarted[None], 0.1, scale_step),
+            get_llama_4_attn_scale(running[None], 0.1, scale_step),
+        )
+    with torch.no_grad():
+        alone = [model(input_ids=row[None], position_ids=torch.arange(len(row))[None]).logits[0] for row in rows]
+        packed = model(input_ids=torch.cat(rows)[None], position_ids=restarted[None]).logits[0]
+        if scale_step == SCALE_STEP:
+            # Rope is relative, so the last row shifted to where running positions would put it changes its logits
+            # through the query scale alone: the scale is live, and restarting positions is what keeps it.
+            shifted = torch.arange(lengths[-1]) + sum(lengths[:-1])
+            moved = model(input_ids=rows[-1][None], position_ids=shifted[None]).logits[0]
+            assert (moved - alone[-1]).abs().max() > 1e-3, "the query scale must be live"
+    for index, part in enumerate(packed.split(lengths)):
+        torch.testing.assert_close(
+            part, alone[index], rtol=1e-5, atol=1e-5, msg=lambda text, index=index: f"row {index}: {text}"
+        )
 
 
 @pytest.mark.parametrize(("cp", "pipeline"), [(True, None), (False, object())], ids=["cp", "pp"])

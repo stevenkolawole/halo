@@ -590,6 +590,14 @@ def composite_text_layout(spec: MoEFamilySpec | None) -> CompositeTextLayout:
     return (spec.text_only_layout if spec is not None else None) or CompositeTextLayout()
 
 
+def attention_reads_row_index(config) -> bool:
+    """Whether the family's own attention reads a token's index in the forwarded row (DeepSeek-V4's compressors cut KV
+    windows at fixed indices), which no per-document ``position_ids`` restore. A llama-4 query scale is not counted:
+    it reads ``position_ids``."""
+    spec = find_moe_family_spec_for_config(config)
+    return spec is not None and spec.attention_reads_row_positions
+
+
 def attention_reads_row_positions(config) -> bool:
     """Whether the text tower's attention reads a token's row index: its family says so, or it scales queries by
     position (a nonzero llama-4 beta). Read off the tower, since a composite also wraps dense towers."""

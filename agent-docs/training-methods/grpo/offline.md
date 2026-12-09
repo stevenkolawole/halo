@@ -98,18 +98,18 @@ Each row carries the weight `w = 1/group_size`, and the loss divides by one deno
 
 ### Row positions
 
-DeepSeek-V4 and the towers that scale queries by position (Mistral 4, Ministral 3 and Devstral Small 2) read a token's row index in attention. DeepSeek-V4's compressors cut KV windows at fixed indices, and the llama-4 query scale steps at a position. A left-padded row would score as another row, so these models always take the chunked scorer, which forwards each row alone, trimmed to its real tokens. `attention_reads_row_positions` decides it: the family spec's flag, or a nonzero `llama_4_scaling_beta` in the tower's `rope_parameters`. At `per_device_train_batch_size` above 1 that is one forward per row before each backward. PP's stages forward the collated batch whole, so DeepSeek-V4 under PP is refused above one row per batch.
+DeepSeek-V4 and the towers that scale queries by position (Mistral 4, Ministral 3 and Devstral Small 2) read a token's row index in attention. DeepSeek-V4's compressors cut KV windows at fixed indices, and the llama-4 query scale steps at a position. A left-padded row would score as another row, so where its rows cannot be packed ([Packed rows](#packed-rows)) such a model takes the chunked scorer, which forwards each row alone, trimmed to its real tokens. `attention_reads_row_positions` decides it: the family spec's flag, or a nonzero `llama_4_scaling_beta` in the tower's `rope_parameters`. At `per_device_train_batch_size` above 1 that is one forward per row before each backward. PP's stages forward the collated batch whole, so DeepSeek-V4 under PP is refused above one row per batch.
 
 ### Packed rows
 
-At `per_device_train_batch_size` above 1, a batch that would be forwarded padded is flattened into one row of its real tokens instead, with positions restarting at each sequence. Training, evaluation and reference scoring all do it, and no knob selects it. The scoring precision does not change: full-logits runs build logits for the completion tokens alone and score them with the softmax of the padded path.
+At `per_device_train_batch_size` above 1, a batch that would be forwarded padded, or one row at a time in a tower with a llama-4 query scale, is flattened into one row of its real tokens instead, with positions restarting at each sequence. A llama-4 query scale reads those restarted positions, so Mistral 4, Ministral 3 and Devstral Small 2 pack; DeepSeek-V4, whose compressors read the row index itself, does not. Training, evaluation and reference scoring all do it, and no knob selects it. The scoring precision does not change: full-logits runs build logits for the completion tokens alone and score them with the softmax of the padded path.
 
-Rank 0 logs the choice once at construction. The batch stays padded, and the line gives the reason, where the on-policy trainers would refuse `packed_microbatch_tokens` for the model ([Packed micro-batches](../async-grpo/performance.md#packed-micro-batches)), SDPA and eager attention included, where the family is not measured to keep packed documents apart, or where the model routes tokens between experts, whose choice bf16 rounding can change with the layout. Unpinned attention resolves to SDPA off Blackwell, so a run there packs only with a flash backend pinned.
+Rank 0 logs the choice once at construction. The batch stays padded, and the line gives the reason, where the on-policy trainers would refuse `packed_microbatch_tokens` for the model ([Packed micro-batches](../async-grpo/performance.md#packed-micro-batches)), SDPA and eager attention included, or where the family is not measured to keep packed documents apart, or where the model routes tokens between experts, whose choice bf16 rounding can change with the layout. Mistral 4, whose packed rows are measured against its rows forwarded alone, is the exception. Across ranks, Mistral 4's packed rows are also forwarded on the rank with room (`halo/trainers/grpo/offline/moved_rows.py`): under expert parallelism the ranks meet in every MoE layer, so the step lasts as long as the rank holding the most tokens. Only the forward moves; each row's log-probs return to the rank that owns it, which computes its own loss. Unpinned attention resolves to SDPA off Blackwell, so a run there packs only with a flash backend pinned.
 
 These runs keep their forward and log nothing:
 
-- one row per batch, and CP or PP;
-- the [row-position families](#row-positions), and the chunked scorer on FA4, whose rows already run alone without padding.
+- one row per batch, image runs, and CP or PP;
+- the chunked scorer on FA4 outside llama-4 towers, whose rows already run alone without padding.
 
 A frozen `ref_model` on a backend that cannot isolate documents is scored padded.
 
