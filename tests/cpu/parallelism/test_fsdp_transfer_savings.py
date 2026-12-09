@@ -31,7 +31,12 @@ from halo.runtime.dtensor import to_local
 from halo.trainers.preference import smpo as smpo_module
 from halo.trainers.preference.smpo import SMPOTrainer
 from tests.common.gloo import run_gloo_ranks
-from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
+from tests.common.tiny_models import (
+    TINY_DENSE_FAMILIES,
+    TINY_MOE_FAMILIES,
+    TINY_SLIDING_DENSE_FAMILIES,
+    tiny_family_model,
+)
 from tests.cpu.trainers import test_smpo_row_layouts as layouts
 
 RANKS = 2
@@ -215,6 +220,49 @@ def _training_rank(rank: int, tmp_path: str) -> None:
 
 def test_the_savings_take_the_same_clipped_optimizer_steps(tmp_path):
     run_gloo_ranks(_training_rank, RANKS, str(tmp_path))
+
+
+DENSE = {**TINY_DENSE_FAMILIES, "mistral": TINY_SLIDING_DENSE_FAMILIES["mistral"]}
+
+
+def _dense_rank(rank: int, family: str) -> None:
+    """A dense model's step under FSDP2 with no switch set, where both savings now apply, against both off."""
+    mesh = init_device_mesh("cpu", (RANKS,))
+    torch.manual_seed(7 + rank)
+    steps, applied = {}, {}
+    for name in ("default", "off"):
+        torch.manual_seed(1234)
+        model = tiny_family_model(DENSE[family], overrides={"num_hidden_layers": 2})
+        model.config._attn_implementation = "eager"
+        input_ids = torch.randint(
+            1, model.get_input_embeddings().num_embeddings, (2, 12), generator=torch.Generator().manual_seed(7 + rank)
+        )
+        patch = pytest.MonkeyPatch()
+        for switch in (EMBEDDING_ROWS_ENV, EARLY_OUTPUT_LAYER_ENV):
+            if name == "off":
+                patch.setenv(switch, "0")
+            else:
+                patch.delenv(switch, raising=False)
+        policy = mixed_precision_policy(torch.float32, fp32_reduce=True, cast_forward_inputs=True)
+        apply_fsdp2_per_layer(model, mesh, policy, False, IdentityParamSet())
+        patch.undo()
+        applied[name] = isinstance(model.get_output_embeddings(), FSDPModule)
+        logits = model(input_ids=input_ids, use_cache=False).logits
+        logits.logsumexp(-1).sum().backward()
+        steps[name] = (logits.detach(), _shards(model))
+    tied = model.get_output_embeddings().weight is model.get_input_embeddings().weight
+    assert applied == {"default": not tied, "off": False}, (family, applied)
+    (logits, grads), (expected_logits, expected_grads) = steps["default"], steps["off"]
+    torch.testing.assert_close(logits, expected_logits, rtol=1e-5, atol=1e-6)
+    assert grads.keys() == expected_grads.keys()
+    for name, grad in expected_grads.items():
+        gap = (grads[name] - grad).abs().max().item() / max(grad.abs().max().item(), 1e-12)
+        assert gap <= GRAD_TOL, (family, name, gap)
+
+
+@pytest.mark.parametrize("family", sorted(DENSE))
+def test_a_dense_model_trains_the_same_step_with_the_savings_on_by_default(family):
+    run_gloo_ranks(_dense_rank, RANKS, family)
 
 
 class _Tied(torch.nn.Module):
