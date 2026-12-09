@@ -530,8 +530,11 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         else:
             row = flatten_pairs(input_ids, attention_mask, labels, lengths, **options)
         targets, sequence = row.targets, row.sequence
+        layer_probe = _LayerProbe.start(model, input_ids, lengths)
         with expert_load_token_weights(row.prompt_weights):
             flat_logits = model(**row.forward_kwargs, use_cache=False).logits
+        if layer_probe is not None:
+            layer_probe.stop()
 
         flat_mask = targets != LABEL_IGNORE_INDEX
         flat_logps = selective_logprobs(flat_logits, targets.masked_fill(~flat_mask, 0).unsqueeze(0))[0]
@@ -591,6 +594,7 @@ def _dump_first_forward(seq_logps, token_counts, sequence, flat_logps, row) -> N
     if not folder or not torch.is_grad_enabled() or getattr(_dump_first_forward, "done", False):
         return
     _dump_first_forward.done = True
+    probe = _LayerProbe.current
     rank = dist.get_rank() if dist.is_initialized() else 0
     os.makedirs(folder, exist_ok=True)
     kwargs = row.forward_kwargs
@@ -604,6 +608,68 @@ def _dump_first_forward(seq_logps, token_counts, sequence, flat_logps, row) -> N
             "column": row.column.detach().cpu(),
             "input_ids": kwargs["input_ids"].detach().cpu(),
             "position_ids": kwargs["position_ids"].detach().cpu(),
+            **(probe.result() if probe is not None else {}),
         },
         os.path.join(folder, f"rank{rank}.pt"),
     )
+
+
+class _LayerProbe:
+    """Probe for the dual-batch loss gap, with HALO_DUMP_FIRST_FORWARD: during the first training forward, for every
+    decoder layer's attention and MLP, each forwarded token's output summed and squared-summed in float32, and each
+    forwarded token's place in the padded rows (``origin``, row * width + column), so two layouts compare token by token.
+    A layer the dual-batch probe runs half by half appends its halves in forwarded order."""
+
+    current = None
+
+    def __init__(self, model, input_ids, lengths):
+        from halo.data.collators.smpo import share_pair_prompts
+        from halo.distributed.expert_parallel.dual_batch import dual_batch_enabled as dual
+        from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
+
+        width, pairs = input_ids.size(1), len(lengths)
+        if dual() and pairs > 1:
+            parts = []
+            for start, stop in ((0, pairs // 2), (pairs // 2, pairs)):
+                own = stop - start
+                tokens, _ = share_pair_prompts(lengths[start:stop], width, sliding_window=None)
+                local = tokens // width
+                rows = torch.where(local < own, local + start, local - own + pairs + start)
+                parts.append(rows * width + tokens % width)
+            self.origin = torch.cat(parts)
+        else:
+            self.origin, _ = share_pair_prompts(lengths, width, sliding_window=None)
+        self.stats, self.handles = {}, []
+        layers = decoder_layers(backbone_with_layers(model)) or []
+        for index, layer in enumerate(layers):
+            for part in ("self_attn", "mlp"):
+                module = getattr(layer, part, None)
+                if module is not None:
+                    self.handles.append(module.register_forward_hook(self._hook(f"{index:02d}.{part}")))
+
+    def _hook(self, name):
+        def record(_module, _inputs, output):
+            out = output[0] if isinstance(output, tuple) else output
+            flat = out.detach().float().reshape(-1, out.shape[-1])
+            self.stats.setdefault(name, []).append(torch.stack([flat.sum(-1), flat.square().sum(-1)], 1).cpu())
+
+        return record
+
+    @classmethod
+    def start(cls, model, input_ids, lengths):
+        import os
+
+        if not os.environ.get("HALO_DUMP_FIRST_FORWARD") or not torch.is_grad_enabled() or lengths is None:
+            return None
+        if cls.current is not None:
+            return None
+        cls.current = cls(model, input_ids, lengths)
+        return cls.current
+
+    def stop(self):
+        for handle in self.handles:
+            handle.remove()
+        self.handles = []
+
+    def result(self):
+        return {"origin": self.origin.cpu(), "layer_stats": {name: torch.cat(parts) for name, parts in self.stats.items()}}
