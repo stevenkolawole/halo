@@ -9,7 +9,7 @@ import torch
 from torch._dynamo.utils import counters
 
 from halo.models import compiled_layers
-from halo.models.families import muse_glimmer
+from halo.models.families import gemma4, muse_glimmer
 from halo.models.kept_layers import apply_saved_matmuls
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, TINY_MINISTRAL3_VLM_FAMILY, TINY_MOE_FAMILIES, tiny_family_model
 
@@ -21,6 +21,13 @@ FAMILIES = {
     "gemma4_text": TINY_MOE_FAMILIES["gemma4_text"],
 }
 TOLERANCE = 1e-5
+
+
+@pytest.fixture(autouse=True)
+def _upstream_gemma4(monkeypatch):
+    """The compiled glue patches Gemma 4's layer class and rotary process-wide; each test starts and ends on upstream's."""
+    monkeypatch.setattr(gemma4._LAYER, "forward", gemma4.UPSTREAM_LAYER_FORWARD)
+    monkeypatch.setattr(gemma4.modeling_gemma4, "apply_rotary_pos_emb", gemma4.UPSTREAM_ROTARY)
 
 
 def _model(family):
@@ -67,6 +74,39 @@ def test_compiled_parts_train_the_eager_step(family, checkpointing):
     parts = len(compiled_layers._parts(first, compiled_layers.text_config(compiled.config).model_type))
     assert 1 <= counters["stats"]["unique_graphs"] <= parts
     assert compiled.state_dict().keys() == eager.state_dict().keys()
+
+
+@pytest.mark.parametrize("checkpointing", ["off", "on"])
+def test_gemma4_compiled_glue_trains_the_upstream_step(monkeypatch, checkpointing):
+    torch._dynamo.reset()
+    eager = _model("gemma4_text")
+    compiled = copy.deepcopy(eager)
+    for model in (eager, compiled):
+        model.train()
+        if checkpointing == "on":
+            model.gradient_checkpointing_enable({"use_reentrant": False})
+    lengths = (17, 29, 41)
+    expected = [_step(eager, length) for length in lengths]
+    assert not gemma4.gemma4_glue_compiled()
+    compiled_layers.compile_dense_layers(compiled, force=True)
+    assert gemma4.gemma4_glue_compiled()
+    assert gemma4.modeling_gemma4.apply_rotary_pos_emb is gemma4._compiled_rotary
+    calls = []
+    norm_add = gemma4._compiled_norm_add
+    monkeypatch.setattr(gemma4, "_compiled_norm_add", lambda *args: calls.append(1) or norm_add(*args))
+    for length, reference in zip(lengths, expected, strict=True):
+        _assert_close(_step(compiled, length), reference)
+    # Two pairs per layer per forward; checkpointing reruns each layer's forward in the backward, so the patched class
+    # is still checkpointed.
+    runs = 2 if checkpointing == "on" else 1
+    assert len(calls) == 2 * 3 * len(lengths) * runs
+
+
+def test_gemma4_glue_is_idempotent():
+    compiled_layers.compile_dense_layers(_model("gemma4_text"), force=True)
+    forward = gemma4._LAYER.forward
+    gemma4.apply_gemma4_compiled_glue()
+    assert gemma4._LAYER.forward is forward
 
 
 def test_gemma4_experts_stay_eager_and_its_router_compiles():

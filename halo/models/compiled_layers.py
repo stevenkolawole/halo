@@ -7,7 +7,9 @@ adds and gate product, at 1.26 times eager against compiled's 1.15 (runs/dense_m
 SwiGLU product into the MLP's; the matrix products stay cuBLAS's.
 
 Gemma 4 keeps its dense MLP beside its experts (``layer.experts``, which expert parallelism replaces): its dense MLP, its
-seven layer norms, the attention's query, key and value norms and the router are compiled; the experts are not.
+seven layer norms, the attention's query, key and value norms and the router are compiled; the experts are not. Its
+layer forward also runs each output norm with its residual add, and the rotary embedding, as compiled functions
+(halo/models/families/gemma4.py).
 
 Each part is compiled with dynamic shapes and inlined parameters, so one graph serves every layer and every row length
 (`torch._dynamo.config.inline_inbuilt_nn_modules`, on by default). The modules keep their parameters and names, so
@@ -19,6 +21,7 @@ import logging
 import torch
 import torch.nn as nn
 
+from halo.models.families.gemma4 import apply_gemma4_compiled_glue
 from halo.models.introspection.config_access import text_config
 from halo.runtime.ranks import is_global_main_process
 
@@ -41,6 +44,8 @@ _ATTENTION_NORMS = ("q_norm", "k_norm", "v_norm")
 # Model types whose experts sit beside a dense MLP (``layer.experts``), so the dense MLP, the norms and the router are
 # compiled and the experts, which expert parallelism replaces, stay as they are.
 _DENSE_BESIDE_EXPERTS = frozenset({"gemma4_text"})
+# Model types whose decoder layer forward is replaced by one that calls compiled norm-plus-residual pairs and rotary.
+_LAYER_GLUE = {"gemma4_text": apply_gemma4_compiled_glue}
 
 
 def _decoder_layers(model: nn.Module) -> list[nn.Module]:
@@ -98,6 +103,8 @@ def compile_dense_layers(model: nn.Module, *, force: bool = False) -> int:
         for part in _parts(layer, model_type):
             if part._compiled_call_impl is None:
                 part.compile(dynamic=True)
+    if layers and (glue := _LAYER_GLUE.get(model_type)) is not None:
+        glue()
     if layers and is_global_main_process():
         logger.info("Halo compiles the MLP and norms of %d decoder layers.", len(layers))
     return len(layers)
