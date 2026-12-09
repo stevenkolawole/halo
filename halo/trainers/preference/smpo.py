@@ -39,7 +39,8 @@ from halo.data.pipeline.preferences import VLM_SMPO_FEATURES, tokenize_preferenc
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds
 from halo.distributed.parallelism_config import ParallelismConfig
-from halo.kernels.logprobs import LABEL_IGNORE_INDEX, next_token_logprobs, selective_logprobs
+from halo.kernels.fused_logprobs import fused_selective_logprobs, warm_fused_logprobs
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX, next_token_logprobs
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
@@ -239,6 +240,8 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         )
         self.model.add_model_tags(self._tag_names)
         self._configure_distributed_modes()
+        if self._keeps_answer_logits and (device := next(self.model.parameters()).device).type == "cuda":
+            warm_fused_logprobs(device, base_transformers_model(self.model).config.vocab_size)
 
     def compute_loss(
         self,
@@ -532,7 +535,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
             flat_logits = model(**row.forward_kwargs, use_cache=False).logits
 
         flat_mask = targets != LABEL_IGNORE_INDEX
-        flat_logps = selective_logprobs(flat_logits, targets.masked_fill(~flat_mask, 0).unsqueeze(0))[0]
+        flat_logps = fused_selective_logprobs(flat_logits, targets.masked_fill(~flat_mask, 0).unsqueeze(0))[0]
         flat_logps = flat_logps.masked_fill(~flat_mask, 0)
         if moved is not None:
             flat_logits, flat_logps, flat_mask, sequence = moved.return_home(

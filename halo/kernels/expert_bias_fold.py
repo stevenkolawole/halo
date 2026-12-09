@@ -35,6 +35,71 @@ def _expert_onehot(eids: torch.Tensor, num_experts: int, dtype: torch.dtype) -> 
     return (torch.arange(num_experts, device=eids.device).unsqueeze(1) == eids).to(dtype)
 
 
+# Rows per program of the bias-gradient sum: few enough partials to sum after, enough programs to fill an H200.
+_BIAS_GRAD_ROWS = 512
+# tl.dot's smallest operand side; the one-hot pads the local experts up to it.
+_BIAS_GRAD_MIN_EXPERTS = 16
+
+
+@triton.jit(do_not_specialize=["n_rows"])
+def _expert_bias_grad_kernel(
+    grad_ptr,
+    eid_ptr,
+    partial_ptr,
+    n_rows,
+    width,
+    stride_row,
+    NUM_EXPERTS: tl.constexpr,
+    EXPERT_BLOCK: tl.constexpr,
+    ROWS_PER_PROGRAM: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    BLOCK_W: tl.constexpr,
+):
+    """One program's column sums per expert over ``ROWS_PER_PROGRAM`` rows, as ``onehot(eids)ᵀ @ grad`` on the tensor
+    cores with fp32 accumulation, into ``partial[program, expert, col]``."""
+    program = tl.program_id(0)
+    cols = tl.program_id(1) * BLOCK_W + tl.arange(0, BLOCK_W)
+    col_mask = cols < width
+    experts = tl.arange(0, EXPERT_BLOCK)
+    acc = tl.zeros((EXPERT_BLOCK, BLOCK_W), dtype=tl.float32)
+    first = program.to(tl.int64) * ROWS_PER_PROGRAM
+    for start in range(0, ROWS_PER_PROGRAM, BLOCK_R):
+        rows = first + start + tl.arange(0, BLOCK_R)
+        in_rows = rows < n_rows
+        eids = tl.load(eid_ptr + rows, mask=in_rows, other=-1)
+        grad = tl.load(grad_ptr + rows[:, None] * stride_row + cols[None, :], mask=in_rows[:, None] & col_mask[None, :], other=0.0)
+        onehot_t = (experts[:, None] == eids[None, :]).to(grad.dtype)
+        acc = tl.dot(onehot_t, grad, acc)
+    out = partial_ptr + (program.to(tl.int64) * NUM_EXPERTS + experts[:, None]) * width + cols[None, :]
+    tl.store(out, acc, mask=(experts[:, None] < NUM_EXPERTS) & col_mask[None, :])
+
+
+def expert_bias_grad(grad: torch.Tensor, eids: torch.Tensor, num_experts: int) -> torch.Tensor:
+    """``onehot(eids)ᵀ @ grad``, the bias gradient of ``[rows, W]`` products sorted by expert, in ``grad``'s dtype from
+    fp32 sums. On CUDA one pass reads ``grad`` at any row count (cuBLAS picks a slow kernel for an odd one, and loads it
+    mid-run); the partial sums add in a fixed order, so the result repeats its bits."""
+    if not (grad.is_cuda and grad.dtype in (torch.bfloat16, torch.float16) and grad.dim() == 2 and grad.stride(-1) == 1):
+        return _expert_onehot(eids, num_experts, grad.dtype) @ grad
+    n_rows, width = grad.shape
+    programs = max(1, triton.cdiv(n_rows, _BIAS_GRAD_ROWS))
+    partial = torch.empty((programs, num_experts, width), device=grad.device, dtype=torch.float32)
+    block_w = 128
+    _expert_bias_grad_kernel[(programs, triton.cdiv(width, block_w))](
+        grad,
+        eids.contiguous(),
+        partial,
+        n_rows,
+        width,
+        grad.stride(0),
+        NUM_EXPERTS=num_experts,
+        EXPERT_BLOCK=max(_BIAS_GRAD_MIN_EXPERTS, triton.next_power_of_2(num_experts)),
+        ROWS_PER_PROGRAM=_BIAS_GRAD_ROWS,
+        BLOCK_R=64,
+        BLOCK_W=block_w,
+    )
+    return partial.sum(0).to(grad.dtype)
+
+
 @triton.jit(do_not_specialize=["n_rows"])
 def _glu_bias_fwd_kernel(
     gate_ptr,
@@ -185,8 +250,8 @@ class BiasedGluCombine(torch.autograd.Function):
                 **_combine_args(combine),
                 **tile,
             )
-        onehot = _expert_onehot(eids, gate_bias.shape[0], dgate.dtype)
-        return dgate, dup, onehot @ dgate, onehot @ dup, None, None
+        experts = gate_bias.shape[0]
+        return dgate, dup, expert_bias_grad(dgate, eids, experts), expert_bias_grad(dup, eids, experts), None, None
 
 
 @triton.jit(do_not_specialize=["n_src"])
@@ -304,5 +369,4 @@ class BiasedWeightedUnpermute(torch.autograd.Function):
                     grad_out.stride(0),
                     BLOCK_H=_BLOCK_H,
                 )
-        onehot = _expert_onehot(eids, bias.shape[0], grad_expert.dtype)
-        return grad_expert, onehot @ grad_expert, None, grad_weights.to(weights.dtype), None, None
+        return grad_expert, expert_bias_grad(grad_expert, eids, bias.shape[0]), None, grad_weights.to(weights.dtype), None, None

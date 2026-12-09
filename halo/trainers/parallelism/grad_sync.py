@@ -212,6 +212,7 @@ class GradientSyncMixin:
                 f"_run_deferred_grad_sweep ran twice at global_step={self.state.global_step}: the expert "
                 f"SUM/world_size leg is not idempotent — a second pass halves every expert gradient."
             )
+        self._deferred_grad_divide = (set(), 1)
         expert_params, world_params, replica_params = self._classify_deferred_params(ep_cfg)
         replica_group = ep_cfg.expert_replica_group  # None ⇔ one EP group per rank block (R==1)
         # ETP partners slice one expert and share a batch, so the DP divisor drops the ETP factor.
@@ -224,8 +225,14 @@ class GradientSyncMixin:
             # multiplies by the reciprocal unlike _foreach_div_'s true divide, is the rounding single-group expert
             # grads train with. By a power of two the reciprocal is exact, so both round alike and one launch takes
             # many grads.
-            expert_grads = [param.grad for param in expert_params if param.grad is not None]
-            if expert_grads and expert_divisor.bit_count() == 1:
+            divided = [param for param in expert_params if param.grad is not None]
+            expert_grads = [param.grad for param in divided]
+            optimizer = self._grad_divide_deferring_optimizer(divided, expert_divisor)
+            if optimizer is not None:
+                # The step divides them as it reads them, and the clip's norm scales their bucket to match.
+                optimizer.defer_grad_divide(divided, expert_divisor)
+                self._deferred_grad_divide = ({id(param) for param in divided}, expert_divisor)
+            elif expert_grads and expert_divisor.bit_count() == 1:
                 torch._foreach_div_(expert_grads, expert_divisor)
             else:
                 for grad in expert_grads:
@@ -264,6 +271,15 @@ class GradientSyncMixin:
             )
         replica_grads = [p.grad._local_tensor for p in agree_grad_presence(replica_params, replica_group)]
         reduce_grads_bucketed(replica_grads, op=dist.ReduceOp.AVG, group=replica_group, fp32=fp32)
+
+    def _grad_divide_deferring_optimizer(self, params: list[nn.Parameter], divisor: int):
+        """The optimizer that will step ``params`` if it takes a deferred divide (AdamWBF16) and ``divisor`` is a power
+        of two, else ``None``. A gradient divided in its step saves a read and a write of every expert gradient."""
+        optimizer = getattr(self, "optimizer", None)
+        optimizer = getattr(optimizer, "optimizer", optimizer)  # accelerate's AcceleratedOptimizer wrapper
+        if not params or divisor.bit_count() != 1 or not hasattr(optimizer, "defer_grad_divide"):
+            return None
+        return optimizer if optimizer.steps_params(params) else None
 
     def _classify_deferred_params(self, ep_cfg) -> tuple[list[nn.Parameter], list[nn.Parameter], list[nn.Parameter]]:
         """``(expert, world, replica)``: expert FFN shards (SUM over replicas, then the DP divide), router / replicated
