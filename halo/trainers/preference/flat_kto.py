@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import NamedTuple
 
 import torch
@@ -16,6 +16,7 @@ from trl.trainer.kto_trainer import DataCollatorForUnpairedPreference
 
 from halo.data.completion_spans import completion_labels
 from halo.models.attention.selection import effective_attn_implementation, is_flash_attn_implementation
+from halo.models.kept_layers import CUDA_MEMORY, DeviceMemory, KeptLayers
 from halo.runtime.collectives import all_gather_cat
 from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 from halo.trainers.preference.moved_pairs import plan_pairs
@@ -50,11 +51,24 @@ class FlatKTOMixin:
 
     _flattens_rows = False
     _moves_rows = False
+    # kept_layers_per_step: built at the first training step, when the model holds its sharded weights.
+    _kept_layers: KeptLayers | None = None
+    _kept_layers_memory: DeviceMemory = CUDA_MEMORY
+    _kept_count: int | None = None
+
+    def __init__(self, *args, kept_layers_per_step: bool = False, **kwargs):
+        self.kept_layers_per_step = kept_layers_per_step
+        super().__init__(*args, **kwargs)
 
     def _configure_distributed_modes(self) -> None:
         refusal = self._find_flat_kto_refusal()
         log_flattening("KTO", refusal)
         self._flattens_rows = refusal is None
+        if self.kept_layers_per_step and not (self._flattens_rows and self.args.gradient_checkpointing):
+            raise ValueError(
+                "kept_layers_per_step chooses which checkpointed layers keep their activations on KTO's flattened rows: "
+                f"set gradient_checkpointing: true, and let KTO flatten its rows ({refusal or 'it does'})."
+            )
         if self._flattens_rows:
             self._segment_markers = flat_row_markers(self.model.config)
             self._moves_rows = (
@@ -105,8 +119,31 @@ class FlatKTOMixin:
             return super()._compute_loss(model, inputs, return_outputs)
         if self._moves_rows and self.model.training:
             inputs = move_kto_rows(inputs, self._train_batch_size)
-        with self._flat_forwards(inputs) as answers:
+        with self._flat_forwards(inputs) as answers, self._keeping_layers(model, inputs):
             return super()._compute_loss(model, answers, return_outputs)
+
+    def _keeping_layers(self, model, inputs: dict[str, torch.Tensor]):
+        """COLLECTIVE on a training step with kept_layers_per_step: every rank keeps the count the poorest one can afford.
+        The step's sizes are the tokens of both sets of rows and the logit positions TRL reads in each."""
+        if not (self.kept_layers_per_step and model.training and torch.is_grad_enabled()):
+            return nullcontext()
+        if self._kept_layers is None:
+            self._kept_layers = KeptLayers(model, self._kept_layers_memory)
+        sizes = []
+        for prefix in (_ANSWERS, _KL):
+            if f"{prefix}attention_mask" in inputs:
+                answers = inputs[f"{prefix}completion_mask"]
+                sizes += [
+                    int(inputs[f"{prefix}attention_mask"].sum()),
+                    (int(answers.sum(dim=1).max()) + 1) * len(answers),
+                ]
+        sizes = tuple(sizes)
+        device = inputs["attention_mask"].device
+        count = self._kept_layers.agree(self._kept_layers.forecast(sizes).kept, device)
+        if count != self._kept_count and is_global_main_process():
+            logger.info("KTO keeps the activations of %d of %d decoder layers.", count, len(self._kept_layers.layers))
+        self._kept_count = count
+        return self._kept_layers.keeping(count, sizes)
 
     @contextmanager
     def _flat_forwards(self, inputs: dict[str, torch.Tensor]) -> Iterator[dict[str, torch.Tensor]]:

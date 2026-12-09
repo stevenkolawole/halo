@@ -83,6 +83,15 @@ class KTOScriptArguments(VisionTrainingArguments, CommonScriptArguments):
             "precompute_ref_log_probs and any chosen/rejected column."
         },
     )
+    kept_layers_per_step: bool = field(
+        default=False,
+        metadata={
+            "help": "With gradient_checkpointing on KTO's flattened rows: before each training step, keep the activations "
+            "of as many of the last decoder layers as the step's token counts allow, from a memory line measured in the "
+            "run, one count agreed by every rank. Losses and gradients are those of full checkpointing. "
+            "See halo/models/kept_layers.py."
+        },
+    )
 
 
 @dataclass

@@ -16,6 +16,7 @@ from trl import KTOConfig
 
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models import segment_markers
+from halo.models.kept_layers import DeviceMemory
 from halo.trainers.preference.flat_kto import move_kto_rows
 from halo.trainers.preference.kto import DistributedKTOTrainer
 from halo.trainers.preference.moved_pairs import plan_pairs
@@ -93,6 +94,7 @@ def _trainer(path, family: str = "qwen3_5", attn: str = "sdpa", **args) -> Distr
             parameter += 0.02 * torch.randn(parameter.shape, generator=generator)
     for model in (policy, reference):
         set_attn_implementation(model.config, attn)
+    kept = args.pop("kept_layers_per_step", False)
     stored = args.get("precompute_ref_log_probs", False)
     defaults = {
         "per_device_train_batch_size": BATCH,
@@ -111,6 +113,7 @@ def _trainer(path, family: str = "qwen3_5", attn: str = "sdpa", **args) -> Distr
         train_dataset=Dataset.from_list(_rows()),
         processing_class=_tokenizer(),
         parallelism_config=ParallelismConfig(),
+        kept_layers_per_step=kept,
     )
 
 
@@ -237,6 +240,27 @@ def _moved_rank(rank: int, path: str, stored: bool) -> None:
 @pytest.mark.parametrize("stored", [False, True])
 def test_a_step_with_moved_rows_trains_as_at_home(tmp_path, stored):
     run_gloo_ranks(_moved_rank, 2, str(tmp_path), stored)
+
+
+@pytest.mark.parametrize("usable", [0, 10**15], ids=["keeps_none", "keeps_all"])
+def test_kept_layers_train_as_full_checkpointing(tmp_path, usable):
+    batch = None
+    runs = []
+    for kept in (True, False):
+        trainer = _trainer(tmp_path / str(kept), gradient_checkpointing=True, kept_layers_per_step=kept)
+        trainer.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        trainer._kept_layers_memory = DeviceMemory(lambda: 0, lambda: 0, lambda: None, lambda: usable, lambda: 1)
+        batch = batch or _batch(trainer, range(BATCH))
+        runs.append([_step(trainer, batch) for _ in range(2)])
+        if kept:
+            assert trainer._kept_count == (0 if usable == 0 else len(trainer._kept_layers.layers))
+    for kept, plain in zip(*runs, strict=True):
+        _assert_same_step(kept, plain, 0.0)
+
+
+def test_kept_layers_need_flattened_checkpointed_rows(tmp_path):
+    with pytest.raises(ValueError, match="kept_layers_per_step"):
+        _trainer(tmp_path, gradient_checkpointing=False, kept_layers_per_step=True)
 
 
 if __name__ == "__main__":
