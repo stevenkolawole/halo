@@ -106,6 +106,20 @@ def test_the_forecast_holds_on_steps_larger_than_any_seen():
     assert {0, len(kept.layers)} <= counts
 
 
+def test_a_first_step_with_one_small_size_does_not_stop_keeping():
+    """KTO at batch 2 on an H200: the first step had a narrow block of logits, so one measurement bounded wider steps by
+    the square of that ratio (511 GiB for a 38 GiB step) and no layer was kept again. Later measurements must tighten it."""
+    device = _Device()
+    device.hold(20 * GIB)
+    kept = KeptLayers(_model("qwen3"), device.reader(), gradient_bytes=0)
+    costs = (lambda t: 2**20 * t, lambda t, s: 2**20 * t + 2**20 * s)
+    _run_step(device, kept, kept.forecast((4000, 1)).kept, 4000, 1, costs)
+    wide = (3000, 2000)
+    for _ in range(3):
+        _run_step(device, kept, kept.forecast(wide).kept, *wide, costs)
+    assert kept.forecast(wide).kept == len(kept.layers)
+
+
 def test_a_forward_without_a_graph_measures_nothing():
     device = _Device()
     kept = KeptLayers(_model("qwen3"), device.reader())

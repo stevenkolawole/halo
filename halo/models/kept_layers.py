@@ -17,6 +17,10 @@ from halo.models.gradient_checkpointing_plan import plan_layers
 
 # Left free on the device: fragmentation, buffers of the collectives, and what the measured line misses.
 RESERVED_SHARE = 0.10
+# Added to every forecast of measured bytes. On an H200 a KTO step at batch 8 came 0.08 GiB above a forecast of 75 GiB.
+MARGIN_SHARE = 0.02
+# Measurements kept per kind. Each one bounds every step, so the forecast takes the smallest of their bounds.
+KEPT_MEASUREMENTS = 16
 
 
 @dataclass(frozen=True)
@@ -51,6 +55,21 @@ class _Measured:
         return math.ceil(self.bytes * (ratio if ratio <= 1 else ratio * ratio))
 
 
+def _bound(measured: list[_Measured], sizes: tuple[int, ...]) -> int:
+    """Each measurement is an upper bound for any step, so the tightest one holds. A single measurement made on a step
+    with one small size would bound larger steps by its square of ratios (511 GiB forecast for a 38 GiB step)."""
+    return min(entry.bound(sizes) for entry in measured)
+
+
+def _remember(measured: list[_Measured], entry: _Measured) -> None:
+    """Keeps the newest measurements and always the one on the most trained tokens."""
+    measured.append(entry)
+    if len(measured) > KEPT_MEASUREMENTS:
+        largest = max(measured, key=lambda item: item.sizes[0])
+        oldest = next(item for item in measured if item is not largest)
+        measured.remove(oldest)
+
+
 @dataclass
 class StepForecast:
     """``peak`` is the predicted allocation at the end of the forwards, where the kept layers hold the most."""
@@ -69,9 +88,10 @@ class KeptLayers:
     memory: DeviceMemory = CUDA_MEMORY
     reserved_share: float = RESERVED_SHARE
     gradient_bytes: int | None = None
+    margin_share: float = MARGIN_SHARE
     layers: list[GradientCheckpointingLayer] = field(init=False)
-    _layer: dict[str, _Measured] = field(init=False, default_factory=dict)
-    _rest: _Measured | None = field(init=False, default=None)
+    _layer: dict[str, list[_Measured]] = field(init=False, default_factory=dict)
+    _rest: list[_Measured] | None = field(init=False, default=None)
 
     def __post_init__(self) -> None:
         self.layers = plan_layers(self.model)
@@ -90,11 +110,12 @@ class KeptLayers:
         if self._rest is None:
             first = next(n for n in range(1, count + 1) if set(self._kinds[-n:]) == set(self._kinds))
             return StepForecast(first, 0)
-        peak = self.memory.allocated() + self.gradient_bytes + self._rest.bound(sizes)
+        grow = 1 + self.margin_share
+        peak = self.memory.allocated() + self.gradient_bytes + math.ceil(grow * _bound(self._rest, sizes))
         limit = self.memory.usable() - int(self.reserved_share * self.memory.total())
         kept = 0
         for kind in reversed(self._kinds):
-            more = self._layer[kind].bound(sizes[:1])
+            more = math.ceil(grow * _bound(self._layer[kind], sizes[:1]))
             if peak + more > limit:
                 break
             peak, kept = peak + more, kept + 1
@@ -153,13 +174,15 @@ class KeptLayers:
 
     def _record(self, sizes: tuple[int, ...], held: dict[int, int], start: int, earlier_peak: int) -> None:
         """Runs as the backward reaches the last layer: every forward is done and every kept activation still held."""
+        largest: dict[str, int] = {}
         for index, size in held.items():
-            seen = self._layer.get(self._kinds[index])
-            if seen is None or size > seen.bound(sizes[:1]) or sizes[0] > seen.sizes[0]:
-                self._layer[self._kinds[index]] = _Measured(sizes[:1], size)
+            largest[self._kinds[index]] = max(size, largest.get(self._kinds[index], 0))
+        for kind, size in largest.items():
+            _remember(self._layer.setdefault(kind, []), _Measured(sizes[:1], size))
         peak = self.memory.peak()
         # A peak of an earlier step says nothing about this one.
         if self._rest is None or peak > earlier_peak:
             rest = max(peak - start - sum(held.values()), 0)
-            if self._rest is None or rest > self._rest.bound(sizes) or sizes[0] > self._rest.sizes[0]:
-                self._rest = _Measured(sizes, rest)
+            if self._rest is None:
+                self._rest = []
+            _remember(self._rest, _Measured(sizes, rest))
