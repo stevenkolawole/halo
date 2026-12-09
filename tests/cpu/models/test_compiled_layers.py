@@ -11,7 +11,12 @@ from torch._dynamo.utils import counters
 from halo.models import compiled_layers
 from halo.models.families import gemma4, muse_glimmer
 from halo.models.kept_layers import apply_saved_matmuls
-from tests.common.tiny_models import TINY_DENSE_FAMILIES, TINY_MINISTRAL3_VLM_FAMILY, TINY_MOE_FAMILIES, tiny_family_model
+from tests.common.tiny_models import (
+    TINY_DENSE_FAMILIES,
+    TINY_MINISTRAL3_VLM_FAMILY,
+    TINY_MOE_FAMILIES,
+    tiny_family_model,
+)
 
 FAMILIES = {
     "qwen3_5": TINY_DENSE_FAMILIES["qwen3_5"],
