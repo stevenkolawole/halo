@@ -19,8 +19,7 @@ from torch import Tensor
 _BLOCK = 2048
 
 # Bits of a rounding variant: which eager adds were contracted to a fused multiply-add, and how a host-scalar division
-# rounds. No variant is bitwise equal to the eager step on H200 (the second moment differs); ROUNDING is the one closest to
-# it, and over 4 steps it is no further from a float64 AdamW than the eager step on weights and both moments.
+# rounds. ROUNDING is the form each eager op takes on H200, read op by op (runs/mistral4_cut12/optimizer_check/perop.py).
 FMA_EXP_AVG, FMA_EXP_AVG_SQ, FMA_PARAM, RECIPROCAL_DIV, RECIPROCAL_IN_DOUBLE = 1, 2, 4, 8, 16
 ROUNDING = FMA_EXP_AVG | FMA_EXP_AVG_SQ | FMA_PARAM | RECIPROCAL_IN_DOUBLE
 
@@ -74,7 +73,8 @@ def _adam_fp32_kernel(
     # exp_avg_sq.mul_(beta2).addcmul_(grad, grad, value=1 - beta2): ATen forms value * t1 * t2 left to right.
     easq = tl.load(easq_ptr + offsets, mask=mask) * beta2
     if VARIANT & 2:  # noqa: SIM108 - a constexpr branch compiles one side only
-        easq = tl.fma(one_minus_beta2 * g, g, easq)
+        # As ATen's addcmul_ rounds on H200 (perop.py): the gradient squared first, then one fused multiply-add.
+        easq = tl.fma(one_minus_beta2, g * g, easq)
     else:
         easq = easq + (one_minus_beta2 * g) * g
     p = tl.load(p_ptr + offsets, mask=mask)
