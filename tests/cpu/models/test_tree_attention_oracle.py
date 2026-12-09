@@ -27,6 +27,7 @@ from halo.models.attention.tree import (
 )
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY, build_node_table, build_tree_attention_plan
 from halo.models.introspection.config_access import text_config
+from tests.common.models import TINY_MISTRAL4_CONFIG
 from tests.common.tiny_models import (
     TINY_DENSE_ATTENTION_FAMILIES,
     TINY_DENSE_FAMILY,
@@ -58,6 +59,14 @@ FAMILIES = {
     "laguna": (TINY_MOE_FAMILIES["laguna"], {"sliding_window": WINDOW}),
     "llama": (TINY_DENSE_ATTENTION_FAMILIES["llama"], {}),
     "mistral": (TINY_DENSE_ATTENTION_FAMILIES["mistral"], {"sliding_window": WINDOW}),
+    # Its llama-4 query scale steps every 4 positions, so a node deep in the tree reads a scale its row alone reads.
+    "mistral4": (
+        TINY_MOE_FAMILIES["mistral4"],
+        {
+            "vocab_size": VOCAB,
+            "rope_parameters": TINY_MISTRAL4_CONFIG["rope_parameters"] | {"original_max_position_embeddings": 4},
+        },
+    ),
     "mixtral": (TINY_UNWRAPPED_MOE_FAMILY, {"sliding_window": WINDOW}),
     "muse_glimmer_text": (TINY_MUSE_GLIMMER_FAMILY, {"sliding_window": WINDOW}),
     "muse_spark_text": (TINY_MOE_FAMILIES["muse_spark"], {"sliding_window": WINDOW}),

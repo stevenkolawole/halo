@@ -23,6 +23,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from peft import PeftConfig
 from torch import nn
+from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import Dataset, IterableDataset
 from transformers import (
     BaseImageProcessor,
@@ -48,11 +49,14 @@ from halo.data.collators.offline_grpo import (
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds, cp_sum_rows
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, loss_token_counts_per_row
+from halo.model_loading.dtype import resolve_training_dtype
 from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
-from halo.model_loading.parallel.whole_model import resolve_trainer_model
+from halo.model_loading.parallel.whole_model import resolve_trainer_model, warm_tree_attention_kernels
 from halo.models.attention.selection import effective_attn_implementation, is_document_isolating_attn_implementation
+from halo.models.attention.tree import install_tree_attention, resolve_tree_plan_options
 from halo.models.introspection.context_window import is_bounded_length
+from halo.models.moe.balancing import expert_load_token_weights
 from halo.models.segment_markers import segment_markers_for
 from halo.runtime.collectives import all_gather_cat
 from halo.runtime.ranks import is_global_main_process
@@ -88,7 +92,7 @@ from halo.trainers.grpo.offline.offline_rules import (
 )
 from halo.trainers.grpo.offline.pipeline_loss import OfflineGRPOPipelineMixin
 from halo.trainers.grpo.offline.reference import OfflineGRPOReferenceMixin
-from halo.trainers.grpo.packed_forward import build_packed_rows
+from halo.trainers.grpo.packed_forward import build_packed_rows, build_shared_prompt_rows, group_shared_prompts
 from halo.trainers.hidden_state_forward import reject_backbone_without_image_inputs
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
@@ -122,6 +126,7 @@ class OfflineGRPOTrainer(
     # Set by :meth:`_configure_row_packing`: every scoring forward flattens its rows in place of padding them.
     _packs_rows = False
     _moves_rows = False
+    _shares_prompts = False
 
     # Buffered per-sample key → logged sign prefixes (unclamped: negative side only, where it binds).
     _SIGN_METRIC_KEYS = {
@@ -371,7 +376,29 @@ class OfflineGRPOTrainer(
             )
             if self._moves_rows and is_global_main_process():
                 logger.info("Offline GRPO forwards each step's rows on the rank with room.")
+            unwrapped = self.accelerator.unwrap_model(self.model)
+            self._shares_prompts = packs_in_place_of_rows_alone(unwrapped.config) and self._install_prompt_sharing(
+                unwrapped
+            )
             self._warm_packed_row_kernels()
+
+    def _install_prompt_sharing(self, model) -> bool:
+        """COLLECTIVE. Whether the rows of a group read one copy of their prompt: tree attention installed on the model
+        and its kernels warmed, else the reason it cannot, logged."""
+        try:
+            install_tree_attention(model, "gather")
+        except ValueError as exc:
+            refusal = str(exc)
+        else:
+            refusal = None
+            warm_tree_attention_kernels(model, dtype=resolve_training_dtype(self.args), full_form="gather")
+        if is_global_main_process():
+            logger.info(
+                "Offline GRPO forwards each group's prompt once."
+                if refusal is None
+                else f"Offline GRPO forwards each row's prompt: {refusal}"
+            )
+        return refusal is None
 
     def _loss_logits_width(self) -> LogitsWidth | None:
         """One logit past the completion is kept for the next-token shift. ``None`` under PP, where the last stage's
@@ -541,17 +568,31 @@ class OfflineGRPOTrainer(
         """``(scores, targets, widths)`` of the rows' real completion tokens: their logits where the padded forward
         builds logits, so the same softmax scores both layouts, else their log-probs from the chunked sweep."""
         head = self._head_projector(unwrapped_model)
-        moves = self._moves_rows and self.model.training and self._armed_candidate_ids is None
-        if moves and not self._scores_full_logits:
-            spans, widths, targets = self._packed_row_targets(input_ids, attention_mask, logits_to_keep)
-            moved = move_rows(input_ids, spans, widths, targets, self.args.per_device_train_batch_size)
-            if moved is not None:
-                rows = build_packed_rows(
-                    moved.tokens, moved.spans, moved.widths, segment_markers_for(unwrapped_model.config)
+        grouped = self._moves_rows or self._shares_prompts
+        if grouped and self.model.training and self._armed_candidate_ids is None and not self._scores_full_logits:
+            spans, completions, widths, targets = self._packed_row_targets(input_ids, attention_mask, logits_to_keep)
+            prompts = [hi - lo - completion for (lo, hi), completion in zip(spans, completions, strict=True)]
+            groups = (
+                group_shared_prompts(input_ids, spans, completions)
+                if self._shares_prompts
+                else [[row] for row in range(len(spans))]
+            )
+            tokens = [input_ids[row, lo:hi] for row, (lo, hi) in enumerate(spans)]
+            moved = (
+                move_rows(input_ids, spans, widths, prompts, targets, groups, self.args.per_device_train_batch_size)
+                if self._moves_rows
+                else None
+            )
+            if moved is None:
+                return (
+                    self._grouped_logps(unwrapped_model, head, tokens, widths, prompts, groups, targets),
+                    targets,
+                    widths,
                 )
-                hidden = self._packed_hidden_state(unwrapped_model, rows)
-                logps = head.logprobs(head.head_inputs(hidden), moved.targets, self.temperature)[0]
-                return torch.cat(moved.return_home(logps)), targets, widths
+            logps = self._grouped_logps(
+                unwrapped_model, head, moved.tokens, moved.widths, moved.prompts, moved.groups, moved.targets
+            )
+            return torch.cat(moved.return_home(logps)), targets, widths
         hidden, targets, widths = self._packed_completion_hidden(
             unwrapped_model, input_ids, attention_mask, logits_to_keep
         )
@@ -559,6 +600,22 @@ class OfflineGRPOTrainer(
         if self._scores_full_logits:
             return head.project(*inputs), targets, widths
         return head.logprobs(inputs, targets, self.temperature)[0], targets, widths
+
+    def _grouped_logps(self, unwrapped_model, head, tokens, widths, prompts, groups, targets) -> torch.Tensor:
+        """Log-probs of the rows' scored positions, row after row, from one backbone call; each group's prompt is
+        forwarded once where the run shares prompts."""
+        if self._shares_prompts:
+            window = resolve_tree_plan_options(unwrapped_model.config)["sliding_window"]
+            shared = build_shared_prompt_rows(tokens, widths, prompts, groups, sliding_window=window)
+            with expert_load_token_weights(shared.prompt_weights):
+                hidden = self._packed_hidden_state(unwrapped_model, shared.rows)
+        else:
+            spans = [(0, row.numel()) for row in tokens]
+            rows = build_packed_rows(
+                pad_sequence(tokens, batch_first=True), spans, widths, segment_markers_for(unwrapped_model.config)
+            )
+            hidden = self._packed_hidden_state(unwrapped_model, rows)
+        return head.logprobs(head.head_inputs(hidden), targets, self.temperature)[0]
 
     def _warmup_logps(self, model, input_ids, attention_mask, logits_to_keep, compute_entropy: bool) -> torch.Tensor:
         with peft_bf16_autocast(self._peft_has_been_casted_to_bf16, self.accelerator.device):

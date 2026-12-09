@@ -8,8 +8,8 @@ logits, language-model loss and gradients it gets when packed flat, at fewer tok
 ![Three rows that share a prefix, packed flat with the prefix repeated per row and packed as a tree with the prefix once and one branch per row, each branch continuing the prefix's positions; in the tree row a token attends the prefix and its own branch, never a sibling](../assets/diagrams/tree_packing_layout.png)
 
 `tree_packing` is SFT only (`scripts/training/sft.py`; [SMPO](../training-methods/preference/smpo.md#flattened-batches) and
-[DPO](../training-methods/preference/dpo.md#flattened-batches) share a pair's prompt on their own), raw (not pre-processed) text datasets: GPT-OSS, Qwen2, Qwen3 and
-Qwen3.5/3.6 (dense and MoE), Llama, Mistral, Mixtral, `olmo3`, `cohere2`, Cohere2 MoE, GLM-4 MoE Lite,
+[DPO](../training-methods/preference/dpo.md#flattened-batches) share a pair's prompt on their own, and offline GRPO a Mistral 4 group's, [Packed rows](../training-methods/grpo/offline.md#packed-rows)), raw (not pre-processed) text datasets: GPT-OSS, Qwen2, Qwen3 and
+Qwen3.5/3.6 (dense and MoE), Llama, Mistral, Mistral 4, Mixtral, `olmo3`, `cohere2`, Cohere2 MoE, GLM-4 MoE Lite,
 Laguna, Muse Glimmer and Muse Spark Open on `flash_attention_4` or `flash_attention_2`, and GLM-5 Next on its SDPA
 backend.
 

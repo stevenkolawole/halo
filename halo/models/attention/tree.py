@@ -19,6 +19,7 @@ from transformers.models.gpt_oss import modeling_gpt_oss
 from transformers.models.laguna import modeling_laguna
 from transformers.models.llama import modeling_llama
 from transformers.models.mistral import modeling_mistral
+from transformers.models.mistral4 import modeling_mistral4
 from transformers.models.mixtral import modeling_mixtral
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 from transformers.models.muse_spark import modeling_muse_spark
@@ -119,6 +120,7 @@ TREE_FAMILIES = {
     "laguna": TreeFamily(modeling_laguna),
     "llama": TreeFamily(modeling_llama),
     "mistral": TreeFamily(modeling_mistral),
+    "mistral4": TreeFamily(modeling_mistral4),
     "mixtral": TreeFamily(modeling_mixtral),
     "muse_glimmer_text": TreeFamily(modeling_muse_glimmer),
     "muse_spark_text": TreeFamily(modeling_muse_spark),

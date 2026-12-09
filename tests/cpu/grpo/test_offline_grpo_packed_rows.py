@@ -10,12 +10,15 @@ import torch
 from peft import LoraConfig, get_peft_model
 from transformers import Mistral4Config, Mistral4ForCausalLM
 from transformers import modeling_flash_attention_utils as flash_utils
+from transformers.models.mistral4 import modeling_mistral4
 from transformers.models.mistral4.modeling_mistral4 import get_llama_4_attn_scale
 
 from halo.data.collators.offline_grpo import OfflineGRPODataCollatorWithPadding
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.models.attention.tree import install_tree_attention
 from halo.trainers.grpo.offline import offline_rules
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
+from halo.trainers.grpo.packed_forward import build_shared_prompt_rows
 from tests.common.models import TINY_MISTRAL4_CONFIG
 from tests.common.offline_grpo import make_offline_tokenizer, mixed_length_groups, offline_grpo_config
 from tests.common.packed_flash_varlen import install_reference_flash, set_attn_implementation
@@ -85,6 +88,8 @@ _FLASH_STATE = (
 
 @pytest.fixture(autouse=True)
 def _reference_flash(monkeypatch):
+    # Tree attention, which Mistral 4's prompt sharing installs, replaces the module's registry.
+    monkeypatch.setattr(modeling_mistral4, "ALL_ATTENTION_FUNCTIONS", modeling_mistral4.ALL_ATTENTION_FUNCTIONS)
     for name in _FLASH_STATE:
         monkeypatch.setattr(flash_utils, name, getattr(flash_utils, name))
     install_reference_flash(attn_implementation=FA2)
@@ -126,17 +131,19 @@ def _trainer(tmp_path, model, *, batch_size: int = 2, evaluation=None, **overrid
     )
 
 
-def _batch(vocab: int) -> dict[str, torch.Tensor]:
+def _batch(vocab: int, rows=ROW_LENGTHS) -> dict[str, torch.Tensor]:
+    """``rows`` of ``(prompt, completion)`` lengths; rows of equal prompt length share one prompt."""
     generator = torch.Generator().manual_seed(1)
+    prompts = {length: torch.randint(3, vocab, (length,), generator=generator).tolist() for length, _ in rows}
     features = [
         {
-            "prompt_input_ids": torch.randint(3, vocab, (prompt,), generator=generator).tolist(),
+            "prompt_input_ids": prompts[prompt],
             "completion_input_ids": torch.randint(3, vocab, (completion,), generator=generator).tolist(),
             "group_id": index // 2,
             "group_size": 2,
             "advantage": 1.0 if index % 2 else -0.5,
         }
-        for index, (prompt, completion) in enumerate(ROW_LENGTHS)
+        for index, (prompt, completion) in enumerate(rows)
     ]
     return OfflineGRPODataCollatorWithPadding(pad_token_id=0)(features)
 
@@ -380,3 +387,61 @@ def test_context_and_pipeline_parallel_runs_keep_their_path(monkeypatch, cp, pip
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+# Two groups whose rows share a prompt (one with an empty completion, which keeps its own copy) and a lone row.
+SHARED_ROWS = ((9, 4), (9, 7), (9, 3), (5, 2), (5, 0), (5, 6), (1, 3))
+
+
+@pytest.mark.parametrize("formulation", ["prob_weighted", "reinforce"])
+def test_mistral4_rows_reading_one_copy_of_their_prompt_train_as_forwarded_alone(tmp_path, formulation):
+    trainer = _trainer(
+        tmp_path,
+        _mistral4_model(),
+        batch_size=len(SHARED_ROWS),
+        use_chunked_grpo_logprobs=True,
+        policy_gradient_formulation=formulation,
+        loss_type="dapo",
+        min_log_prob=-4.0,
+    )
+    assert trainer._packs_rows and trainer._shares_prompts, "the premise: Mistral 4 shares prompts by itself"
+    batch = _batch(trainer.model.config.vocab_size, SHARED_ROWS)
+    forwards = _recorded_forwards(trainer.model)
+    alone_loss, alone = _loss_and_grads(trainer, batch, packed=False)
+    per_row = len(forwards)
+    shared_loss, shared = _loss_and_grads(trainer, batch, packed=True)
+    real = int(batch["prompt_attention_mask"].sum() + batch["completion_attention_mask"].sum())
+    # Each row after its group's first drops all of its prompt but the last token: 2 rows of 8 and 1 of 4 here.
+    assert forwards[per_row:] == [((1, real - 2 * 8 - 4), False)]
+    torch.testing.assert_close(shared_loss, alone_loss, rtol=1e-5, atol=1e-7)
+    assert shared.keys() == alone.keys() and any(grad.abs().max() > 1e-4 for grad in alone.values())
+    for name, grad in alone.items():
+        torch.testing.assert_close(
+            shared[name], grad, rtol=1e-3, atol=1e-6, msg=lambda text, name=name: f"{name}: {text}"
+        )
+
+
+def test_mistral4_shared_prompt_logits_equal_each_row_forwarded_alone_on_the_12_layer_config():
+    rope = RELEASE_12_LAYERS["rope_parameters"] | {"original_max_position_embeddings": SCALE_STEP}
+    torch.manual_seed(0)
+    model = Mistral4ForCausalLM(Mistral4Config(**RELEASE_12_LAYERS | {"rope_parameters": rope})).float().eval()
+    set_attn_implementation(model.config, FA2)
+    install_tree_attention(model, "gather")
+    generator = torch.Generator().manual_seed(2)
+    prompt = torch.randint(1, RELEASE_12_LAYERS["vocab_size"], (13,), generator=generator)
+    rows = [torch.cat([prompt, torch.randint(1, 512, (length,), generator=generator)]) for length in (6, 11, 4)]
+    widths = [6, 11, 4]
+    shared = build_shared_prompt_rows(rows, widths, [13] * 3, [[0, 1, 2]], sliding_window=None)
+    assert shared.rows.input_ids.size(1) == 13 + 6 + (1 + 11) + (1 + 4), "each later row starts at the prompt's last token"
+    with torch.no_grad():
+        alone = [
+            model(input_ids=row[None]).logits[0, -1 - width : -1] for row, width in zip(rows, widths, strict=True)
+        ]
+        logits = model(
+            input_ids=shared.rows.input_ids, position_ids=shared.rows.position_ids, **shared.rows.kwargs
+        ).logits[0, shared.rows.hidden_index]
+    for index, part in enumerate(logits.split(widths)):
+        torch.testing.assert_close(
+            part, alone[index], rtol=1e-5, atol=1e-5, msg=lambda text, index=index: f"row {index}: {text}"
+        )
+    assert shared.prompt_weights[:12].tolist() == [3] * 12

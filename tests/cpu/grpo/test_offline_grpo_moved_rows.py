@@ -18,8 +18,9 @@ from tests.common.packed_flash_varlen import install_reference_flash, set_attn_i
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 FA2 = "flash_attention_2"
-# Per rank, (prompt, completion) lengths: rank 0 holds the long rows, rank 1 the short ones and an empty completion.
-RANK_ROWS = (((30, 20), (25, 10), (9, 4)), ((3, 2), (2, 0), (1, 3)))
+# Per rank, (prompt, completion) lengths; rows of equal prompt length share one prompt and so move together. Rank 0
+# holds two long groups, rank 1 short rows and an empty completion.
+RANK_ROWS = (((20, 15), (20, 8), (12, 10), (12, 3)), ((3, 2), (3, 1), (2, 0), (1, 3)))
 
 
 def _trainer(tmp_path: str) -> OfflineGRPOTrainer:
@@ -58,11 +59,14 @@ def _trainer(tmp_path: str) -> OfflineGRPOTrainer:
 
 def _batch(rank: int, vocab: int) -> dict[str, torch.Tensor]:
     generator = torch.Generator().manual_seed(1 + rank)
+    prompts = {
+        length: torch.randint(3, vocab, (length,), generator=generator).tolist() for length, _ in RANK_ROWS[rank]
+    }
     features = [
         {
-            "prompt_input_ids": torch.randint(3, vocab, (prompt,), generator=generator).tolist(),
+            "prompt_input_ids": prompts[prompt],
             "completion_input_ids": torch.randint(3, vocab, (completion,), generator=generator).tolist(),
-            "group_id": rank,
+            "group_id": 10 * rank + list(prompts).index(prompt),
             "group_size": len(RANK_ROWS[rank]),
             "advantage": 1.0 if index % 2 else -0.5,
         }
@@ -95,9 +99,15 @@ def _moved_rank(rank: int, tmp_path: str) -> None:
     flash_utils._pad_fn, flash_utils._unpad_fn = flash_utils._pad_input, flash_utils._unpad_input
     OfflineGRPOTrainer._apply_dp_fsdp2 = lambda *args, **kwargs: None
     trainer = _trainer(f"{tmp_path}/{rank}")
-    assert trainer._packs_rows and trainer._moves_rows, "the premise: two ranks of Mistral 4 move rows by themselves"
+    assert trainer._packs_rows and trainer._moves_rows and trainer._shares_prompts, (
+        "the premise: all three by themselves"
+    )
     batch = _batch(rank, trainer.model.config.vocab_size)
+    trainer._shares_prompts, trainer._packs_rows = False, False
+    alone_loss, alone, _ = _step(trainer, batch, moved=False)
+    trainer._shares_prompts, trainer._packs_rows = True, True
     home_loss, home, home_tokens = _step(trainer, batch, moved=False)
+    torch.testing.assert_close(home_loss, alone_loss, rtol=1e-5, atol=1e-7)
     moved_loss, moved, moved_tokens = _step(trainer, batch, moved=True)
     torch.testing.assert_close(moved_loss, home_loss, rtol=1e-5, atol=1e-7)
     assert home.keys() == moved.keys() and any(grad.abs().max() > 1e-4 for grad in home.values())

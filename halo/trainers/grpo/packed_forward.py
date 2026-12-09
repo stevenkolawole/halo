@@ -4,7 +4,9 @@ positions restart per row, the document markers the family's mixers read, and th
 from typing import NamedTuple
 
 import torch
+from accelerate.utils import send_to_device
 
+from halo.models.attention.tree_plan import TREE_ATTENTION_KEY, build_prefix_attention_plan
 from halo.models.segment_markers import SegmentMarkers, packed_row_segment_kwargs
 
 
@@ -42,4 +44,64 @@ def build_packed_rows(
         positions.to(device, non_blocking=True),
         {key: moved.get(id(value), value) for key, value in kwargs.items()},
         hidden_index.to(device, non_blocking=True),
+    )
+
+
+class SharedPromptRows(NamedTuple):
+    """:class:`PackedRows` of rows whose groups read one copy of their prompt, with ``prompt_weights``, the number of
+    rows each forwarded token serves, for the expert load."""
+
+    rows: PackedRows
+    prompt_weights: torch.Tensor
+
+
+def group_shared_prompts(
+    input_ids: torch.Tensor, spans: list[tuple[int, int]], completions: list[int]
+) -> list[list[int]]:
+    """Rows of ``input_ids`` grouped by identical prompt, each group in row order. A row shares only with a prompt of at
+    least 2 tokens and a completion of at least 1, so its own part starts at its prompt's last token. One host read."""
+    rows = input_ids.cpu()
+    groups: dict[tuple, list[int]] = {}
+    for row, ((lo, hi), completion) in enumerate(zip(spans, completions, strict=True)):
+        prompt = hi - lo - completion
+        key = tuple(rows[row, lo : lo + prompt].tolist()) if prompt >= 2 and completion >= 1 else (row,)
+        groups.setdefault(key, []).append(row)
+    return sorted(groups.values())
+
+
+def build_shared_prompt_rows(
+    tokens: list[torch.Tensor],
+    widths: list[int],
+    prompts: list[int],
+    groups: list[list[int]],
+    *,
+    sliding_window: int | None,
+) -> SharedPromptRows:
+    """Rows ``tokens`` (each row's real tokens, prompt first) flattened so each of ``groups`` forwards its prompt once:
+    its first row runs whole, every other one from its prompt's last token on, reading the rest of the prompt in the
+    first row through tree attention. Positions are each token's place in its own row, so a row scores as alone.
+    ``widths`` as in :func:`build_packed_rows`; the hidden positions follow row order."""
+    pieces, positions, lengths, prefixes, hidden = [], [], [], [], [None] * len(tokens)
+    start = 0
+    for group in groups:
+        first = start
+        for row in group:
+            shared = prompts[row] - 1 if row != group[0] else 0
+            piece = tokens[row][shared:]
+            pieces.append(piece)
+            positions.append(torch.arange(shared, shared + piece.numel()))
+            lengths.append(piece.numel())
+            prefixes.append((first, shared))
+            hidden[row] = torch.arange(start + piece.numel() - 1 - widths[row], start + piece.numel() - 1)
+            start += piece.numel()
+    device = tokens[0].device
+    plan = send_to_device(build_prefix_attention_plan(lengths, prefixes, sliding_window=sliding_window), device)
+    return SharedPromptRows(
+        PackedRows(
+            torch.cat(pieces).unsqueeze(0),
+            torch.cat(positions).unsqueeze(0).to(device, non_blocking=True),
+            {TREE_ATTENTION_KEY: plan},
+            torch.cat(hidden).to(device, non_blocking=True),
+        ),
+        plan["leaf_count"],
     )
