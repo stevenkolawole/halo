@@ -14,6 +14,7 @@ takes raw message rows plus ``images``, processed in the collator, and excludes 
 
 import logging
 from collections.abc import Callable
+from contextlib import nullcontext
 from typing import Any, Literal
 
 import torch
@@ -45,6 +46,7 @@ from halo.model_loading.parallel.whole_model import resolve_trainer_model
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.selection import effective_attn_implementation
 from halo.models.introspection.unwrapping import base_transformers_model
+from halo.models.kept_layers import CUDA_MEMORY, DeviceMemory, KeptLayers
 from halo.models.moe.balancing import expert_load_token_weights
 from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator
@@ -145,6 +147,11 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
     # chosen ⧺ rejected ride one forward, so every MoE layer sees twice the collator's rows.
     FORWARD_ROWS_PER_EXAMPLE = 2
     _supports_expert_placement = True
+    # kept_layers_per_step: built at the first training step, when the model holds its sharded weights.
+    _kept_layers: KeptLayers | None = None
+    _kept_layers_memory: DeviceMemory = CUDA_MEMORY
+    _kept_count: int | None = None
+    _keeps_layers = False
 
     def __init__(
         self,
@@ -239,6 +246,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         )
         self.model.add_model_tags(self._tag_names)
         self._configure_distributed_modes()
+        self._keeps_layers = self._resolve_kept_layers(model, args)
 
     def compute_loss(
         self,
@@ -528,7 +536,8 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
             scored_only=self._keeps_answer_logits,
         )
         targets, sequence = row.targets, row.sequence
-        with expert_load_token_weights(row.prompt_weights):
+        sizes = (int(row.forward_kwargs["input_ids"].numel()), int(targets.numel()))
+        with expert_load_token_weights(row.prompt_weights), self._keeping_layers(model, sizes):
             flat_logits = model(**row.forward_kwargs, use_cache=False).logits
 
         flat_mask = targets != LABEL_IGNORE_INDEX
@@ -558,6 +567,37 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
             chosen=(flat_logits[0], chosen_valid, flat_nll * chosen_valid),
             rejected=(flat_logits[0], rejected_valid, flat_nll * rejected_valid),
         )
+
+    def _resolve_kept_layers(self, model: nn.Module, args: SMPOConfig) -> bool:
+        """Unset: on where pairs flatten under checkpointing on a dense model. Set, taken as given where it can run."""
+        able = bool(self._flattens_rows and args.gradient_checkpointing and self.parallelism_config.pp_size == 1)
+        config = base_transformers_model(model).config
+        dense = not any(
+            getattr(config, name, None) for name in ("num_local_experts", "num_experts", "n_routed_experts")
+        )
+        wanted = args.kept_layers_per_step
+        if wanted is None:
+            return able and dense
+        if wanted and not able:
+            raise ValueError(
+                "kept_layers_per_step chooses which checkpointed layers keep their activations on SMPO's flattened pairs: "
+                "set gradient_checkpointing: true, and let SMPO flatten its pairs."
+            )
+        return bool(wanted)
+
+    def _keeping_layers(self, model: nn.Module, sizes: tuple[int, int]):
+        """COLLECTIVE on a training step with kept layers: every rank keeps the count the poorest one can afford. The
+        step's sizes are the row's tokens and the logit positions it keeps."""
+        if not (self._keeps_layers and model.training and torch.is_grad_enabled()):
+            return nullcontext()
+        if self._kept_layers is None:
+            self._kept_layers = KeptLayers(model, self._kept_layers_memory)
+        device = next(model.parameters()).device
+        count = self._kept_layers.agree(self._kept_layers.forecast(sizes).kept, device)
+        if count != self._kept_count and is_global_main_process():
+            logger.info("SMPO keeps the activations of %d of %d decoder layers.", count, len(self._kept_layers.layers))
+        self._kept_count = count
+        return self._kept_layers.keeping(count, sizes)
 
     def _get_current_margin(self) -> float:
         """Written by the scheduler callback each step. No default: ``__init__`` seeds ``target_margin`` on the model
