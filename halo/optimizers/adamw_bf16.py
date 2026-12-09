@@ -19,6 +19,7 @@ from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
     SR_BLOCK_SIZE,
+    get_rounding_period,
     require_param_names,
     sr_param_index,
     sr_round_to_bf16,
@@ -246,14 +247,19 @@ def _specialization(divisible: Iterable[tuple[bool, ...]]) -> dict[str, bool]:
     return dict(zip(_DIVISIBILITY_FLAGS, distinct.pop(), strict=True))
 
 
-def _fused_update(p: Tensor, name: str, state: dict, group: dict) -> _FusedUpdate:
+def _fused_updates(p: Tensor, name: str, state: dict, group: dict) -> list[_FusedUpdate]:
+    """One update, or one per run of ``get_rounding_period(p)`` elements, each keyed as a shard of that size is."""
     tensors = (to_local(p), to_local(p.grad), to_local(state["exp_avg"]), to_local(state["exp_avg_sq"]))
     step = state["step"]
     # The kernel derives both noise streams from the first seed.
     seed = sr_seed_pair(_SR_KEY, step, sr_param_index(name))[0]
     beta1, beta2 = group["betas"]
     hparams = (*_step_hparams(group, step), 1.0 - beta1, 1.0 - beta2)
-    return _FusedUpdate(p, tensors, hparams, seed, _divisibility(tensors))
+    period = get_rounding_period(p)
+    if period >= tensors[0].numel():
+        return [_FusedUpdate(p, tensors, hparams, seed, _divisibility(tensors))]
+    runs = zip(*(tensor.view(-1).split(period) for tensor in tensors), strict=True)
+    return [_FusedUpdate(p, run, hparams, seed, _divisibility(run)) for run in runs]
 
 
 def _launch_tables(updates: Sequence[_FusedUpdate]) -> tuple[Tensor, Tensor, int]:
@@ -380,8 +386,9 @@ def _eager_adam_bf16_step(
     p_fp32.addcdiv_(ea_fp32, denom, value=-step_size)
     del denom
 
-    write_unless_skipped(exp_avg_sq, stochastic_round_to_bf16(easq_fp32, seed=easq_seed), skip)
-    write_unless_skipped(p_data, stochastic_round_to_bf16(p_fp32, seed=weight_seed), skip)
+    period = get_rounding_period(p)
+    write_unless_skipped(exp_avg_sq, stochastic_round_to_bf16(easq_fp32, seed=easq_seed, period=period), skip)
+    write_unless_skipped(p_data, stochastic_round_to_bf16(p_fp32, seed=weight_seed, period=period), skip)
     # A DTensor's copy_ bumps only the local shard's counter, not the wrapper's cached_fake_quant reads.
     torch.autograd.graph.increment_version(p)
 
@@ -452,14 +459,14 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
 
                 if p.dtype == torch.bfloat16 and self._use_triton and p.is_cuda:
                     fused_params.append(p)
-                    update = _fused_update(p, name, state, group)
-                    if not update.tensors[0].numel():
-                        continue
-                    launch = pending[update.group_key]
-                    launch.append(update)
-                    if len(launch) == _tensors_per_launch(update.tensors[0].device):
-                        _fused_adam_bf16_step(launch, grad_scale, skip)
-                        launch.clear()
+                    for update in _fused_updates(p, name, state, group):
+                        if not update.tensors[0].numel():
+                            continue
+                        launch = pending[update.group_key]
+                        launch.append(update)
+                        if len(launch) == _tensors_per_launch(update.tensors[0].device):
+                            _fused_adam_bf16_step(launch, grad_scale, skip)
+                            launch.clear()
                     continue
                 beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(group, state["step"])
                 if p.dtype == torch.bfloat16:

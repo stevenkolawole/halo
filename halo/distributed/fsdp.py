@@ -42,6 +42,7 @@ from halo.models.introspection.module_tree import (
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR, fp32_pinned_names
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.mtp.head import find_mtp_head
+from halo.optimizers.stochastic_rounding import set_rounding_period
 from halo.runtime.collectives import nccl_safe_broadcast
 from halo.runtime.dtensor import to_local
 from halo.runtime.ranks import is_global_main_process
@@ -375,6 +376,12 @@ def apply_fsdp2_per_layer(
         ignored = {"ignored_params": scoped} if scoped else {}
         if replicated:
             replicate(target, mesh=dp_mesh, mp_policy=mp_policy, **ignored)
+            for module in modules:
+                for param in module.parameters():
+                    if param not in scoped and param.ndim:
+                        # The dim-0 chunk FSDP2 would give each rank, so the optimizer rounds as it rounds the shards.
+                        rows = -(-param.shape[0] // dp_mesh.size())
+                        set_rounding_period(param, rows * (param.numel() // param.shape[0]))
         else:
             fully_shard(
                 target, mesh=dp_mesh, mp_policy=mp_policy, reshard_after_forward=reshard_after_forward, **ignored

@@ -30,7 +30,7 @@ from halo.optimizers.adamw_bf16 import (
     AdamWBF16,
     _adam_bf16_sr_kernel,
     _divisibility,
-    _fused_update,
+    _fused_updates,
     _FusedUpdate,
     _launch_fused,
     _launch_tables,
@@ -320,7 +320,7 @@ def test_fused_update_carries_its_param_step_scalars_and_seed():
         for p, name in zip(group["params"], group["param_names"], strict=True):
             p.grad = torch.zeros_like(p)
             state = {"step": steps[name], "exp_avg": torch.zeros_like(p), "exp_avg_sq": torch.zeros_like(p)}
-            update = _fused_update(p, name, state, group)
+            (update,) = _fused_updates(p, name, state, group)
             step = steps[name]
             assert update.param is p
             assert [t.data_ptr() for t in update.tensors] == [

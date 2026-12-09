@@ -1,6 +1,7 @@
 """Stochastic rounding to bf16. The noise is a pure function of a parameter's optimizer step and name, so replicas
 round alike and a resume rounds as the uninterrupted run did. An element's noise is keyed by its local-shard offset, so
-it reproduces within one sharding layout only."""
+it reproduces within one sharding layout only; a parameter replicated where FSDP2 would shard it carries that shard's
+element count as its rounding period, and its noise repeats every period, so it rounds as its shards would."""
 
 import functools
 import hashlib
@@ -15,6 +16,7 @@ SR_BLOCK_SIZE = 1024
 # Seeds stay inside int32, so a kernel's seed argument keeps one Triton type specialization.
 _SR_SEED_MASK = (1 << 30) - 1
 _MASK64 = (1 << 64) - 1
+_ROUNDING_PERIOD_ATTR = "_halo_sr_period"
 
 
 def _splitmix64(x: int) -> int:
@@ -23,6 +25,16 @@ def _splitmix64(x: int) -> int:
     x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & _MASK64
     x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & _MASK64
     return x ^ (x >> 31)
+
+
+def set_rounding_period(param: Tensor, period: int) -> None:
+    """Key ``param``'s noise by its offset within consecutive runs of ``period`` elements, the shards it would have."""
+    setattr(param, _ROUNDING_PERIOD_ATTR, period)
+
+
+def get_rounding_period(param: Tensor) -> int:
+    """The period ``param``'s noise repeats with, its own element count unless one was set."""
+    return getattr(param, _ROUNDING_PERIOD_ATTR, None) or param.numel()
 
 
 @functools.cache
@@ -46,13 +58,20 @@ def sr_seed_pair(key: int, step: int, index: int) -> tuple[int, int]:
     return mixed & _SR_SEED_MASK, (mixed >> 32) & _SR_SEED_MASK
 
 
-def stochastic_round_to_bf16(x_fp32: Tensor, seed: int) -> Tensor:
-    """In place. Noise comes from ``seed``, as the default generator's CUDA state drifts per rank."""
+def stochastic_round_to_bf16(x_fp32: Tensor, seed: int, period: int | None = None) -> Tensor:
+    """In place. Noise comes from ``seed``, as the default generator's CUDA state drifts per rank; under ``period`` it
+    repeats every ``period`` elements, as each shard of that many elements would draw it."""
     x_fp32 = x_fp32.contiguous()
     bits = x_fp32.view(torch.int32)
     gen = torch.Generator(device=bits.device)
     gen.manual_seed(seed)
-    bits += torch.randint(0, 0x10000, bits.shape, dtype=bits.dtype, device=bits.device, generator=gen)
+    numel = bits.numel()
+    if period is None or period >= numel:
+        noise = torch.randint(0, 0x10000, bits.shape, dtype=bits.dtype, device=bits.device, generator=gen)
+    else:
+        noise = torch.randint(0, 0x10000, (period,), dtype=bits.dtype, device=bits.device, generator=gen)
+        noise = noise.repeat(-(-numel // period))[:numel].view(bits.shape)
+    bits += noise
     bits &= 0xFFFF0000
     return x_fp32.to(torch.bfloat16)
 

@@ -20,7 +20,7 @@ from halo.optimizers.adamw_bf16 import (
     AdamWBF16,
     _divisibility,
     _eager_adam_bf16_step,
-    _fused_update,
+    _fused_updates,
     _FusedUpdate,
     _launch_fused,
     _launch_tables,
@@ -276,8 +276,8 @@ def adamw_bf16_step(p: Tensor, name: str, state: dict, group: dict, *, fused: bo
     """Step ``p`` (its ``.grad`` set) and ``state``'s moments in place at ``state["step"]``, through the fused kernel or
     the eager step, as ``AdamWBF16.step`` takes either without a grad scale or a skip flag."""
     if fused:
-        update = _fused_update(p, name, state, group)
-        _launch_fused([update], *_launch_tables([update]), None, None, 1)
+        for update in _fused_updates(p, name, state, group):
+            _launch_fused([update], *_launch_tables([update]), None, None, 1)
     else:
         beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(group, state["step"])
         seeds = sr_seed_pair(_SR_KEY, state["step"], sr_param_index(name))
