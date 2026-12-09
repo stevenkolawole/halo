@@ -6,10 +6,13 @@ fused Triton kernels serve them (halo/models/families/muse_glimmer.py): those ke
 adds and gate product, at 1.26 times eager against compiled's 1.15 (runs/dense_models/results/glimmer_fused). Inductor fuses each norm into one kernel and the
 SwiGLU product into the MLP's; the matrix products stay cuBLAS's.
 
+Gemma 4 keeps its dense MLP beside its experts (``layer.experts``, which expert parallelism replaces): its dense MLP, its
+seven layer norms, the attention's query, key and value norms and the router are compiled; the experts are not.
+
 Each part is compiled with dynamic shapes and inlined parameters, so one graph serves every layer and every row length
 (`torch._dynamo.config.inline_inbuilt_nn_modules`, on by default). The modules keep their parameters and names, so
-checkpoints, FSDP2 and gradient checkpointing see the same model. Models with experts, and every family not measured,
-are left as they are."""
+checkpoints, FSDP2 and gradient checkpointing see the same model. Models whose MLP holds the experts, and every family
+not measured, are left as they are."""
 
 import logging
 
@@ -22,8 +25,22 @@ from halo.runtime.ranks import is_global_main_process
 logger = logging.getLogger(__name__)
 
 # The text towers measured faster compiled (module docstring).
-COMPILED_MODEL_TYPES = frozenset({"qwen3_5_text", "ministral3", "muse_glimmer_text"})
-_NORMS = ("input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm")
+COMPILED_MODEL_TYPES = frozenset({"qwen3_5_text", "ministral3", "muse_glimmer_text", "gemma4_text"})
+_NORMS = (
+    "input_layernorm",
+    "post_attention_layernorm",
+    "pre_feedforward_layernorm",
+    "post_feedforward_layernorm",
+    # Gemma 4's MoE block: the dense MLP's output norm, and the experts' input and output norms.
+    "post_feedforward_layernorm_1",
+    "pre_feedforward_layernorm_2",
+    "post_feedforward_layernorm_2",
+)
+# Inside the attention module: Gemma 4's query, key and value norms.
+_ATTENTION_NORMS = ("q_norm", "k_norm", "v_norm")
+# Model types whose experts sit beside a dense MLP (``layer.experts``), so the dense MLP, the norms and the router are
+# compiled and the experts, which expert parallelism replaces, stay as they are.
+_DENSE_BESIDE_EXPERTS = frozenset({"gemma4_text"})
 
 
 def _decoder_layers(model: nn.Module) -> list[nn.Module]:
@@ -55,6 +72,17 @@ def compiles_dense_layers(model: nn.Module) -> bool:
     return all(not hasattr(layer.mlp, "experts") for layer in _decoder_layers(model))
 
 
+def _parts(layer: nn.Module, model_type: str | None) -> list[nn.Module]:
+    """The MLP and the norms of ``layer``; beside experts, also the router and the attention's norms."""
+    parts = [layer.mlp, *(getattr(layer, name) for name in _NORMS if isinstance(getattr(layer, name, None), nn.Module))]
+    if model_type in _DENSE_BESIDE_EXPERTS:
+        attention = getattr(layer, "self_attn", None)
+        parts += [getattr(attention, name) for name in _ATTENTION_NORMS if isinstance(getattr(attention, name, None), nn.Module)]
+        if isinstance(getattr(layer, "router", None), nn.Module):
+            parts.append(layer.router)
+    return parts
+
+
 def compile_dense_layers(model: nn.Module, *, force: bool = False) -> int:
     """Compiles each decoder layer's MLP and norms in place where `compiles_dense_layers` holds (always with `force`, for
     tests). Returns the count of compiled layers; idempotent."""
@@ -64,11 +92,10 @@ def compile_dense_layers(model: nn.Module, *, force: bool = False) -> int:
             logger.info("Muse Glimmer's decoder norms, residual adds and gate product run on fused Triton kernels.")
         return 0
     layers = _decoder_layers(model)
+    config = text_config(model.config) if hasattr(model, "config") else None
+    model_type = getattr(config, "model_type", None)
     for layer in layers:
-        for part in (
-            layer.mlp,
-            *(getattr(layer, name) for name in _NORMS if isinstance(getattr(layer, name, None), nn.Module)),
-        ):
+        for part in _parts(layer, model_type):
             if part._compiled_call_impl is None:
                 part.compile(dynamic=True)
     if layers and is_global_main_process():

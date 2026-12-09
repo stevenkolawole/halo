@@ -11,12 +11,14 @@ from torch._dynamo.utils import counters
 from halo.models import compiled_layers
 from halo.models.families import muse_glimmer
 from halo.models.kept_layers import apply_saved_matmuls
-from tests.common.tiny_models import TINY_DENSE_FAMILIES, TINY_MINISTRAL3_VLM_FAMILY, tiny_family_model
+from tests.common.tiny_models import TINY_DENSE_FAMILIES, TINY_MINISTRAL3_VLM_FAMILY, TINY_MOE_FAMILIES, tiny_family_model
 
 FAMILIES = {
     "qwen3_5": TINY_DENSE_FAMILIES["qwen3_5"],
     "muse_glimmer": TINY_DENSE_FAMILIES["muse_glimmer"],
     "ministral3": TINY_MINISTRAL3_VLM_FAMILY,
+    # Experts beside a dense MLP: the dense MLP, the norms and the router compile; the experts stay eager.
+    "gemma4_text": TINY_MOE_FAMILIES["gemma4_text"],
 }
 TOLERANCE = 1e-5
 
@@ -61,9 +63,20 @@ def test_compiled_parts_train_the_eager_step(family, checkpointing):
     for length in (17, 29, 41):
         _assert_close(_step(compiled, length), _step(eager, length))
     # One graph per kind of part (MLP and each norm shape), not one per layer or per row length.
-    parts = 1 + sum(hasattr(compiled_layers._decoder_layers(compiled)[0], name) for name in compiled_layers._NORMS)
+    first = compiled_layers._decoder_layers(compiled)[0]
+    parts = len(compiled_layers._parts(first, compiled_layers.text_config(compiled.config).model_type))
     assert 1 <= counters["stats"]["unique_graphs"] <= parts
     assert compiled.state_dict().keys() == eager.state_dict().keys()
+
+
+def test_gemma4_experts_stay_eager_and_its_router_compiles():
+    model = _model("gemma4_text")
+    compiled_layers.compile_dense_layers(model, force=True)
+    for layer in compiled_layers._decoder_layers(model):
+        assert layer.mlp._compiled_call_impl is not None
+        assert layer.router._compiled_call_impl is not None
+        assert layer.pre_feedforward_layernorm_2._compiled_call_impl is not None
+        assert layer.experts._compiled_call_impl is None
 
 
 def test_compiling_twice_changes_nothing():
@@ -81,6 +94,8 @@ def test_compiling_twice_changes_nothing():
         ("ministral3", (8, 0), False),
         ("qwen3_5", (10, 0), True),
         ("muse_glimmer", (9, 0), True),
+        ("gemma4_text", (9, 0), True),
+        ("gemma4_text", (8, 0), False),
     ],
 )
 def test_on_for_measured_families_on_hopper_or_newer(monkeypatch, family, capability, expected):
