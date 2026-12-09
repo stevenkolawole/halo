@@ -29,9 +29,11 @@ def _halves_train_one_row(rank: int, tmp_path: str) -> None:
         for trainer in (one_row, halves):
             expert_parallel.split_experts(trainer)
         assert halves._shares_prompts and halves._moves_pairs
-        expected = layouts._step(one_row, rows)
+        # gpt-oss splits the row by default, so the reference turns it off.
+        with mock.patch.dict(os.environ, {dual_batch.SWITCH: "0"}):
+            expected = layouts._step(one_row, rows)
         with (
-            mock.patch.dict(os.environ, {dual_batch.SWITCH: "1"}),
+            mock.patch.dict(os.environ, {}, clear=False),
             mock.patch.object(dual_batch, "dual_layer_forward", wraps=dual_batch.dual_layer_forward) as layer_forward,
         ):
             actual = layouts._step(halves, rows)
@@ -39,6 +41,25 @@ def _halves_train_one_row(rank: int, tmp_path: str) -> None:
         assert layer_forward.call_count == len(halves.model.model.layers)
         # Both trainers hold the same rows and the same experts on this rank, so their gradients compare as they are.
         layouts._assert_same_step(actual, expected)
+
+
+def test_gpt_oss_splits_by_default_and_the_switch_overrides():
+    model = layouts._gpt_oss("neutralized")
+    with mock.patch.object(dual_batch, "_dual_layers", return_value=[object()]):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(dual_batch.SWITCH, None)
+            assert dual_batch.dual_batch_enabled(model)
+        with mock.patch.dict(os.environ, {dual_batch.SWITCH: "0"}):
+            assert not dual_batch.dual_batch_enabled(model)
+    with mock.patch.object(dual_batch, "_dual_layers", return_value=[]):
+        os.environ.pop(dual_batch.SWITCH, None)
+        assert not dual_batch.dual_batch_enabled(model)
+        try:
+            dual_batch.install_dual_batch(model)
+        except RuntimeError as error:
+            assert "dual_stages" in str(error)
+        else:
+            raise AssertionError("install_dual_batch must refuse a model with no staged MoE layer")
 
 
 def test_two_halves_train_the_step_of_one_row(tmp_path):

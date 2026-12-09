@@ -39,8 +39,11 @@ from halo.data.pipeline.preferences import VLM_SMPO_FEATURES, tokenize_preferenc
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds
 from halo.distributed.expert_parallel.dual_batch import (
+    DUAL_BATCH_KEY,
+    DualBatch,
     chunk_count,
     dual_batch_enabled,
+    entered,
     flatten_chunks,
     flatten_halves,
     install_dual_batch,
@@ -533,15 +536,21 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         if chunk_count() > 1 and lengths is not None and torch.is_grad_enabled():
             install_dual_batch(model)
             row = flatten_chunks(flatten_pairs, input_ids, attention_mask, labels, lengths, chunks=chunk_count(), **options)
-        elif dual_batch_enabled() and lengths is not None and len(lengths) > 1 and torch.is_grad_enabled():
+        elif dual_batch_enabled(model) and lengths is not None and len(lengths) > 1 and torch.is_grad_enabled():
             install_dual_batch(model)
             row = flatten_halves(flatten_pairs, input_ids, attention_mask, labels, lengths, **options)
         else:
             row = flatten_pairs(input_ids, attention_mask, labels, lengths, **options)
         targets, sequence = row.targets, row.sequence
         layer_probe = _LayerProbe.start(model, input_ids, lengths)
+        dual = row.forward_kwargs.get(DUAL_BATCH_KEY)
+        entered[0] = 0
         with expert_load_token_weights(row.prompt_weights):
             flat_logits = model(**row.forward_kwargs, use_cache=False).logits
+        if isinstance(dual, DualBatch) and entered[0] == 0:
+            raise RuntimeError(
+                "the row was split in two halves, but no decoder layer took them: attention would run on the joined row"
+            )
         if layer_probe is not None:
             layer_probe.stop()
 

@@ -38,8 +38,24 @@ DUAL_BATCH_KEY = "halo_dual_batch"
 _streams: dict[int, torch.cuda.Stream] = {}
 
 
-def dual_batch_enabled() -> bool:
-    return env_flag(SWITCH)
+def dual_batch_enabled(model: torch.nn.Module | None = None) -> bool:
+    """On by default for models whose expert-parallel layers run in stages (gpt-oss), off for the rest;
+    ``HALO_EP_DUAL_BATCH=0`` or ``=1`` overrides."""
+    setting = os.environ.get(SWITCH, "").strip()
+    if setting:
+        return env_flag(SWITCH)
+    return model is not None and bool(_dual_layers(model))
+
+
+def _dual_layers(model: torch.nn.Module) -> list:
+    backbone = backbone_with_layers(base_transformers_model(model))
+    layers = (decoder_layers(backbone) if backbone is not None else None) or []
+    return [layer for layer in layers if hasattr(getattr(layer, "mlp", None), "dual_stages")]
+
+
+# Decoder layers that took a DualBatch in the current forward: the trainer checks every layer did, so a patch that
+# never runs (the dual_loss_check_r7 fault: plain flash on the joined row) raises instead of training the wrong row.
+entered = [0]
 
 
 class DualBatch:
@@ -85,9 +101,12 @@ def flatten_halves(flatten, input_ids, attention_mask, labels, lengths, **option
 
 def install_dual_batch(model: torch.nn.Module) -> None:
     """Let ``model``'s expert-parallel decoder layers take a :class:`DualBatch`. Idempotent."""
-    backbone = backbone_with_layers(base_transformers_model(model))
-    layers = (decoder_layers(backbone) if backbone is not None else None) or []
-    for owner in {_model_class(layer) for layer in layers if hasattr(layer.mlp, "dual_stages")}:
+    dual = _dual_layers(model)
+    if not dual:
+        backbone = backbone_with_layers(base_transformers_model(model))
+        kinds = sorted({type(getattr(layer, "mlp", None)).__name__ for layer in (decoder_layers(backbone) or [])})
+        raise RuntimeError(f"{SWITCH}: no decoder layer's MoE runs in stages (dual_stages); MoE classes: {kinds}")
+    for owner in {_model_class(layer) for layer in dual}:
         if not getattr(owner.forward, "takes_dual_batch", False):
             patch_layer_forward(owner, _taking_dual_batch(owner.forward))
 
@@ -105,6 +124,7 @@ def _taking_dual_batch(forward):
             return forward(self, hidden_states, *args, **kwargs)
         if args:
             raise ValueError(f"{SWITCH}: decoder layers take their arguments by name.")
+        entered[0] += 1
         if isinstance(dual, ChunkedBatch):
             return chunked_layer_forward(self, hidden_states, dual, **kwargs)
         if os.environ.get(PROBE) == "plain_halves":
@@ -121,13 +141,64 @@ def _side_stream(device: torch.device) -> torch.cuda.Stream:
     return _streams[device.index]
 
 
+# The halves' compute runs on a CUDA green context that leaves DeepEP's SMs free, so a dispatch or combine beside the
+# other half's products starts at once instead of queueing for SMs. HALO_EP_DUAL_BATCH_GREEN=0 keeps the caller's stream.
+GREEN = "HALO_EP_DUAL_BATCH_GREEN"
+_green: dict[int, torch.cuda.Stream | None] = {}
+
+
+def _deepep_sms() -> int:
+    from halo.distributed.expert_parallel.deepep.settings import DEEPEP_NUM_SMS  # noqa: PLC0415
+
+    if DEEPEP_NUM_SMS:
+        return DEEPEP_NUM_SMS
+    try:
+        import deep_ep  # noqa: PLC0415
+
+        return int(deep_ep.Buffer.num_sms)
+    except (ImportError, AttributeError):
+        return 20
+
+
+def _green_stream(device: torch.device) -> torch.cuda.Stream | None:
+    if os.environ.get(GREEN, "1").strip() == "0" or env_flag(ONE_STREAM):
+        return None
+    if device.index not in _green:
+        stream = None
+        try:
+            from torch.cuda import green_contexts  # noqa: PLC0415
+
+            if getattr(green_contexts, "SUPPORTED", False):
+                total = torch.cuda.get_device_properties(device).multi_processor_count
+                context = green_contexts.GreenContext.create(total - _deepep_sms(), device.index)
+                raw = context.Stream()
+                stream = torch.cuda.Stream(stream_id=raw.stream_id, device_index=raw.device_index, device_type=raw.device_type)
+                _green_contexts.append(context)  # the stream lives only as long as its context
+        except (ImportError, RuntimeError, AttributeError):
+            stream = None
+        _green[device.index] = stream
+    return _green[device.index]
+
+
+_green_contexts: list = []
+
+
 class _Streams:
     """The compute and communication streams of one layer, with events between them; no-ops off CUDA."""
 
     def __init__(self, device: torch.device):
         self.cuda = device.type == "cuda"
-        self.compute = torch.cuda.current_stream(device) if self.cuda else None
+        self.caller = torch.cuda.current_stream(device) if self.cuda else None
+        self.compute = (_green_stream(device) or self.caller) if self.cuda else None
         self.comm = (self.compute if env_flag(ONE_STREAM) else _side_stream(device)) if self.cuda else None
+        if self.cuda and self.compute is not self.caller:
+            self.compute.wait_stream(self.caller)
+
+    def close(self) -> None:
+        """The caller's stream waits for both, so the next layer and the loss read finished halves."""
+        if self.cuda:
+            self.caller.wait_stream(self.compute)
+            self.caller.wait_stream(self.comm)
 
     @contextlib.contextmanager
     def on(self, stream_name: str, after: torch.cuda.Event | None):
@@ -200,9 +271,12 @@ def dual_layer_forward(
         streams.hand_over(routed, "comm")
         return h, stages
 
-    a_res, a = attend_and_route(slice(None, n), dual.first, False)
+    streams.hand_over((hidden_states, *position_embeddings), "compute")
+    with streams.on("compute", None):  # the green stream when there is one, else the caller's
+        a_res, a = attend_and_route(slice(None, n), dual.first, False)
     a_ready = streams.mark("compute")
-    b_res, b = attend_and_route(slice(n, None), dual.second, os.environ.get(PROBE) != "one_dispatcher")
+    with streams.on("compute", None):
+        b_res, b = attend_and_route(slice(n, None), dual.second, os.environ.get(PROBE) != "one_dispatcher")
     b_ready = streams.mark("compute")
 
     with streams.on("comm", a_ready):  # beside B's attention
@@ -222,9 +296,11 @@ def dual_layer_forward(
     with streams.on("comm", b_ready):
         b_out = _finish(b)
     streams.hand_over((a_out, b_out), "compute")
-    if streams.cuda:
-        streams.compute.wait_stream(streams.comm)
-    return torch.cat([a_res + a_out, b_res + b_out], dim=1)
+    with streams.on("compute", streams.mark("comm")):
+        out = torch.cat([a_res + a_out, b_res + b_out], dim=1)
+    streams.close()
+    streams.hand_over((out, a_res, b_res, a_out, b_out), "caller")
+    return out
 
 
 def _plain_halves(forward, layer, hidden_states, dual: DualBatch, *, position_ids=None, position_embeddings=None, **kwargs):
