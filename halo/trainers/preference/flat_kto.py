@@ -56,7 +56,7 @@ class FlatKTOMixin:
     _kept_layers_memory: DeviceMemory = CUDA_MEMORY
     _kept_count: int | None = None
 
-    def __init__(self, *args, kept_layers_per_step: bool = False, **kwargs):
+    def __init__(self, *args, kept_layers_per_step: bool | None = None, **kwargs):
         self.kept_layers_per_step = kept_layers_per_step
         super().__init__(*args, **kwargs)
 
@@ -64,7 +64,10 @@ class FlatKTOMixin:
         refusal = self._find_flat_kto_refusal()
         log_flattening("KTO", refusal)
         self._flattens_rows = refusal is None
-        if self.kept_layers_per_step and not (self._flattens_rows and self.args.gradient_checkpointing):
+        able = bool(self._flattens_rows and self.args.gradient_checkpointing)
+        if self.kept_layers_per_step is None:  # unset: on wherever it can run
+            self.kept_layers_per_step = able
+        if self.kept_layers_per_step and not able:
             raise ValueError(
                 "kept_layers_per_step chooses which checkpointed layers keep their activations on KTO's flattened rows: "
                 f"set gradient_checkpointing: true, and let KTO flatten its rows ({refusal or 'it does'})."

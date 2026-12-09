@@ -2,6 +2,8 @@
 """kept_layers_per_step on offline GRPO's packed and moved rows: every rank keeps the count the poorest one affords, and
 the run trains and logs bit for bit as with every layer checkpointed, on CPU reference flash kernels and gloo ranks."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.distributed as dist
@@ -99,6 +101,34 @@ def test_saved_matmuls_and_kept_layers_exclude_each_other(tmp_path):
 def test_kept_layers_need_checkpointing(tmp_path):
     with pytest.raises(ValueError, match="kept_layers_per_step"):
         _trainer(str(tmp_path), gradient_checkpointing=False, kept_layers_per_step=True)
+
+
+def _resolved(model_type, checkpointing=True, packs=True, saves=None, keeps=None):
+    args = SimpleNamespace(
+        gradient_checkpointing=checkpointing, checkpoint_saves_matmuls=saves, kept_layers_per_step=keeps
+    )
+    fake = SimpleNamespace(
+        args=args, _packs_rows=packs, model=SimpleNamespace(config=SimpleNamespace(model_type=model_type))
+    )
+    return OfflineGRPOTrainer._resolve_kept_activations(fake)
+
+
+@pytest.mark.parametrize(
+    ("model_type", "checkpointing", "packs", "expected"),
+    [
+        ("muse_glimmer", True, True, (True, False)),
+        ("qwen3", True, True, (False, True)),
+        ("qwen3", False, True, (False, False)),
+        ("muse_glimmer", True, False, (False, False)),
+    ],
+)
+def test_unset_switches_follow_the_model_and_the_run(model_type, checkpointing, packs, expected):
+    assert _resolved(model_type, checkpointing, packs) == expected
+
+
+def test_a_set_switch_is_taken_as_given():
+    assert _resolved("muse_glimmer", keeps=True) == (False, True)
+    assert _resolved("qwen3", saves=False, keeps=False) == (False, False)
 
 
 if __name__ == "__main__":

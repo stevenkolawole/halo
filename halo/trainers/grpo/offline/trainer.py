@@ -118,6 +118,7 @@ class OfflineGRPOTrainer(
 
     # Set by :meth:`_configure_row_packing`: every scoring forward flattens its rows in place of padding them.
     _packs_rows = False
+    _saves_matmuls = _keeps_layers = False
     # Set beside it: a training step's rows are dealt anew across the ranks by length.
     _moves_rows = False
     # kept_layers_per_step: built at the first training step, when the model holds its sharded weights.
@@ -329,16 +330,7 @@ class OfflineGRPOTrainer(
         self._reject_unreproducible_chunked_head()
         self._verify_full_logits_fit(self._loss_logits_width())
         self._configure_row_packing()
-        if self.args.kept_layers_per_step and self.args.checkpoint_saves_matmuls:
-            raise ValueError("kept_layers_per_step and checkpoint_saves_matmuls spend the same memory; choose one.")
-        if (self.args.kept_layers_per_step or self.args.checkpoint_saves_matmuls) and not (
-            self.args.gradient_checkpointing and self._packs_rows
-        ):
-            raise ValueError(
-                "kept_layers_per_step and checkpoint_saves_matmuls change what checkpointed layers keep on packed rows; this "
-                f"run has gradient_checkpointing={self.args.gradient_checkpointing} and packs rows: {self._packs_rows}. "
-                "Drop them, or turn gradient_checkpointing on on a run whose rows pack."
-            )
+        self._saves_matmuls, self._keeps_layers = self._resolve_kept_activations()
         if self._precompute_reference:
             self.train_dataset = self._precompute_reference_logps(self.train_dataset, "training")
             if self.eval_dataset is not None:
@@ -346,6 +338,25 @@ class OfflineGRPOTrainer(
             if self.ref_model is not None:
                 self.ref_model.to("cpu")
                 self.ref_model = None
+
+    def _resolve_kept_activations(self) -> tuple[bool, bool]:
+        """(saved matmuls, kept layers). Unset, both follow the run: on checkpointed packed rows Muse Glimmer saves its
+        matrix products' outputs and every other model keeps the layers its memory allows (each measured the faster on
+        its model); anywhere else neither. Set, a switch is taken as given."""
+        saves, keeps = self.args.checkpoint_saves_matmuls, self.args.kept_layers_per_step
+        able = bool(self.args.gradient_checkpointing and self._packs_rows)
+        if saves and keeps:
+            raise ValueError("kept_layers_per_step and checkpoint_saves_matmuls spend the same memory; choose one.")
+        if (saves or keeps) and not able:
+            raise ValueError(
+                "kept_layers_per_step and checkpoint_saves_matmuls change what checkpointed layers keep on packed rows; this "
+                f"run has gradient_checkpointing={self.args.gradient_checkpointing} and packs rows: {self._packs_rows}. "
+                "Drop them, or turn gradient_checkpointing on on a run whose rows pack."
+            )
+        if saves is None and keeps is None:
+            saves = able and "muse_glimmer" in str(getattr(getattr(self.model, "config", None), "model_type", ""))
+            keeps = able and not saves
+        return bool(saves), bool(keeps)
 
     def _configure_row_packing(self) -> None:
         """COLLECTIVE when it packs. Flatten the rows of each batch this run would forward padded, training, evaluation
@@ -509,12 +520,12 @@ class OfflineGRPOTrainer(
         backward runs after this returns, outside the forwards it measures."""
         if not (model.training and torch.is_grad_enabled() and self._packs_rows):
             return nullcontext()
-        if self.args.checkpoint_saves_matmuls:
+        if self._saves_matmuls:
             # After the train loop's gradient_checkpointing_enable, which installs the functions this wraps.
             if apply_saved_matmuls(model) and is_global_main_process():
                 logger.info("Offline GRPO's checkpointed layers keep their matrix products' outputs.")
             return nullcontext()
-        if not self.args.kept_layers_per_step:
+        if not self._keeps_layers:
             return nullcontext()
         if self._kept_layers is None:
             self._kept_layers = KeptLayers(model, self._kept_layers_memory)

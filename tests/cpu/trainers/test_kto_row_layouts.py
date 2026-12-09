@@ -265,3 +265,9 @@ def test_kept_layers_need_flattened_checkpointed_rows(tmp_path):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+@pytest.mark.parametrize(("checkpointing", "expected"), [(True, True), (False, False)])
+def test_kept_layers_are_on_by_default_where_they_can_run(tmp_path, checkpointing, expected):
+    trainer = _trainer(tmp_path, gradient_checkpointing=checkpointing, kept_layers_per_step=None)
+    assert trainer.kept_layers_per_step is expected
