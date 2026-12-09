@@ -1,22 +1,18 @@
 """Offline GRPO's construction refusals, run before the trainer loads its model or tokenizes its data."""
 
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 
 from datasets import Dataset
 from transformers import ProcessorMixin
 
 from halo.data.collators.offline_grpo import REF_PER_TOKEN_LOGPS_COLUMN
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
-from halo.models.attention.selection import effective_attn_implementation
 from halo.models.introspection.context_window import is_bounded_length
-from halo.models.moe.config_fields import has_routed_experts
 from halo.models.moe.family_specs import attention_reads_row_positions
-from halo.models.segment_markers import packing_isolation_is_measured
 from halo.runtime.consensus import reject_across_ranks
 from halo.trainers.construction.training_args_overrides import uses_evaluation
 from halo.trainers.grpo.logprob_scoring import uses_dense_rows
 from halo.trainers.grpo.offline.reference import ReferenceMode
-from halo.trainers.grpo.rounds.packed_rules import reject_unpackable_model
 from halo.trainers.parallelism.pipeline_rules import reject_pp_compute_metrics, reject_pp_peft
 
 
@@ -133,23 +129,6 @@ def forwards_rows_alone(args, parallelism_config, config) -> bool:
             f"pipeline_parallel_size to take the per-row scorer."
         )
     return False
-
-
-def find_row_packing_refusal(model, *, resolve_head: Callable) -> str | None:
-    """Why ``model``'s rows stay padded: the rules of the on-policy trainers' packed rows, a family whose documents were
-    never measured apart (packing here is no one's opt-in), or a head ``resolve_head`` raises on. Reads config and
-    module types only, so every rank reaches the same verdict."""
-    if not packing_isolation_is_measured(model.config):
-        return f"model_type={model.config.model_type!r} is not measured to keep packed documents apart."
-    # In bf16 another layout rounds the router's inputs otherwise, which can move the first loss past a strict check.
-    if has_routed_experts(model.config):
-        return "a model with routed experts can choose others in bf16 without the padding."
-    try:
-        reject_unpackable_model(model, effective_attn_implementation(model.config))
-        resolve_head(model)
-    except ValueError as exc:
-        return str(exc)
-    return None
 
 
 def resolve_pp_max_length(args, parallelism_config) -> int | None:

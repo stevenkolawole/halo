@@ -100,19 +100,6 @@ Each row carries the weight `w = 1/group_size`, and the loss divides by one deno
 
 DeepSeek-V4 and the towers that scale queries by position (Mistral 4, Ministral 3 and Devstral Small 2) read a token's row index in attention. DeepSeek-V4's compressors cut KV windows at fixed indices, and the llama-4 query scale steps at a position. A left-padded row would score as another row, so these models always take the chunked scorer, which forwards each row alone, trimmed to its real tokens. `attention_reads_row_positions` decides it: the family spec's flag, or a nonzero `llama_4_scaling_beta` in the tower's `rope_parameters`. At `per_device_train_batch_size` above 1 that is one forward per row before each backward. PP's stages forward the collated batch whole, so DeepSeek-V4 under PP is refused above one row per batch.
 
-### Packed rows
-
-At `per_device_train_batch_size` above 1, a batch that would be forwarded padded is flattened into one row of its real tokens instead, with positions restarting at each sequence. Training, evaluation and reference scoring all do it, and no knob selects it. The scoring precision does not change: full-logits runs build logits for the completion tokens alone and score them with the softmax of the padded path.
-
-Rank 0 logs the choice once at construction. The batch stays padded, and the line gives the reason, where the on-policy trainers would refuse `packed_microbatch_tokens` for the model ([Packed micro-batches](../async-grpo/performance.md#packed-micro-batches)), SDPA and eager attention included, where the family is not measured to keep packed documents apart, or where the model routes tokens between experts, whose choice bf16 rounding can change with the layout. Unpinned attention resolves to SDPA off Blackwell, so a run there packs only with a flash backend pinned.
-
-These runs keep their forward and log nothing:
-
-- one row per batch, and CP or PP;
-- the [row-position families](#row-positions), and the chunked scorer on FA4, whose rows already run alone without padding.
-
-A frozen `ref_model` on a backend that cannot isolate documents is scored padded.
-
 ### Memory: chunked log-probs
 
 The default path materializes `[B, T_completion, vocab]` logits, the memory peak on wide vocabularies with long completions (twice per micro-batch where the reference is scored live). `use_chunked_grpo_logprobs: true` computes the same log-probs from `last_hidden_state` with a vocab-chunked softmax. CP always takes this path, as do the [row-position families](#row-positions). Limits: [Chunked log-probs](../async-grpo/performance.md#chunked-log-probs).
