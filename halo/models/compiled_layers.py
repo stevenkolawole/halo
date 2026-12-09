@@ -9,6 +9,7 @@ import torch
 import torch.nn as nn
 
 from halo.models.families.gemma4 import apply_gemma4_compiled_glue
+from halo.models.families.muse_glimmer import muse_glimmer_fused
 from halo.models.introspection.config_access import text_config
 from halo.runtime.ranks import is_global_main_process
 
@@ -46,8 +47,6 @@ def _decoder_layers(model: nn.Module) -> list[nn.Module]:
 def _runs_fused_glimmer(config) -> bool:
     if config.model_type != "muse_glimmer_text":
         return False
-    from halo.models.families.muse_glimmer import muse_glimmer_fused
-
     return muse_glimmer_fused()
 
 
@@ -66,10 +65,17 @@ def compiles_dense_layers(model: nn.Module) -> bool:
 
 def _parts(layer: nn.Module, model_type: str | None) -> list[nn.Module]:
     """The MLP and the norms of ``layer``; beside experts, also the router and the attention's norms."""
-    parts = [layer.mlp, *(getattr(layer, name) for name in _NORMS if isinstance(getattr(layer, name, None), nn.Module))]
+    parts = [
+        layer.mlp,
+        *(getattr(layer, name) for name in _NORMS if isinstance(getattr(layer, name, None), nn.Module)),
+    ]
     if model_type in _DENSE_BESIDE_EXPERTS:
         attention = getattr(layer, "self_attn", None)
-        parts += [getattr(attention, name) for name in _ATTENTION_NORMS if isinstance(getattr(attention, name, None), nn.Module)]
+        parts += [
+            getattr(attention, name)
+            for name in _ATTENTION_NORMS
+            if isinstance(getattr(attention, name, None), nn.Module)
+        ]
         if isinstance(getattr(layer, "router", None), nn.Module):
             parts.append(layer.router)
     return parts
@@ -80,7 +86,12 @@ def compile_dense_layers(model: nn.Module, *, force: bool = False) -> int:
     tests). Returns the count of compiled layers; idempotent."""
     if not (force or compiles_dense_layers(model)):
         config = text_config(model.config) if hasattr(model, "config") else None
-        if config is not None and torch.cuda.is_available() and _runs_fused_glimmer(config) and is_global_main_process():
+        if (
+            config is not None
+            and torch.cuda.is_available()
+            and _runs_fused_glimmer(config)
+            and is_global_main_process()
+        ):
             logger.info("Muse Glimmer's decoder norms, residual adds and gate product run on fused Triton kernels.")
         return 0
     layers = _decoder_layers(model)
