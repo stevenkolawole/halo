@@ -357,6 +357,12 @@ def test_a_plan_seats_every_expert_once_and_never_worse_than_home(ranks):
         assert busiest_load(load, plan, ranks) >= max(max(load), sum(load) / ranks)
 
 
+def test_a_plan_swaps_experts_off_the_busiest_rank_where_greedy_seating_leaves_it_heavy():
+    # Heaviest first onto the idlest rank gives 20 against 18 (8+7+4+1 on one rank, 8+7+2+1 on the other); one swap gives 19.
+    load = [4, 2, 8, 1, 7, 7, 1, 8]
+    assert busiest_load(load, plan_seating(load, 2), 2) == 19
+
+
 def _refusal_layer(**changes) -> SimpleNamespace:
     config = SimpleNamespace(expert_tp_size=1, sweep_reduces_across_replicas=False, spans_domains=False)
     config.__dict__.update({k: v for k, v in changes.items() if hasattr(config, k)})

@@ -28,8 +28,8 @@ def busiest_load(load: Sequence[int], seating: Sequence[int], ranks: int) -> int
 
 
 def plan_seating(load: Sequence[int], ranks: int) -> list[int]:
-    """The expert on each seat, every rank holding equally many: the heaviest expert first onto the idlest rank.
-    Pure, so every rank derives the same plan."""
+    """The expert on each seat, every rank holding equally many: the heaviest expert first onto the idlest rank, then
+    swaps that lower the busiest rank. Pure, so every rank derives the same plan."""
     seats = len(load) // ranks
     held: list[list[int]] = [[] for _ in range(ranks)]
     total = [0] * ranks
@@ -37,6 +37,25 @@ def plan_seating(load: Sequence[int], ranks: int) -> list[int]:
         rank = min((r for r in range(ranks) if len(held[r]) < seats), key=lambda r: (total[r], r))
         held[rank].append(expert)
         total[rank] += load[expert]
+    # Then the swap of one expert of the busiest rank with a lighter one elsewhere that lowers that rank the most, while
+    # any lowers it: each swap leaves the other rank under the old busiest load, so the loads fall and the loop ends.
+    while True:
+        busiest = max(range(ranks), key=lambda r: (total[r], -r))
+        best = None
+        for rank in range(ranks):
+            for mine in held[busiest]:
+                for theirs in held[rank]:
+                    moved = load[mine] - load[theirs]
+                    if moved > 0 and total[rank] + moved < total[busiest]:
+                        after = max(total[busiest] - moved, total[rank] + moved)
+                        if best is None or after < best[0]:
+                            best = (after, rank, mine, theirs, moved)
+        if best is None:
+            break
+        _, rank, mine, theirs, moved = best
+        held[busiest][held[busiest].index(mine)], held[rank][held[rank].index(theirs)] = theirs, mine
+        total[busiest] -= moved
+        total[rank] += moved
     return [expert for experts in held for expert in sorted(experts)]
 
 
