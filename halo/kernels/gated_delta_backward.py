@@ -1,12 +1,24 @@
 """The gated chunk backward of fla's delta rule (``chunk_bwd_dqkwg`` with a per-token gate) in torch, registered as an
 fla backend for exactly the calls fla refuses to run on its Triton kernel: SM90 under a Triton in [3.4.0, 3.7.1), whose
 Hopper codegen corrupts the kernel's ``dk`` and ``dg`` (fla #640). fla's TileLang backend, where it accepts the call,
-runs first; anywhere else fla's Triton kernel runs."""
+runs first; anywhere else fla's Triton kernel runs.
+
+Ahead of the torch version, fla's own Triton kernel at one pinned config (``num_warps=4, num_stages=3``) serves those
+calls where it was measured right: Triton 3.6.0 (Halo's Hopper image) with key and value heads of at most 128. On an
+H200 at Qwen3.5-9B's sizes every pinned config matched the torch backward's distance to float32 on dq, dk, dw and dg,
+in joined and padded rows, at 13 times its speed (runs/dense_models/results/gdn_backward). The autotuner is skipped, so
+no other config can be picked."""
+
+import logging
 
 import torch
+import triton
 from fla.backends import BaseBackend, register
 from fla.ops.common import chunk_o as fla_chunk_o
 from fla.ops.common.backends.tilelang import CommonTileLangBackend
+from fla.ops.utils import prepare_chunk_indices
+
+logger = logging.getLogger(__name__)
 
 # Chunks per slice: bounds the fp32 transients (per value head, two [K, V] states and four [BT, K|V] tiles a chunk).
 _CHUNKS_PER_SLICE = 64
@@ -171,7 +183,7 @@ class TorchGatedBackwardBackend(BaseBackend):
     """fla backend for ``chunk_bwd_dqkwg``: the torch implementation, after fla's TileLang backend in priority."""
 
     backend_type = "halo_torch"
-    priority = CommonTileLangBackend.priority + 1
+    priority = CommonTileLangBackend.priority + 2
 
     def chunk_bwd_dqkwg_verifier(self, q, k, v, do, h, dh, w=None, g=None, g_gamma=None, **kwargs):
         """Accepts the gated calls fla refuses, by fla's flags (device 0); a call with ``g_gamma`` too stays fla's."""
@@ -184,6 +196,112 @@ class TorchGatedBackwardBackend(BaseBackend):
     chunk_bwd_dqkwg = staticmethod(chunk_bwd_dqkwg_torch)
 
 
+# The config and Triton release measured right on SM90 (see the module docstring).
+_PINNED_WARPS, _PINNED_STAGES, _PINNED_TRITON, _PINNED_MAX_HEAD = 4, 3, "3.6.0", 128
+_PINNED_LOGGED: list[bool] = []  # once per process
+
+
+def chunk_bwd_dqkwg_pinned(
+    q,
+    k,
+    v,
+    do,
+    h,
+    dh,
+    w=None,
+    g=None,
+    g_gamma=None,
+    dv=None,
+    scale=None,
+    state_v_first=False,
+    cu_seqlens=None,
+    chunk_size=64,
+    chunk_indices=None,
+):
+    """fla 0.6.0's ``chunk_bwd_dqkwg`` (fla/ops/common/chunk_o.py, MIT, fla-org) on Hopper, without its refusal and
+    past its autotuner, at the pinned config."""
+    B, T, H, K, V, HV = *k.shape, v.shape[-1], v.shape[2]
+    BT = chunk_size
+    if chunk_indices is None and cu_seqlens is not None:
+        chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
+    NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
+    BK = min(max(triton.next_power_of_2(K), 16), 128)  # fla's Hopper tiling
+    BV = min(max(triton.next_power_of_2(V), 16), 128)
+    NK = triton.cdiv(K, BK)
+    dq, dk = q.new_empty(B, T, HV, K), k.new_empty(B, T, HV, K)
+    dg = torch.empty(NK, *g.shape, dtype=torch.float32, device=g.device) if g is not None else None
+    dw = torch.empty_like(w) if w is not None else None
+    arguments = {
+        "q": q,
+        "k": k,
+        "v": v,
+        "g": g,
+        "g_gamma": g_gamma,
+        "h": h,
+        "do": do,
+        "dh": dh,
+        "dq": dq,
+        "dk": dk,
+        "dw": dw,
+        "dv": dv,
+        "dg": dg,
+        "cu_seqlens": cu_seqlens,
+        "chunk_indices": chunk_indices,
+        "scale": scale,
+        "B": B,
+        "T": T,
+        "H": H,
+        "HV": HV,
+        "K": K,
+        "V": V,
+        "BT": BT,
+        "BK": BK,
+        "BV": BV,
+        "STATE_V_FIRST": state_v_first,
+    }
+    if not _PINNED_LOGGED:
+        _PINNED_LOGGED.append(True)
+        logger.info(
+            "fla's gated chunk backward runs its Triton kernel at num_warps=4, num_stages=3 on this Hopper GPU."
+        )
+    heuristics = fla_chunk_o.chunk_bwd_kernel_dqkwg  # fla's heuristics, around its autotuner, around the jitted kernel
+    arguments |= {name: rule(arguments) for name, rule in heuristics.values.items()}
+    heuristics.fn.fn[(NK * NT, B * HV)](**arguments, num_warps=_PINNED_WARPS, num_stages=_PINNED_STAGES)
+    if H != HV:
+        dq = dq.view(B, T, H, HV // H, K).sum(3)
+        dk = dk.view(B, T, H, HV // H, K).sum(3)
+    return dq, dk, dw, dg.sum(0) if dg is not None else None
+
+
+def uses_pinned_gated_backward() -> bool:
+    """Whether fla refuses its kernel here and the pinned config serves in its place (heads of at most 128)."""
+    return uses_torch_gated_backward() and triton.__version__ == _PINNED_TRITON
+
+
+class PinnedTritonGatedBackwardBackend(BaseBackend):
+    """fla backend for ``chunk_bwd_dqkwg``: fla's Triton kernel at the pinned config, between fla's TileLang backend
+    and the torch version."""
+
+    backend_type = "halo_triton_pinned"
+    priority = CommonTileLangBackend.priority + 1
+
+    def chunk_bwd_dqkwg_verifier(self, q, k, v, do, h, dh, w=None, g=None, g_gamma=None, **kwargs):
+        if g is None or g_gamma is not None:
+            return False, "the pinned kernel covers the per-token gate only"
+        if not uses_torch_gated_backward():
+            return False, "fla runs its Triton kernel on this device and Triton release"
+        if not k.is_cuda:
+            return False, "the pinned kernel runs on a GPU"
+        if not uses_pinned_gated_backward():
+            return False, f"the pinned config was measured right on Triton {_PINNED_TRITON} only"
+        if max(k.shape[-1], v.shape[-1]) > _PINNED_MAX_HEAD:
+            return False, f"the pinned config was measured right on heads of at most {_PINNED_MAX_HEAD}"
+        return True, None
+
+    chunk_bwd_dqkwg = staticmethod(chunk_bwd_dqkwg_pinned)
+
+
 def register_torch_gated_backward() -> None:
-    """Idempotent: fla's ``common`` registry keys a backend by its type."""
+    """Idempotent: fla's ``common`` registry keys a backend by its type. The pinned Triton kernel, then the torch one."""
+    register("common")(PinnedTritonGatedBackwardBackend)
     register("common")(TorchGatedBackwardBackend)
