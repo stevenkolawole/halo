@@ -1,10 +1,9 @@
-"""Gemma 4's text decoder layer with its norm-plus-residual pairs and its rotary embedding compiled: each pair (the
-attention's output norm and residual add, the MoE block's two output norms and their sum, the feed-forward output norm
-and residual add) and ``apply_rotary_pos_emb`` run as one compiled function on tensors, the norm's weight and epsilon
-passed in, so one graph serves every layer and row length. Under ``HALO_EP_SHARED_OVERLAP`` the dense MLP, which reads
-the same layer input as the experts, runs on a side stream beside the router and the expert exchange."""
+"""Gemma 4's text decoder layer with each output norm and the add after it (residual, or the MoE block's two branches)
+compiled as one function over the norm module, whichever forward it runs, and with a compiled rotary embedding. Under
+``HALO_EP_SHARED_OVERLAP`` the dense MLP, which reads the experts' input, runs on a side stream beside their exchange."""
 
 import torch
+import torch.nn as nn
 from transformers.models.gemma4 import modeling_gemma4
 
 from halo.env import env_flag
@@ -20,30 +19,17 @@ dense_overlap_enabled = env_flag("HALO_EP_SHARED_OVERLAP")
 _dense_streams: dict[int, torch.cuda.Stream] = {}
 
 
-def _rms_norm(hidden: torch.Tensor, weight: torch.Tensor | None, eps: float) -> torch.Tensor:
-    """``Gemma4RMSNorm.forward``: statistics and scale in float32, cast back to the input's dtype."""
-    wide = hidden.float()
-    normed = wide * torch.pow(wide.pow(2).mean(-1, keepdim=True) + eps, -0.5)
-    if weight is not None:
-        normed = normed * weight.float()
-    return normed.type_as(hidden)
+def _norm_add(norm: nn.Module, hidden: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
+    return residual + norm(hidden)
 
 
-def _norm_add(hidden: torch.Tensor, weight: torch.Tensor | None, eps: float, residual: torch.Tensor) -> torch.Tensor:
-    return residual + _rms_norm(hidden, weight, eps)
-
-
-def _norm_sum(first, first_weight, second, second_weight, eps: float) -> torch.Tensor:
-    return _rms_norm(first, first_weight, eps) + _rms_norm(second, second_weight, eps)
+def _norm_sum(first: nn.Module, dense: torch.Tensor, second: nn.Module, experts: torch.Tensor) -> torch.Tensor:
+    return first(dense) + second(experts)
 
 
 _compiled_norm_add = torch.compile(_norm_add, dynamic=True)
 _compiled_norm_sum = torch.compile(_norm_sum, dynamic=True)
 _compiled_rotary = torch.compile(UPSTREAM_ROTARY, dynamic=True)
-
-
-def _weight(norm) -> torch.Tensor | None:
-    return norm.weight if norm.with_scale else None
 
 
 def _dense_stream(device: torch.device) -> torch.cuda.Stream:
@@ -74,8 +60,7 @@ def _layer_forward(
         cache=cache,
         **kwargs,
     )
-    norm = self.post_attention_layernorm
-    hidden_states = _compiled_norm_add(hidden_states, _weight(norm), norm.eps, residual)
+    hidden_states = _compiled_norm_add(self.post_attention_layernorm, hidden_states, residual)
 
     residual = hidden_states
     side = (
@@ -98,12 +83,13 @@ def _layer_forward(
         if side is not None:
             current.wait_stream(side)
             hidden_states.record_stream(current)
-        first, second = self.post_feedforward_layernorm_1, self.post_feedforward_layernorm_2
         hidden_states = _compiled_norm_sum(
-            hidden_states, _weight(first), experts.reshape(residual.shape), _weight(second), first.eps
+            self.post_feedforward_layernorm_1,
+            hidden_states,
+            self.post_feedforward_layernorm_2,
+            experts.reshape(residual.shape),
         )
-    norm = self.post_feedforward_layernorm
-    hidden_states = _compiled_norm_add(hidden_states, _weight(norm), norm.eps, residual)
+    hidden_states = _compiled_norm_add(self.post_feedforward_layernorm, hidden_states, residual)
 
     if self.hidden_size_per_layer_input:
         residual = hidden_states
