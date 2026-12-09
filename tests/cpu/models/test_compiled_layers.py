@@ -6,6 +6,9 @@ import copy
 
 import pytest
 import torch
+from liger_kernel.transformers import rms_norm
+from liger_kernel.transformers import swiglu as swiglu_module
+from liger_kernel.transformers.monkey_patch import _patch_rms_norm_module, _patch_swiglu_module
 from torch._dynamo.utils import counters
 
 from halo.models import compiled_layers
@@ -114,3 +117,106 @@ def test_off_for_other_families_and_without_a_gpu(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     assert not compiled_layers.compiles_dense_layers(_model("ministral3"))
     assert compiled_layers.compile_dense_layers(_model("ministral3")) == 0
+
+
+def _recomputed(function, ctx, grad, count):
+    """Backward by autograd through the eager formula, for the stand-ins of Liger's Functions below."""
+    inputs = [tensor.detach().requires_grad_() for tensor in ctx.saved_tensors]
+    with torch.enable_grad():
+        grads = torch.autograd.grad(function(ctx, *inputs), inputs, grad)
+    return (*grads, *([None] * count))
+
+
+class _LigerNormStandIn(torch.autograd.Function):
+    """LigerRMSNormFunction's signature and Gemma-style formula. The graph break stands for its Triton kernel, which
+    Dynamo fails on (`overwrite_tensor_vt_proxy`) and which cannot run on a CPU."""
+
+    @staticmethod
+    def _norm(ctx, x, weight):
+        upcast = x.float()
+        return (
+            upcast * torch.rsqrt(upcast.pow(2).mean(-1, keepdim=True) + ctx.eps) * (ctx.offset + weight.float())
+        ).to(x.dtype)
+
+    @staticmethod
+    def forward(ctx, x, weight, eps, offset, casting_mode, in_place, row_mode):
+        torch._dynamo.graph_break()
+        ctx.eps, ctx.offset = eps, offset
+        ctx.save_for_backward(x, weight)
+        return _LigerNormStandIn._norm(ctx, x, weight)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return _recomputed(_LigerNormStandIn._norm, ctx, grad, 5)
+
+
+class _LigerSiluMulStandIn(torch.autograd.Function):
+    @staticmethod
+    def _product(ctx, gate, up):
+        return torch.nn.functional.silu(gate) * up
+
+    @staticmethod
+    def forward(ctx, gate, up):
+        torch._dynamo.graph_break()
+        ctx.save_for_backward(gate, up)
+        return _LigerSiluMulStandIn._product(ctx, gate, up)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return _recomputed(_LigerSiluMulStandIn._product, ctx, grad, 0)
+
+
+def _with_liger(model, monkeypatch, swiglu):
+    """Liger's own instance patches on every decoder layer, as `apply_liger_kernel_to_qwen3_5` installs them, with its
+    autograd Functions swapped for the stand-ins."""
+    monkeypatch.setattr(rms_norm, "LigerRMSNormFunction", _LigerNormStandIn)
+    monkeypatch.setattr(swiglu_module, "_swiglu_dispatch", _LigerSiluMulStandIn.apply)
+    for layer in compiled_layers._decoder_layers(model):
+        _patch_rms_norm_module(layer.input_layernorm, offset=1.0, casting_mode="gemma", in_place=False)
+        _patch_rms_norm_module(layer.post_attention_layernorm, offset=1.0, casting_mode="gemma", in_place=False)
+        if swiglu:
+            _patch_swiglu_module(layer.mlp, swiglu_module.LigerQwen3MoeSwiGLUMLP)
+    return model
+
+
+def test_parts_liger_replaced_stay_eager_and_the_rest_compiles(monkeypatch):
+    torch._dynamo.reset()
+    eager = _with_liger(_model("qwen3_5"), monkeypatch, swiglu=False)
+    compiled = copy.deepcopy(eager)
+    eager.train()
+    compiled.train()
+    assert compiled_layers.compile_dense_layers(compiled, force=True) == 3
+    layer = compiled_layers._decoder_layers(compiled)[0]
+    assert layer.mlp._compiled_call_impl is not None
+    assert (
+        layer.input_layernorm._compiled_call_impl is None
+        and layer.post_attention_layernorm._compiled_call_impl is None
+    )
+    with torch._dynamo.error_on_graph_break(True):  # nothing compiled reaches Liger's Functions
+        for length in (17, 29):
+            _assert_close(_step(compiled, length), _step(eager, length))
+
+
+def test_a_layer_liger_wholly_replaced_compiles_nothing(monkeypatch):
+    model = _with_liger(_model("qwen3_5"), monkeypatch, swiglu=True)
+    assert compiled_layers.compile_dense_layers(model, force=True) == 0
+    assert all(part._compiled_call_impl is None for part in model.modules())
+
+
+def test_compiling_liger_parts_fails_without_the_skip(monkeypatch):
+    """Control: with the skip off, compile traces into Liger's norm, the failure the GPU runs hit."""
+    torch._dynamo.reset()
+    model = _with_liger(_model("qwen3_5"), monkeypatch, swiglu=False)
+    model.train()
+    monkeypatch.setattr(compiled_layers, "_is_liger_part", lambda part: False)
+    compiled_layers.compile_dense_layers(model, force=True)
+    with (
+        torch._dynamo.error_on_graph_break(True),
+        pytest.raises(torch._dynamo.exc.Unsupported, match="autograd.Function"),
+    ):
+        _step(model, 17)
+
+
+def test_liger_class_swap_is_recognised():
+    assert compiled_layers._is_liger_part(rms_norm.LigerRMSNormForQwen3Next(8))
+    assert not compiled_layers._is_liger_part(compiled_layers._decoder_layers(_model("qwen3_5"))[0].mlp)

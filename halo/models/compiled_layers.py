@@ -9,7 +9,13 @@ SwiGLU product into the MLP's; the matrix products stay cuBLAS's.
 Each part is compiled with dynamic shapes and inlined parameters, so one graph serves every layer and every row length
 (`torch._dynamo.config.inline_inbuilt_nn_modules`, on by default). The modules keep their parameters and names, so
 checkpoints, FSDP2 and gradient checkpointing see the same model. Models with experts, and every family not measured,
-are left as they are."""
+are left as they are.
+
+A part Liger already replaced (its class or its bound `forward` comes from `liger_kernel`) is left out: Dynamo cannot
+trace Liger's autograd Functions, whose Triton kernels fail in `overwrite_tensor_vt_proxy` at the first compiled
+forward (Qwen3.5-9B KTO and family-port runs, 9 December 2026), and Liger's kernel already fuses that part. Wrapping
+Liger's forward in `torch.compiler.disable` would leave the same work eager behind a graph break, so the parts the
+other choice would compile are the same: on Qwen3.5 with Liger's `rms_norm` and `swiglu` on, none."""
 
 import logging
 
@@ -42,6 +48,14 @@ def _runs_fused_glimmer(config) -> bool:
     return muse_glimmer_fused()
 
 
+def _is_liger_part(part: nn.Module) -> bool:
+    """Whether Liger replaced this module: by swapping its class before the build, or by binding its forward after."""
+    forward = getattr(part.forward, "__func__", part.forward)
+    return any(
+        (getattr(owner, "__module__", None) or "").startswith("liger_kernel") for owner in (type(part), forward)
+    )
+
+
 def compiles_dense_layers(model: nn.Module) -> bool:
     """Whether `compile_dense_layers` compiles this model on this host: a measured family, no experts, a GPU of compute
     capability 9.0 or more."""
@@ -57,20 +71,35 @@ def compiles_dense_layers(model: nn.Module) -> bool:
 
 def compile_dense_layers(model: nn.Module, *, force: bool = False) -> int:
     """Compiles each decoder layer's MLP and norms in place where `compiles_dense_layers` holds (always with `force`, for
-    tests). Returns the count of compiled layers; idempotent."""
+    tests). Parts Liger replaced stay eager. Returns the count of layers with a compiled part; idempotent."""
     if not (force or compiles_dense_layers(model)):
         config = text_config(model.config) if hasattr(model, "config") else None
         if config is not None and torch.cuda.is_available() and _runs_fused_glimmer(config) and is_global_main_process():
             logger.info("Muse Glimmer's decoder norms, residual adds and gate product run on fused Triton kernels.")
         return 0
     layers = _decoder_layers(model)
+    layers_compiled, left_to_liger = 0, set()
     for layer in layers:
-        for part in (
-            layer.mlp,
-            *(getattr(layer, name) for name in _NORMS if isinstance(getattr(layer, name, None), nn.Module)),
-        ):
+        parts = {"mlp": layer.mlp}
+        parts.update(
+            (name, getattr(layer, name)) for name in _NORMS if isinstance(getattr(layer, name, None), nn.Module)
+        )
+        compiled_here = False
+        for name, part in parts.items():
+            if _is_liger_part(part):
+                left_to_liger.add(name)
+                continue
             if part._compiled_call_impl is None:
                 part.compile(dynamic=True)
+            compiled_here = True
+        layers_compiled += compiled_here
     if layers and is_global_main_process():
-        logger.info("Halo compiles the MLP and norms of %d decoder layers.", len(layers))
-    return len(layers)
+        if layers_compiled:
+            logger.info("Halo compiles the MLP and norms of %d decoder layers.", layers_compiled)
+        if left_to_liger:
+            logger.info(
+                "Halo leaves %s of %d decoder layers to Liger's kernels, uncompiled.",
+                ", ".join(sorted(left_to_liger)),
+                len(layers),
+            )
+    return layers_compiled
