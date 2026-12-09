@@ -432,7 +432,9 @@ def test_mistral4_shared_prompt_logits_equal_each_row_forwarded_alone_on_the_12_
     rows = [torch.cat([prompt, torch.randint(1, 512, (length,), generator=generator)]) for length in (6, 11, 4)]
     widths = [6, 11, 4]
     shared = build_shared_prompt_rows(rows, widths, [13] * 3, [[0, 1, 2]], sliding_window=None)
-    assert shared.rows.input_ids.size(1) == 13 + 6 + (1 + 11) + (1 + 4), "each later row starts at the prompt's last token"
+    assert shared.rows.input_ids.size(1) == 13 + 6 + (1 + 11) + (1 + 4), (
+        "each later row starts at the prompt's last token"
+    )
     with torch.no_grad():
         alone = [
             model(input_ids=row[None]).logits[0, -1 - width : -1] for row, width in zip(rows, widths, strict=True)
@@ -445,3 +447,7 @@ def test_mistral4_shared_prompt_logits_equal_each_row_forwarded_alone_on_the_12_
             part, alone[index], rtol=1e-5, atol=1e-5, msg=lambda text, index=index: f"row {index}: {text}"
         )
     assert shared.prompt_weights[:12].tolist() == [3] * 12
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
