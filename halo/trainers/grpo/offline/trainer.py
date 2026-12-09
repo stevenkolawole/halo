@@ -54,7 +54,7 @@ from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_p
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
 from halo.models.attention.selection import effective_attn_implementation, is_document_isolating_attn_implementation
 from halo.models.introspection.context_window import is_bounded_length
-from halo.models.kept_layers import CUDA_MEMORY, DeviceMemory, KeptLayers
+from halo.models.kept_layers import CUDA_MEMORY, DeviceMemory, KeptLayers, apply_saved_matmuls
 from halo.runtime.collectives import all_gather_cat
 from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns
@@ -329,11 +329,15 @@ class OfflineGRPOTrainer(
         self._reject_unreproducible_chunked_head()
         self._verify_full_logits_fit(self._loss_logits_width())
         self._configure_row_packing()
-        if self.args.kept_layers_per_step and not (self.args.gradient_checkpointing and self._packs_rows):
+        if self.args.kept_layers_per_step and self.args.checkpoint_saves_matmuls:
+            raise ValueError("kept_layers_per_step and checkpoint_saves_matmuls spend the same memory; choose one.")
+        if (self.args.kept_layers_per_step or self.args.checkpoint_saves_matmuls) and not (
+            self.args.gradient_checkpointing and self._packs_rows
+        ):
             raise ValueError(
-                "kept_layers_per_step chooses which checkpointed layers keep their activations on packed rows; this "
+                "kept_layers_per_step and checkpoint_saves_matmuls change what checkpointed layers keep on packed rows; this "
                 f"run has gradient_checkpointing={self.args.gradient_checkpointing} and packs rows: {self._packs_rows}. "
-                "Drop kept_layers_per_step, or turn gradient_checkpointing on on a run whose rows pack."
+                "Drop them, or turn gradient_checkpointing on on a run whose rows pack."
             )
         if self._precompute_reference:
             self.train_dataset = self._precompute_reference_logps(self.train_dataset, "training")
@@ -503,7 +507,14 @@ class OfflineGRPOTrainer(
         """COLLECTIVE on a training step with kept_layers_per_step: every rank keeps the count the poorest one can
         afford, since FSDP gathers a layer's weights at other times in a kept layer than in a checkpointed one. The
         backward runs after this returns, outside the forwards it measures."""
-        if not (self.args.kept_layers_per_step and self._packs_rows and model.training and torch.is_grad_enabled()):
+        if not (model.training and torch.is_grad_enabled() and self._packs_rows):
+            return nullcontext()
+        if self.args.checkpoint_saves_matmuls:
+            # After the train loop's gradient_checkpointing_enable, which installs the functions this wraps.
+            if apply_saved_matmuls(model) and is_global_main_process():
+                logger.info("Offline GRPO's checkpointed layers keep their matrix products' outputs.")
+            return nullcontext()
+        if not self.args.kept_layers_per_step:
             return nullcontext()
         if self._kept_layers is None:
             self._kept_layers = KeptLayers(model, self._kept_layers_memory)

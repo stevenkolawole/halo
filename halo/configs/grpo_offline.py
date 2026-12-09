@@ -85,6 +85,14 @@ class OfflineGRPOConfig(
             "See halo/models/kept_layers.py."
         },
     )
+    checkpoint_saves_matmuls: bool = field(
+        default=False,
+        metadata={
+            "help": "With gradient_checkpointing (non-reentrant) on packed rows: every checkpointed decoder layer keeps "
+            "the outputs of its matrix products and recomputes only what lies between them. Losses and gradients are "
+            "those of full checkpointing. Not with kept_layers_per_step. See halo/models/kept_layers.py."
+        },
+    )
     min_log_prob: float | None = field(
         default=-3.0,
         metadata={

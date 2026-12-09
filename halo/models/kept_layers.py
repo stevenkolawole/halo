@@ -1,6 +1,7 @@
-"""How many decoder layers a checkpointed step runs without recompute, chosen anew for each step from its token counts.
-``gradient_checkpointing_plan: auto`` measures one step and refuses rows whose micro-batches vary in tokens; here each
-step is priced by its own sizes. Only the recompute changes, so losses and gradients are those of full checkpointing."""
+"""How many decoder layers a checkpointed step runs without recompute, chosen anew for each step from its token counts,
+or which operations of every checkpointed layer keep their outputs. ``gradient_checkpointing_plan: auto`` measures one
+step and refuses rows whose micro-batches vary in tokens; here each step is priced by its own sizes. Only the recompute
+changes, so losses and gradients are those of full checkpointing."""
 
 from __future__ import annotations
 
@@ -8,9 +9,11 @@ import math
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import partial
 
 import torch
 import torch.distributed as dist
+from torch.utils.checkpoint import CheckpointPolicy, create_selective_checkpoint_contexts
 from transformers.modeling_layers import GradientCheckpointingLayer
 
 from halo.models.gradient_checkpointing_plan import plan_layers
@@ -19,6 +22,20 @@ from halo.models.gradient_checkpointing_plan import plan_layers
 RESERVED_SHARE = 0.10
 # Added to every forecast of measured bytes. On an H200 a KTO step at batch 8 came 0.08 GiB above a forecast of 75 GiB.
 MARGIN_SHARE = 0.02
+# Kept by every checkpointed layer under saved matmuls, with torch's own attention kernels: everything between them
+# (norms, activations, rotary, gates) is recomputed in the backward.
+SAVED_MATMUL_OPS = frozenset(
+    {torch.ops.aten.mm.default, torch.ops.aten.addmm.default, torch.ops.aten.bmm.default}
+    | {
+        getattr(torch.ops.aten, name).default
+        for name in (
+            "_scaled_dot_product_flash_attention",
+            "_scaled_dot_product_efficient_attention",
+            "_flash_attention_forward",
+        )
+        if hasattr(torch.ops.aten, name)
+    }
+)
 # Measurements kept per kind. Each one bounds every step, so the forecast takes the smallest of their bounds.
 KEPT_MEASUREMENTS = 16
 
@@ -186,3 +203,30 @@ class KeptLayers:
             if self._rest is None:
                 self._rest = []
             _remember(self._rest, _Measured(sizes, rest))
+
+
+def _matmul_policy(ctx, op, *args, **kwargs) -> CheckpointPolicy:
+    return CheckpointPolicy.MUST_SAVE if op in SAVED_MATMUL_OPS else CheckpointPolicy.PREFER_RECOMPUTE
+
+
+def apply_saved_matmuls(model: torch.nn.Module) -> int:
+    """Every checkpointed decoder layer of ``model`` keeps its matrix products' outputs and recomputes the rest; returns
+    the layers changed. Idempotent. Raises on a reentrant checkpoint, which takes no selective policy."""
+    changed = 0
+    for layer in plan_layers(model):
+        function = layer._gradient_checkpointing_func
+        if getattr(function, "_saves_matmuls", False):
+            continue
+        inner = function
+        while (wrapped := getattr(inner, "__wrapped__", None)) is not None:
+            inner = wrapped
+        if getattr(inner, "keywords", {}).get("use_reentrant") is not False:
+            raise ValueError(
+                "Saved matmuls choose what a non-reentrant checkpoint keeps; set gradient_checkpointing_kwargs: "
+                "{use_reentrant: false}."
+            )
+        saving = partial(function, context_fn=partial(create_selective_checkpoint_contexts, _matmul_policy))
+        saving._saves_matmuls = True
+        layer._gradient_checkpointing_func = saving
+        changed += 1
+    return changed
