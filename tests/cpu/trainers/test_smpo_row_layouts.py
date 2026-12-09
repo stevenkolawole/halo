@@ -21,19 +21,24 @@ from halo.callbacks.moe_metrics import MoEMetricsCallback
 from halo.configs.preference import SMPOConfig
 from halo.data.collators.smpo import DataCollatorForSMPO
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.models.attention import sdpa_flex_sliding
 from halo.models.attention.gpt_oss_sinks import neutralized_sink_value
-from halo.models.attention.selection import effective_attn_implementation
+from halo.models.attention.sdpa_flex_sliding import SDPA_FLEX_SLIDING
+from halo.models.attention.selection import FLASH_MAX_HEAD_DIM, effective_attn_implementation
 from halo.models.introspection.config_access import text_config
 from halo.trainers.preference import smpo as smpo_module
 from halo.trainers.preference.moved_pairs import plan_pairs
 from halo.trainers.preference.preference_rules import find_flattening_refusal
 from halo.trainers.preference.smpo import SMPOTrainer
 from scripts.benchmarks.reference.recording import batch_digest, count_batch, layout_digest
+from tests.common.fake_cuda import efficient_attention_backward, efficient_attention_forward
+from tests.common.flex_sliding import flex_sliding_kernels_on_cpu
 from tests.common.gloo import run_gloo_ranks
 from tests.common.packed_flash_varlen import flash_here
 from tests.common.tiny_models import (
     TINY_DENSE_ATTENTION_FAMILIES,
     TINY_DENSE_FAMILIES,
+    TINY_GEMMA4_TEXT_FLEX_FAMILY,
     TINY_MINISTRAL3_VLM_FAMILY,
     TINY_MOE_FAMILIES,
     TINY_SLIDING_DENSE_FAMILIES,
@@ -473,14 +478,6 @@ def test_an_unverified_run_stays_padded(change, reason):
     assert refusal is None if reason is None else reason in refusal
 
 
-def test_a_family_without_tree_attention_flattens_and_repeats_the_prompt(tmp_path, caplog):
-    model = tiny_family_model(TINY_MOE_FAMILIES["gemma4_text"])
-    with caplog.at_level(logging.INFO, logger="halo.trainers.preference.pair_rows"):
-        trainer = _trainer(model, tmp_path)
-    assert (trainer._flattens_rows, trainer._shares_prompts) == (True, False)
-    assert "prompt with both answers: tree packing is not available" in caplog.text
-
-
 def test_rank_zero_logs_the_choice(tmp_path, caplog):
     model = _gpt_oss("neutralized")
     with caplog.at_level(logging.INFO, logger="halo.trainers.preference.pair_rows"):
@@ -488,6 +485,97 @@ def test_rank_zero_logs_the_choice(tmp_path, caplog):
         _trainer(model, tmp_path, "eager")
     assert "flattens each batch" in caplog.text and "each pair's prompt once" in caplog.text
     assert "forwards padded batches: padding_free requires" in caplog.text
+
+
+def _gemma4(head_dims: str):
+    """Gemma 4's sliding heads as wide as FlexAttention runs, its global heads either as narrow or as the release's,
+    past FlashAttention's widest; a window under the rows' lengths."""
+    torch.manual_seed(1234)
+    overrides = {"vocab_size": VOCAB, "sliding_window": WINDOW, "initializer_range": 0.1}
+    if head_dims == "wide_global":
+        overrides |= {"head_dim": 32, "global_head_dim": 2 * FLASH_MAX_HEAD_DIM}
+    return tiny_family_model(TINY_GEMMA4_TEXT_FLEX_FAMILY, overrides=overrides)
+
+
+@pytest.mark.parametrize("head_dims", ["narrow", "wide_global"])
+def test_gemma4_on_flex_sliding_trains_the_padded_step_without_padding(tmp_path, head_dims):
+    """The flattened row runs every layer on the flex-sliding kernels, the padded rows (one tile or less) on SDPA."""
+    model = _gemma4(head_dims)
+    with flex_sliding_kernels_on_cpu() as calls:
+        flat = _trainer(model, tmp_path, SDPA_FLEX_SLIDING, padding_free=True)
+        padded = _trainer(model, tmp_path, SDPA_FLEX_SLIDING, padding_free=False)
+        assert flat._flattens_rows and not padded._flattens_rows
+        layout = SimpleNamespace(cp_size=1, pp_size=1, tp_size=1)
+        args = SimpleNamespace(torch_compile=False, neftune_noise_alpha=None, max_length=MAX_LENGTH)
+        refusal = find_flattening_refusal(flat.model, args, layout, is_vlm=False, data_collator=None)
+        assert "varlen attention kernel" in refusal, "premise: a trainer not verified on flex-sliding stays padded"
+        on_padded = _step(padded)
+        assert not calls
+        on_flat = _step(flat)
+    on_eager = _step(_trainer(model, tmp_path, "eager", padding_free=False))
+    layers = model.config.layer_types
+    flex = len(layers) if head_dims == "narrow" else layers.count("sliding_attention")
+    assert len(calls) == flex, "premise: the flex layers of the flattened row ran FlexAttention"
+    _assert_same_step(on_flat, on_padded)
+    _assert_same_step(on_flat, on_eager)
+    _assert_same_step(on_padded, on_eager)
+
+
+@contextmanager
+def _varlen_kernel_on_cpu(budget: int) -> Iterator[list[int]]:
+    """The mem-efficient kernel's stand-in under a matmul budget of ``budget`` bytes; yields each call's mask type."""
+    mask_types: list[int] = []
+
+    def forward(*args, **kwargs):
+        mask_types.append(args[9])
+        return efficient_attention_forward(*args, **kwargs)
+
+    with (
+        mock.patch.object(sdpa_flex_sliding, "MATMUL_GLOBAL_BUDGET_BYTES", budget),
+        mock.patch.object(torch.ops.aten, "_efficient_attention_forward", forward),
+        mock.patch.object(torch.ops.aten, "_efficient_attention_backward", efficient_attention_backward),
+    ):
+        yield mask_types
+
+
+@pytest.mark.parametrize(
+    ("head_dims", "budget"),
+    [("narrow", None), ("wide_global", None), ("wide_global", 0)],
+    ids=["narrow", "wide_global_matmul", "wide_global_varlen"],
+)
+def test_gemma4_on_flex_sliding_shares_prompts_and_trains_the_padded_step(tmp_path, head_dims, budget):
+    """Each prompt forwarded once: the sliding layers on FlexAttention over each answer's gathered path, the wide
+    global layers on matmul attention under its bounds or, past the budget, the mem-efficient kernel per answer."""
+    model = _gemma4(head_dims)
+    budget = sdpa_flex_sliding.MATMUL_GLOBAL_BUDGET_BYTES if budget is None else budget
+    with flex_sliding_kernels_on_cpu() as calls, _varlen_kernel_on_cpu(budget) as mask_types:
+        shared = _trainer(model, tmp_path, SDPA_FLEX_SLIDING)
+        flat = _trainer(model, tmp_path, SDPA_FLEX_SLIDING, padding_free=True)
+        assert shared._shares_prompts and flat._flattens_rows and not flat._shares_prompts
+        on_shared = _step(shared)
+        shared_calls, shared_types = len(calls), list(mask_types)
+        on_flat = _step(flat)
+    on_padded = _step(_trainer(model, tmp_path, "eager", padding_free=False))
+    layers = model.config.layer_types
+    globals_ = layers.count("full_attention")
+    assert shared_calls == (len(layers) if head_dims == "narrow" else len(layers) - globals_)
+    varlen = head_dims == "wide_global" and budget == 0
+    # One call per global layer and step: nothing is checkpointed.
+    assert shared_types == ([2] * globals_ if varlen else []), "premise: the bottom-right kernel ran"
+    assert mask_types[len(shared_types) :] == ([1] * globals_ if varlen else [])
+    _assert_same_step(on_shared, on_flat)
+    _assert_same_step(on_shared, on_padded)
+
+
+def test_gemma4_shares_prompts_on_flex_sliding_only(tmp_path, caplog):
+    model = _gemma4("narrow")
+    with caplog.at_level(logging.INFO, logger="halo.trainers.preference.pair_rows"):
+        trainer = _trainer(model, tmp_path)
+    assert (trainer._flattens_rows, trainer._shares_prompts) == (True, False)
+    assert (
+        f"prompt with both answers: tree packing of model_type='gemma4_text' is verified on ['{SDPA_FLEX_SLIDING}']"
+        in caplog.text
+    )
 
 
 # Pair lengths (prompt, chosen, rejected) per rank, before the EOS each answer gains. Every rank holds two pairs or more.

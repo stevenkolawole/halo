@@ -73,6 +73,10 @@ the model changes. A flash softmax layer runs the stock packed path on a batch w
   well; the gathered keys grow with fan-out × prefix length, so a layer whose row gathers more than
   2^19 keys (`GATHER_KEYS_PER_CALL` in `halo/models/attention/tree_plan.py`) attends in several calls of
   whole nodes. That bounds the GQA backward, which expands key and value gradients to every query head.
+- **Gemma 4** reads trees on `sdpa_flex_sliding` alone (`TreeFamily.attn_implementations`): its 512-wide
+  global heads run no flash kernel. The gather form's keys feed FlexAttention, the per-sequence mem-efficient
+  kernel or a dense mask of each query's bounds ([Flash Attention → Sliding-window and wide-head layers on
+  SDPA](flash-attention.md#sliding-window-and-wide-head-layers-on-sdpa)).
 - **GatedDeltaNet and KDA layers** (Qwen3.5/3.6, GLM-5 Next): the causal convolution runs each node
   behind the last `linear_conv_kernel_dim - 1` tokens of its path, and the delta-rule recurrence runs
   one tree depth at a time, each node starting from its parent's final state. Each scan input is

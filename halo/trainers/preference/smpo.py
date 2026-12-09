@@ -435,6 +435,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
                 allow_cross_document_linear_attention=args.allow_cross_document_linear_attention,
                 keeps_packed_rows=False,
                 varlen_rows=True,
+                flex_document_rows=True,
             )
         self._segment_markers = flat_row_markers(model.config)
         return model
@@ -445,7 +446,12 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         if args.padding_free is not None:
             return args.padding_free
         refusal = find_flattening_refusal(
-            model, args, self.parallelism_config, is_vlm=self.is_vlm, data_collator=data_collator
+            model,
+            args,
+            self.parallelism_config,
+            is_vlm=self.is_vlm,
+            data_collator=data_collator,
+            allow_flex_document_rows=True,
         )
         log_flattening("SMPO", refusal)
         return refusal is None

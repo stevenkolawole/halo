@@ -42,10 +42,12 @@ def find_flattening_refusal(
     is_vlm: bool,
     data_collator,
     allow_gated_delta_net: bool = False,
+    allow_flex_document_rows: bool = False,
 ) -> str | None:
     """Why a run with ``padding_free`` unset keeps its padded batches. Reads config and module types only, so every rank
     reaches the same verdict. ``allow_gated_delta_net`` admits the GatedDeltaNet hybrids where the segment-aware kernels
-    are installed, on a dense attention kernel too: only their few softmax layers pay for its mask."""
+    are installed, on a dense attention kernel too: only their few softmax layers pay for its mask.
+    ``allow_flex_document_rows`` admits ``sdpa_flex_sliding``, for a trainer whose flattened step is verified on it."""
     config = model.config
     is_hybrid = allow_gated_delta_net and has_gated_delta_net_layers(config)
     if is_vlm:
@@ -77,6 +79,7 @@ def find_flattening_refusal(
             allow_cross_document_linear_attention=False,
             keeps_packed_rows=False,
             varlen_rows=True,
+            flex_document_rows=allow_flex_document_rows,
         )
     except ValueError as exc:
         return str(exc)

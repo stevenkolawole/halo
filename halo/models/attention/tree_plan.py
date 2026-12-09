@@ -1,5 +1,6 @@
-"""The tree-attention plan of a tree-packed row: its nodes, recovered from two per-token layout columns, and the index
-tensors giving every token its own root-to-leaf path. Nodes are depth-first, so ancestors precede a node."""
+"""The tree-attention plan of a tree-packed row: its nodes, recovered from two per-token layout columns, the index
+tensors giving every token its own root-to-leaf path, and the gather that reads them. Nodes are depth-first, so ancestors
+precede a node."""
 
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -17,6 +18,27 @@ FULL_ATTENTION_FORMS = get_args(FullAttentionForm)
 # The gather form repeats a prefix once per node below it, so a wide tree gathers fan-out x prefix keys, and a GQA
 # backward expands its key and value gradients to every query head.
 GATHER_KEYS_PER_CALL = 1 << 19
+
+
+class GatherTokens(torch.autograd.Function):
+    """``index_select`` whose backward sums a token's copies in fp32. Accumulated in bf16 by the stock backward, a
+    shared token's gradient is percents off at a fan-out of fifteen."""
+
+    @staticmethod
+    def forward(ctx, states, index, dim):
+        ctx.save_for_backward(index)
+        ctx.dim, ctx.shape, ctx.dtype = dim, states.shape, states.dtype
+        return states.index_select(dim, index)
+
+    @staticmethod
+    def backward(ctx, grad):
+        (index,) = ctx.saved_tensors
+        summed = torch.zeros(ctx.shape, dtype=torch.float32, device=grad.device)
+        # A call's worth at a time, as the gathered gradient can be many times the row.
+        for start in range(0, index.numel(), GATHER_KEYS_PER_CALL):
+            piece = index[start : start + GATHER_KEYS_PER_CALL]
+            summed.index_add_(ctx.dim, piece, grad.narrow(ctx.dim, start, piece.numel()).float())
+        return summed.to(ctx.dtype), None, None
 
 
 def resolve_node_depths(parents: Iterable[int]) -> list[int]:

@@ -1,7 +1,8 @@
 #!/usr/bin/env python
 """The flex-sliding attention on every masked causal layer: Step-3.7's full layers on FlexAttention, and Gemma 4's
-head_dim-512 global layers past the matmul budget on the per-document kernel. Outputs stay within SDPA's error against
-fp64, documents stay bitwise isolated, and nothing compiles after the warm-up.
+head_dim-512 global layers past the matmul budget on the per-document kernel, on rows of documents and on tree rows
+that share each pair's prompt. Outputs stay within SDPA's error against fp64, documents stay bitwise isolated, and
+nothing compiles after the warm-up.
 """
 
 from unittest.mock import patch
@@ -11,9 +12,17 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.attention.flex_attention import flex_attention
 from transformers import Gemma4ForCausalLM, Gemma4TextConfig, Step3p7Config, Step3p7ForConditionalGeneration
 
+from halo.data.collators.smpo import share_pair_prompts
 from halo.models.attention import sdpa_flex_sliding
 from halo.models.attention.backend_setup import patch_sdpa_for_wide_heads
-from halo.models.attention.sdpa_flex_sliding import register_flex_sliding_attention, warm_flex_sliding_kernels
+from halo.models.attention.sdpa_flex_sliding import (
+    register_flex_sliding_attention,
+    tree_key_bounds,
+    warm_flex_sliding_kernels,
+    warm_flex_tree_kernels,
+)
+from halo.models.attention.tree import install_tree_attention
+from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from tests.common.attention_stubs import causal_attention
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.models import TINY_GEMMA4_WIDE_HEAD_CONFIG, TINY_STEP3P7_CONFIG, TINY_STEP3P7_VISION_CONFIG
@@ -397,6 +406,117 @@ def test_gemma4_global_documents_are_isolated_bitwise():
     assert torch.equal(moved[1], out[1]), "the other row moved"
 
 
+# (prompt, chosen, rejected) per pair, as SMPO's shared row holds them: a prompt longer than the window, one shorter,
+# and one of a single token.
+TREE_PAIRS = [(1500, 900, 1300), (300, 700, 200), (1, 500, 600)]
+
+
+def _shared_row(pairs: list[tuple[int, int, int]], window: int | None) -> tuple[torch.Tensor, dict]:
+    """``position_ids`` and plan of SMPO's shared row of these pairs (``share_pair_prompts``)."""
+    rows = [[prompt, prompt + chosen, prompt + rejected] for prompt, chosen, rejected in pairs]
+    width = max(max(row) for row in rows)
+    tokens, plan = share_pair_prompts(rows, width, sliding_window=window)
+    return (tokens % width)[None].cuda(), _on_cuda(plan)
+
+
+def _on_cuda(plan):
+    if isinstance(plan, dict):
+        return {name: _on_cuda(part) for name, part in plan.items()}
+    return plan.cuda() if torch.is_tensor(plan) else plan
+
+
+def _tree_reference(q, k, v, plan: dict, window: int | None, scale: float) -> torch.Tensor:
+    """Fp64 math SDPA over the keys gathered for each path, under the dense mask of their bounds."""
+    part = plan["sliding" if window else "full"]
+    first, last = tree_key_bounds(plan, part, window, q.shape[2])
+    keys = torch.arange(len(part["k_index"]), device="cuda")
+    mask = (keys[None] >= first[:, None]) & (keys[None] <= last[:, None])
+    group = q.shape[1] // k.shape[1]
+    k, v = (t.index_select(2, part["k_index"]).repeat_interleave(group, 1) for t in (k, v))
+    with sdpa_kernel([SDPBackend.MATH]):
+        out = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=scale)
+    return out.transpose(1, 2), mask
+
+
+def test_gemma4_tree_calls_match_fp64_no_worse_than_sdpa():
+    """A shared-prompt row's sliding call (head_dim 256, window 1,024) on FlexAttention and its global call (head_dim
+    512, past the budget) on the bottom-right per-sequence kernel, each within 1.5x mem-efficient SDPA's error against
+    fp64 under the same gathered keys."""
+    patch_sdpa_for_wide_heads()
+    for dim, window, group in ((256, 1024, 2), (512, None, 8)):
+        _, plan = _shared_row(TREE_PAIRS, window)
+        seq = int(plan["cu_seqlens_q"][-1])
+        generator = torch.Generator(device="cuda").manual_seed(dim)
+        q = _rms_normed(1, group, seq, dim, generator=generator).requires_grad_()
+        k = _rms_normed(1, 1, seq, dim, generator=generator).requires_grad_()
+        v = _rms_normed(1, 1, seq, dim, generator=generator).requires_grad_()
+        grad = torch.randn(1, seq, group, dim, device="cuda", generator=generator).bfloat16()
+        q64, k64, v64 = (t.detach().double().requires_grad_() for t in (q, k, v))
+        expected, mask = _tree_reference(q64, k64, v64, plan, window, 1.0)
+        expected.backward(grad.double())
+        expected_grads = (q64.grad, k64.grad, v64.grad)
+
+        flex_calls, varlen_calls = [], []
+        module = causal_attention(group, 1, dim, 1.0, sliding_window=window)
+        with (
+            patch.object(sdpa_flex_sliding, "MATMUL_GLOBAL_BUDGET_BYTES", 0),
+            patch.object(sdpa_flex_sliding, "_compiled_flex", _counting(flex_attention, flex_calls)),
+            patch.object(
+                sdpa_flex_sliding._VarlenCausalAttention,
+                "apply",
+                _counting(sdpa_flex_sliding._VarlenCausalAttention.apply, varlen_calls),
+            ),
+        ):
+            out, _ = sdpa_flex_sliding.flex_sliding_attention(
+                module, q, k, v, None, scaling=1.0, sliding_window=window, **{TREE_ATTENTION_KEY: plan}
+            )
+        assert (len(flex_calls), len(varlen_calls)) == ((1, 0) if window else (0, 1)), "the kernel under test ran"
+        out.backward(grad)
+        got = _errors(out, (q.grad, k.grad, v.grad), expected, expected_grads)
+
+        part = plan["sliding" if window else "full"]
+        q2, k2, v2 = (t.detach().clone().requires_grad_() for t in (q, k, v))
+        with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION]):
+            ref = torch.nn.functional.scaled_dot_product_attention(
+                q2,
+                k2.index_select(2, part["k_index"]).expand(-1, group, -1, -1),
+                v2.index_select(2, part["k_index"]).expand(-1, group, -1, -1),
+                attn_mask=mask,
+                scale=1.0,
+            ).transpose(1, 2)
+        ref.backward(grad)
+        sdpa = _errors(ref, (q2.grad, k2.grad, v2.grad), expected, expected_grads)
+        for label, error, floor in zip(("output", "dq", "dk", "dv"), got, sdpa, strict=True):
+            assert error <= 1.5 * floor + 1e-4, f"head_dim {dim} {label}: {error:.2e} against SDPA's {floor:.2e}"
+
+
+def test_a_warmed_gemma4_runs_shared_prompt_rows_without_compiling():
+    """After both warm-ups, tree rows forward and backward and forward-only leave the warm-up's graphs the only ones."""
+    patch_sdpa_for_wide_heads()
+    name = register_flex_sliding_attention()
+    torch.manual_seed(0)
+    model = _gemma4(name).to(torch.bfloat16)
+    install_tree_attention(model, "gather")
+    torch._dynamo.reset()
+    counters = torch._dynamo.utils.counters
+    counters.clear()
+    warm_flex_sliding_kernels(model, dtype=torch.bfloat16)
+    warm_flex_tree_kernels(model, dtype=torch.bfloat16)
+    warmed = counters["stats"]["unique_graphs"]
+    window = model.config.sliding_window
+    with patch.object(torch._dynamo.config, "error_on_recompile", True):
+        for pairs in ([(200, 150, 90)], [(40, 300, 129), (1, 60, 70)], [(700, 5, 400)]):
+            position_ids, plan = _shared_row(pairs, window)
+            ids = torch.randint(3, GEMMA4_VOCAB, position_ids.shape, device="cuda")
+            batch = {"input_ids": ids, "position_ids": position_ids, TREE_ATTENTION_KEY: plan}
+            model.zero_grad(set_to_none=True)
+            model(**batch, use_cache=False).logits.float().pow(2).mean().backward()
+            with torch.no_grad():
+                model(**batch, use_cache=False)
+    graphs = counters["stats"]["unique_graphs"]
+    assert graphs == warmed >= 2 * len(sdpa_flex_sliding.flex_attention_calls(model)), f"{graphs} after {warmed}"
+
+
 @gpu_test_main(exact_world_size=1, prefix="flex_masked_layers")
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -450,6 +570,14 @@ def run(ctx) -> dict:
     )
     record_check(
         checks, "gemma4_global_documents_are_isolated_bitwise", test_gemma4_global_documents_are_isolated_bitwise
+    )
+    record_check(
+        checks, "gemma4_tree_calls_match_fp64_no_worse_than_sdpa", test_gemma4_tree_calls_match_fp64_no_worse_than_sdpa
+    )
+    record_check(
+        checks,
+        "a_warmed_gemma4_runs_shared_prompt_rows_without_compiling",
+        test_a_warmed_gemma4_runs_shared_prompt_rows_without_compiling,
     )
     return {"checks": checks}
 

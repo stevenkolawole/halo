@@ -4,6 +4,7 @@ FlashAttention's varlen kernel."""
 import logging
 
 from halo.data.turn_markers import reject_unusable_response_marker
+from halo.models.attention.sdpa_flex_sliding import SDPA_FLEX_SLIDING
 from halo.models.attention.selection import (
     VARLEN_ATTN_IMPLEMENTATIONS,
     declares_flash_attention,
@@ -75,11 +76,21 @@ def has_dense_kernel_row_refusal(model_config, *, padding_free: bool, packing: b
     return model_config is not None and (padding_free or (packing and has_dense_packing_leak(model_config)))
 
 
-def reject_dense_attention_rows(model_config, attn_impl: str | None, *, padding_free: bool, packing: bool) -> None:
+def reject_dense_attention_rows(
+    model_config, attn_impl: str | None, *, padding_free: bool, packing: bool, flex_document_rows: bool = False
+) -> None:
     """Refuse the multi-document rows a dense ``attn_impl`` cannot serve; it is the loaded model's backend, or the one
-    a script resolves before the load."""
+    a script resolves before the load. ``flex_document_rows`` admits padding-free rows on ``sdpa_flex_sliding``, whose
+    kernels read the documents off the position-built mask, for a caller verified on them."""
     if is_flash_attn_implementation(attn_impl) or not has_dense_kernel_row_refusal(
         model_config, padding_free=padding_free, packing=packing
+    ):
+        return
+    if (
+        flex_document_rows
+        and padding_free
+        and attn_impl == SDPA_FLEX_SLIDING
+        and not has_dense_packing_leak(model_config)
     ):
         return
     if padding_free:
@@ -175,15 +186,18 @@ def reject_multi_document_rows(
     allow_cross_document_linear_attention: bool,
     keeps_packed_rows: bool,
     varlen_rows: bool,
+    flex_document_rows: bool = False,
 ) -> None:
     """Refuse the rows ``model_config`` cannot keep apart or no kernel can serve: compressed-KV layers, a dense
-    ``attn_impl``, GatedDeltaNet layers without segment-aware kernels, or linear attention no segment marker reaches
-    unless ``allow_cross_document_linear_attention``; a packed row a pipeline stage keeps; and FA4 on rows reaching its
-    varlen call."""
+    ``attn_impl`` (``flex_document_rows`` as in :func:`reject_dense_attention_rows`), GatedDeltaNet layers without
+    segment-aware kernels, or linear attention no segment marker reaches unless ``allow_cross_document_linear_attention``;
+    a packed row a pipeline stage keeps; and FA4 on rows reaching its varlen call."""
     padding_free, packing = mode == "padding_free", mode == "packing"
     if mode is not None:
         reject_compressed_kv_rows(model_config, mode)
-    reject_dense_attention_rows(model_config, attn_impl, padding_free=padding_free, packing=packing)
+    reject_dense_attention_rows(
+        model_config, attn_impl, padding_free=padding_free, packing=packing, flex_document_rows=flex_document_rows
+    )
     reject_fa4_varlen_training(model_config, varlen_rows=varlen_rows, attn_impl=attn_impl)
     if mode is None:
         return

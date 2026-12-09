@@ -99,7 +99,7 @@ End to end, Gemma 4 26B-A4B full SFT at EP2 on 2× B300 without gradient checkpo
 
 The KV-repeat override is not what makes the global layers legal, since transformers 5.24 disables GQA above head_dim 256 itself. It stays because the patch pins mem-efficient as the *only* enabled backend process-wide, where native `enable_gqa` for the 256-dim sliding layers is unverified; the manual repeat is the one measured path. See [Flash Attention](../optimization/flash-attention.md#model-specific-handling).
 
-Gemma 4 never reaches a varlen kernel, so `select_data_collator` rejects `padding_free` for it. The gate is the resolved `_attn_implementation`, and only `flash_attention_2/_3/_4` qualify. `packing: true` (what the example config uses) still isolates documents through per-document `position_ids`, at the cost of a dense mask over the flattened batch (side up to `per_device_train_batch_size * max_length`) instead of `cu_seqlens` ([Collators](../data/collators.md)).
+Gemma 4 never reaches a varlen kernel, so `select_data_collator` rejects `padding_free` for it. SMPO is the exception: on `sdpa_flex_sliding` it flattens its pairs ([SMPO → Flattened batches](../training-methods/preference/smpo.md#flattened-batches)). The gate is the resolved `_attn_implementation`, and only `flash_attention_2/_3/_4` qualify. `packing: true` (what the example config uses) still isolates documents through per-document `position_ids`, at the cost of a dense mask over the flattened batch (side up to `per_device_train_batch_size * max_length`) instead of `cu_seqlens` ([Collators](../data/collators.md)).
 
 ## Training chat template
 

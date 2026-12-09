@@ -10,13 +10,12 @@ from transformers import modeling_flash_attention_utils as flash_utils
 from halo.data.tree_layout import DEPTH_COLUMN, POSITION_COLUMN
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.models import segment_markers
-from halo.models.attention import tree as tree_attention
 from halo.models.attention import tree_plan
+from halo.models.attention.sdpa_flex_sliding import SDPA_FLEX_SLIDING, tree_key_bounds
 from halo.models.attention.tree import (
     TREE_FAMILIES,
     TreeAttentionRegistry,
     TreeFamily,
-    _GatherTokens,
     _L2Norm,
     _MergeAncestors,
     _on_device,
@@ -25,11 +24,18 @@ from halo.models.attention.tree import (
     resolve_tree_full_form,
     resolve_tree_plan_options,
 )
-from halo.models.attention.tree_plan import TREE_ATTENTION_KEY, build_node_table, build_tree_attention_plan
+from halo.models.attention.tree_plan import (
+    TREE_ATTENTION_KEY,
+    GatherTokens,
+    build_node_table,
+    build_tree_attention_plan,
+)
 from halo.models.introspection.config_access import text_config
+from tests.common.flex_sliding import flex_sliding_kernels_on_cpu
 from tests.common.tiny_models import (
     TINY_DENSE_ATTENTION_FAMILIES,
     TINY_DENSE_FAMILY,
+    TINY_GEMMA4_TEXT_FLEX_FAMILY,
     TINY_MINISTRAL3_VLM_FAMILY,
     TINY_MOE_FAMILIES,
     TINY_MUSE_GLIMMER_FAMILY,
@@ -72,6 +78,10 @@ FAMILIES = {
     "qwen3_5_text": (TINY_QWEN35_DENSE_FAMILY, {"num_hidden_layers": 4}),
     "qwen3_5_moe_text": (TINY_MOE_FAMILIES["qwen3_5_moe_text"], {"num_hidden_layers": 4}),
 }
+# Gemma 4's global heads are past every flash kernel, so its trees run on flex-sliding alone; sliding heads as wide as
+# FlexAttention takes.
+FLEX = (SDPA_FLEX_SLIDING,)
+FLEX_FAMILIES = {"gemma4_text": (TINY_GEMMA4_TEXT_FLEX_FAMILY, {"sliding_window": WINDOW, "vocab_size": VOCAB})}
 # Every family under the split form with a reentrant checkpoint and the gather form with a non-reentrant one, and the
 # gather form's no-grad first pass of a reentrant checkpoint once.
 CHECKPOINTED_CELLS = [
@@ -85,8 +95,10 @@ CHECKPOINTED_CELLS = [
 
 
 def test_every_admitted_family_is_swept():
-    """The key-selecting families are swept by test_tree_sparse_attention.py."""
-    assert set(FAMILIES) == {name for name, family in TREE_FAMILIES.items() if family.sparse is None}
+    """The key-selecting families are swept by test_tree_sparse_attention.py, the flex-sliding ones below."""
+    attention = {name: family for name, family in TREE_FAMILIES.items() if family.sparse is None}
+    assert set(FAMILIES) == {name for name, family in attention.items() if family.attn_implementations != FLEX}
+    assert set(FLEX_FAMILIES) == {name for name, family in attention.items() if family.attn_implementations == FLEX}
 
 
 def _paths() -> tuple[list[list[int]], list[list[int]]]:
@@ -303,8 +315,7 @@ def test_a_gather_over_the_call_budget_gives_the_one_call_logits_and_gradients(m
     budget = max(call["keys"] for call in calls) // 3
     longest_node = int(_plan(model, columns, "gather")[TREE_ATTENTION_KEY][part]["max_seqlen_k"])
     assert longest_node <= budget, "the tree must leave room for whole nodes under the budget"
-    for module in (tree_plan, tree_attention):
-        monkeypatch.setattr(module, "GATHER_KEYS_PER_CALL", budget)
+    monkeypatch.setattr(tree_plan, "GATHER_KEYS_PER_CALL", budget)
     chunked_logits, chunked_grads = run()
 
     assert len(calls) > one_calls and all(call["keys"] <= budget for call in calls)
@@ -538,7 +549,7 @@ def test_a_one_level_plan_hands_every_layer_the_same_bounds_objects():
 def test_the_key_gather_sums_a_shared_tokens_gradient_in_fp32():
     states = torch.randn(1, 2, 6, 4).to(torch.bfloat16).requires_grad_(True)
     index = torch.tensor([0, 1, 2, 0, 1, 3, 0, 1, 4, 5])
-    gathered = _GatherTokens.apply(states, index, 2)
+    gathered = GatherTokens.apply(states, index, 2)
     assert torch.equal(gathered, states.index_select(2, index))
     upstream = torch.randn(gathered.shape).to(torch.bfloat16)
     gathered.backward(upstream)
@@ -610,6 +621,47 @@ def test_attention_layers_from_another_module_are_refused(monkeypatch):
     with pytest.raises(ValueError, match="attention layers come from .*transformers_modules.remote"):
         install_tree_attention(model, "split")
     assert module.ALL_ATTENTION_FUNCTIONS is registry
+
+
+@pytest.mark.parametrize("window", [None, WINDOW])
+def test_the_flex_key_bounds_are_each_querys_path(tree, window):
+    """Mapped back through the gather, each query's bounds keep exactly the keys of the dense tree masks."""
+    _, _, columns = tree
+    table = build_node_table(columns[POSITION_COLUMN], columns[DEPTH_COLUMN])
+    plan = build_tree_attention_plan(table, sliding_window=window, full_form="gather")
+    part = plan["full" if window is None else "sliding"]
+    tokens = len(columns["input_ids"])
+    first, last = tree_key_bounds(plan, part, window, tokens)
+    gathered = torch.arange(len(part["k_index"]))
+    kept = (gathered[None] >= first[:, None]) & (gathered[None] <= last[:, None])
+    copies = torch.zeros(tokens, tokens, dtype=torch.int64).index_add_(1, part["k_index"], kept.long())
+    assert copies.max() == 1, "premise: no query keeps a key twice"
+    on_row = copies > 0
+    full, sliding = tree_attention_masks(columns[POSITION_COLUMN], columns[DEPTH_COLUMN], window)
+    assert torch.equal(on_row, full if window is None else sliding)
+
+
+def test_gemma4_trees_on_flex_sliding_reproduce_every_example_alone(tree, monkeypatch):
+    """A row this short takes no FlexAttention call: the bounds' dense mask serves it."""
+    _, _, columns = tree
+    torch.manual_seed(0)
+    family, overrides = FLEX_FAMILIES["gemma4_text"]
+    model = tiny_family_model(family, overrides=overrides).eval()
+    module = TREE_FAMILIES["gemma4_text"].module
+    monkeypatch.setattr(module, "ALL_ATTENTION_FUNCTIONS", module.ALL_ATTENTION_FUNCTIONS)
+    with torch.no_grad():
+        alone = [
+            (rows, model(input_ids=columns["input_ids"][rows][None], use_cache=False).logits[0])
+            for rows in example_rows(build_node_table(columns[POSITION_COLUMN], columns[DEPTH_COLUMN]))
+        ]
+        monkeypatch.setattr(model.config, "_attn_implementation", SDPA_FLEX_SLIDING)
+        with flex_sliding_kernels_on_cpu() as calls:
+            install_tree_attention(model, "gather")
+            logits = _tree_forward(model, columns, **_plan(model, columns, "gather"))
+            plain = _tree_forward(model, columns)
+    assert not calls
+    assert _worst_gap(logits, alone) < 5e-5
+    assert _worst_gap(plain, alone) > 1e-2
 
 
 if __name__ == "__main__":

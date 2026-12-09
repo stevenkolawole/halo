@@ -13,6 +13,7 @@ from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.integrations.flash_attention import get_target_dtype
 from transformers.models.cohere2 import modeling_cohere2
 from transformers.models.cohere2_moe import modeling_cohere2_moe
+from transformers.models.gemma4 import modeling_gemma4
 from transformers.models.glm4_moe_lite import modeling_glm4_moe_lite
 from transformers.models.glm5_next import modeling_glm5_next
 from transformers.models.gpt_oss import modeling_gpt_oss
@@ -35,15 +36,16 @@ from halo.models.attention.backend_setup import WARMUP_MIN_SEQ_LEN, warm_fa4_ker
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
 from halo.models.attention.layout import resolve_head_dim, resolve_num_key_value_heads
 from halo.models.attention.packed_position_ids import FlashInterfaceViewBase
+from halo.models.attention.sdpa_flex_sliding import SDPA_FLEX_SLIDING, warm_flex_tree_kernels
 from halo.models.attention.selection import (
     FA4_DEDICATED_HEAD_DIM,
     effective_attn_implementation,
     uses_fa4_dedicated_head_dim,
 )
 from halo.models.attention.tree_plan import (
-    GATHER_KEYS_PER_CALL,
     TREE_ATTENTION_KEY,
     FullAttentionForm,
+    GatherTokens,
     NodeTable,
     build_tree_attention_plan,
 )
@@ -87,11 +89,13 @@ class _StatefulMixer:
 
 @dataclass(frozen=True)
 class TreeFamily:
-    """``sparse`` is the class of key-selecting softmax layers, which read the plan in their own forward."""
+    """``sparse`` is the class of key-selecting softmax layers, which read the plan in their own forward.
+    ``attn_implementations`` are the backends whose reading of the plan is verified for the family."""
 
     module: ModuleType
     stateful: _StatefulMixer | None = None
     sparse: type | None = None
+    attn_implementations: tuple[str, ...] = TREE_ATTN_IMPLEMENTATIONS
 
 
 _GATED_DELTA_NET = _StatefulMixer(
@@ -113,6 +117,8 @@ _KIMI_DELTA_ATTENTION = _StatefulMixer(
 TREE_FAMILIES = {
     "cohere2": TreeFamily(modeling_cohere2),
     "cohere2_moe": TreeFamily(modeling_cohere2_moe),
+    # Its 512-wide global heads run no flash kernel.
+    "gemma4_text": TreeFamily(modeling_gemma4, attn_implementations=(SDPA_FLEX_SLIDING,)),
     "glm4_moe_lite": TreeFamily(modeling_glm4_moe_lite),
     "glm5_next_text": TreeFamily(
         modeling_glm5_next, _KIMI_DELTA_ATTENTION, sparse=modeling_glm5_next.Glm5NextTextAttention
@@ -133,27 +139,6 @@ TREE_FAMILIES = {
     "qwen3_5_text": TreeFamily(modeling_qwen3_5, _GATED_DELTA_NET),
     "qwen3_5_moe_text": TreeFamily(modeling_qwen3_5_moe, _GATED_DELTA_NET),
 }
-
-
-class _GatherTokens(torch.autograd.Function):
-    """``index_select`` whose backward sums a token's copies in fp32. Accumulated in bf16 by the stock backward, a
-    shared token's gradient is percents off at a fan-out of fifteen."""
-
-    @staticmethod
-    def forward(ctx, states, index, dim):
-        ctx.save_for_backward(index)
-        ctx.dim, ctx.shape, ctx.dtype = dim, states.shape, states.dtype
-        return states.index_select(dim, index)
-
-    @staticmethod
-    def backward(ctx, grad):
-        (index,) = ctx.saved_tensors
-        summed = torch.zeros(ctx.shape, dtype=torch.float32, device=grad.device)
-        # A call's worth at a time, as the gathered gradient can be many times the row.
-        for start in range(0, index.numel(), GATHER_KEYS_PER_CALL):
-            piece = index[start : start + GATHER_KEYS_PER_CALL]
-            summed.index_add_(ctx.dim, piece, grad.narrow(ctx.dim, start, piece.numel()).float())
-        return summed.to(ctx.dtype), None, None
 
 
 class _PermuteTokens(torch.autograd.Function):
@@ -219,7 +204,7 @@ class _MergeAncestors(torch.autograd.Function):
 def _gather_form(interface, module, query, key, value, plan, part, **kwargs):
     """Keys are gathered once, so a token shared across calls still sums its gradient in fp32; a part with ``chunks``
     then attends one run of whole nodes per call."""
-    key, value = (_GatherTokens.apply(states, part["k_index"], 2) for states in (key, value))
+    key, value = (GatherTokens.apply(states, part["k_index"], 2) for states in (key, value))
     if "chunks" not in part:
         return interface(
             module,
@@ -279,8 +264,8 @@ def _split_form(module, query, key, value, plan, *, dropout=0.0, scaling=None, s
     index = part["q_index"]
     out_anc, lse_anc = varlen(
         q.index_select(0, index),
-        _GatherTokens.apply(k, part["k_index"], 0),
-        _GatherTokens.apply(v, part["k_index"], 0),
+        GatherTokens.apply(k, part["k_index"], 0),
+        GatherTokens.apply(v, part["k_index"], 0),
         cu_seqlens_q=part["cu_seqlens_q"],
         cu_seqlens_k=part["cu_seqlens_k"],
         return_lse=True,
@@ -297,7 +282,8 @@ def _split_form(module, query, key, value, plan, *, dropout=0.0, scaling=None, s
 
 
 class TreeAttentionRegistry(FlashInterfaceViewBase):
-    """A plan without attention parts describes plain documents, which the stock interface isolates by itself."""
+    """A plan without attention parts describes plain documents, which the stock interface isolates by itself.
+    ``sdpa_flex_sliding`` reads the plan itself."""
 
     def wrap_flash_interface(self, fn):
         @functools.wraps(fn)
@@ -329,7 +315,7 @@ def _tree_conv(conv):
             return conv(hidden_states, *args, **kwargs)
         part = plan["conv"]
         # The CUDA kernel reads seq_idx from channel-last memory only, hence the [B, T, C] view.
-        behind = _GatherTokens.apply(hidden_states.transpose(1, 2), part["index"], 1).transpose(1, 2)
+        behind = GatherTokens.apply(hidden_states.transpose(1, 2), part["index"], 1).transpose(1, 2)
         out = conv(behind, *args, **{**kwargs, "seq_idx": part["seq_idx"]})
         return out.transpose(1, 2).index_select(1, part["own"]).transpose(1, 2)
 
@@ -443,9 +429,10 @@ def reject_unsupported_tree_attention(
     forward would skip or misread: training-time dropout, an adapter on the folded projection, a quantized one."""
     family = _require_tree_family(model_config)
     if family.sparse is None:
-        if attn_implementation not in TREE_ATTN_IMPLEMENTATIONS:
+        if attn_implementation not in family.attn_implementations:
             raise ValueError(
-                f"tree packing is verified on {list(TREE_ATTN_IMPLEMENTATIONS)}, but this model resolved to "
+                f"tree packing of model_type={getattr(text_config(model_config), 'model_type', None)!r} is verified "
+                f"on {list(family.attn_implementations)}, but this model resolved to "
                 f"attn_implementation={attn_implementation!r}. Set attn_implementation to one of them."
             )
         if full_form == "split" and attn_implementation != _SPLIT_FORM_IMPLEMENTATION:
@@ -552,7 +539,9 @@ def warm_tree_kernels(model, *, dtype: torch.dtype, full_form: FullAttentionForm
     """Rank-local, best-effort. Left to the first batch that holds a branch, each compile stalls that rank alone, so
     the caller runs this on every rank behind one fence."""
     try:
-        if _require_tree_family(model.config).sparse is None:
+        if effective_attn_implementation(model.config) == SDPA_FLEX_SLIDING:
+            warm_flex_tree_kernels(model, dtype=dtype)
+        elif _require_tree_family(model.config).sparse is None:
             if full_form == "split":
                 warm_split_form_kernels(model.config, dtype=dtype)
             else:

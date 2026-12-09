@@ -1,5 +1,6 @@
 """The ``sdpa_flex_sliding`` attention: masked causal layers on compiled FlexAttention, wide-head global layers on
-matmul attention or, on packed rows past its budget, mem-efficient attention per document; the rest on ``sdpa``."""
+matmul attention or, on packed rows past its budget, mem-efficient attention per document; the rest on ``sdpa``. A tree
+row's calls read the keys its plan gathers for each query's path, on the same kernels."""
 
 from __future__ import annotations
 
@@ -22,6 +23,7 @@ from halo.models.attention.selection import (
     has_attention_logit_softcap,
     has_head_dim_beyond_flash,
 )
+from halo.models.attention.tree_plan import TREE_ATTENTION_KEY, GatherTokens, build_prefix_attention_plan
 
 logger = logging.getLogger(__name__)
 
@@ -75,8 +77,12 @@ _INTERVAL_ROWS = 256
 # On the dense mask (empty for a mask SDPA serves), so every layer of a forward shares them and they are freed with it.
 _BLOCK_MASKS_ATTR = "_flex_sliding_block_masks"
 _DOCUMENTS_ATTR = "_flex_sliding_documents"
-# ``custom_mask_type`` of the mem-efficient kernel: causal from each document's first query and key.
+# On a tree plan part's key index, keyed by window, for the same reason.
+_TREE_MASKS_ATTR = "_flex_sliding_tree_masks"
+# ``custom_mask_type`` of the mem-efficient kernel: causal from each document's first query and key, or with each
+# sequence's last query aligned to its last key, as a tree row's queries follow the path keys gathered in front of them.
 _CAUSAL_FROM_TOP_LEFT = 1
+_CAUSAL_FROM_BOTTOM_RIGHT = 2
 
 # Every call has one shape family per attention signature (one padded row, a block mask, autocast off, all
 # inputs requiring grad or none), so it compiles twice, a training and a forward-only graph, both at warm-up.
@@ -310,33 +316,45 @@ def _matmul_global_attention(
 
 
 class _VarlenCausalAttention(torch.autograd.Function):
-    """The kernel SDPA runs these heads on, causal within each ``cu_seqlens`` document, over their own tiles."""
+    """The kernel SDPA runs these heads on, causal within each sequence of ``cu_seqlens_q`` / ``cu_seqlens_k`` as
+    ``mask_type`` aligns it, over their own tiles."""
 
     @staticmethod
-    def forward(ctx, query, key, value, cu_seqlens: torch.Tensor, max_len: int, scale: float) -> torch.Tensor:
+    def forward(
+        ctx,
+        query,
+        key,
+        value,
+        cu_seqlens_q: torch.Tensor,
+        cu_seqlens_k: torch.Tensor,
+        max_q: int,
+        max_k: int,
+        mask_type: int,
+        scale: float,
+    ) -> torch.Tensor:
         records_grad = any(ctx.needs_input_grad[:3])
         out, logsumexp, seed, offset, *_ = torch.ops.aten._efficient_attention_forward(
             query,
             key,
             value,
             None,
-            cu_seqlens,
-            cu_seqlens,
-            max_len,
-            max_len,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            max_q,
+            max_k,
             0.0,
-            _CAUSAL_FROM_TOP_LEFT,
+            mask_type,
             compute_log_sumexp=records_grad,
             scale=scale,
         )
         if records_grad:
-            ctx.save_for_backward(query, key, value, out, logsumexp, cu_seqlens, seed, offset)
-            ctx.max_len, ctx.scale = max_len, scale
+            ctx.save_for_backward(query, key, value, out, logsumexp, cu_seqlens_q, cu_seqlens_k, seed, offset)
+            ctx.max_q, ctx.max_k, ctx.mask_type, ctx.scale = max_q, max_k, mask_type, scale
         return out
 
     @staticmethod
     def backward(ctx, grad: torch.Tensor):
-        query, key, value, out, logsumexp, cu_seqlens, seed, offset = ctx.saved_tensors
+        query, key, value, out, logsumexp, cu_seqlens_q, cu_seqlens_k, seed, offset = ctx.saved_tensors
         grad_query, grad_key, grad_value, _ = torch.ops.aten._efficient_attention_backward(
             grad.contiguous(),
             query,
@@ -344,29 +362,31 @@ class _VarlenCausalAttention(torch.autograd.Function):
             value,
             None,
             out,
-            cu_seqlens,
-            cu_seqlens,
-            ctx.max_len,
-            ctx.max_len,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            ctx.max_q,
+            ctx.max_k,
             logsumexp,
             0.0,
             seed,
             offset,
-            _CAUSAL_FROM_TOP_LEFT,
+            ctx.mask_type,
             False,
             scale=ctx.scale,
         )
-        return grad_query, grad_key, grad_value, None, None, None
+        return grad_query, grad_key, grad_value, None, None, None, None, None, None
 
 
 def _varlen_causal_attention(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
-    documents: tuple[torch.Tensor, int],
+    sequences: tuple[torch.Tensor, torch.Tensor, int, int],
+    mask_type: int,
     scaling: float,
 ) -> torch.Tensor:
-    """The KV heads repeat per query group as SDPA repeats them. Returns ``[B, S, H, D]``."""
+    """``sequences`` is ``(cu_seqlens_q, cu_seqlens_k, max_q, max_k)``. The KV heads repeat per query group as SDPA
+    repeats them. Returns ``[B, S, H, D]``."""
     batch, heads, seq, dim = query.shape
     query, key, value = to_autocast_dtype(query, key, value)
 
@@ -374,10 +394,10 @@ def _varlen_causal_attention(
         tokens_first, group = tensor.transpose(1, 2), heads // tensor.shape[1]
         if group > 1:
             tokens_first = tokens_first.repeat_interleave(group, dim=2)
-        return tokens_first.reshape(1, batch * seq, heads, dim)
+        return tokens_first.reshape(1, batch * tensor.shape[-2], heads, dim)
 
     with torch.autocast(query.device.type, enabled=False):
-        out = _VarlenCausalAttention.apply(tokens(query), tokens(key), tokens(value), *documents, scaling)
+        out = _VarlenCausalAttention.apply(tokens(query), tokens(key), tokens(value), *sequences, mask_type, scaling)
     return out.view(batch, seq, heads, dim)
 
 
@@ -404,15 +424,21 @@ def _flex_serves(
     scaling: float | None,
 ) -> bool:
     """Whether FlexAttention takes a masked call: more queries than the window and one tile (a single-tile row gives
-    the block mask size-1 dims, which Dynamo specializes on), and the heads, widths and scaling of the call the warm-up
-    compiles for the module, so no call compiles mid-run."""
-    if not (
+    the block mask size-1 dims, which Dynamo specializes on), and the call the warm-up compiles for the module."""
+    return (
         attention_mask is not None
         and attention_mask.shape == (query.shape[0], 1, query.shape[-2], key.shape[-2])
         and _flex_widths(query.shape[-1], value.shape[-1])
         and query.shape[-2] > max(window or 0, _TILE)
-    ):
-        return False
+        and _is_warmed_call(module, query, key, value, scaling)
+    )
+
+
+def _is_warmed_call(
+    module: torch.nn.Module, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, scaling: float | None
+) -> bool:
+    """Whether the heads, widths and scaling are the call the warm-up compiles for the module, so no call compiles
+    mid-run."""
     call = _flex_call(module)
     expected = None if call is None else (call.heads, call.kv_heads, call.head_dim, call.v_head_dim, call.scaling)
     made = (query.shape[1], key.shape[1], query.shape[-1], value.shape[-1], scaling)
@@ -430,6 +456,19 @@ def _flex_serves(
         expected,
     )
     return False
+
+
+def _is_mem_efficient_only_call(query: torch.Tensor, value: torch.Tensor, sliding_window: int | None) -> bool:
+    """A global call SDPA would run on its mem-efficient kernel alone."""
+    return (
+        sliding_window is None
+        and query.shape[-1] == value.shape[-1]
+        and (query.shape[-1] > FLASH_MAX_HEAD_DIM or not torch.backends.cuda.flash_sdp_enabled())
+    )
+
+
+def _fits_matmul_budget(query: torch.Tensor, key: torch.Tensor) -> bool:
+    return query.shape[:-1].numel() * key.shape[-2] * _SAVED_BYTES_PER_SCORE <= MATMUL_GLOBAL_BUDGET_BYTES
 
 
 def _varlen_serves(query: torch.Tensor, key: torch.Tensor, attention_mask: torch.Tensor | None) -> bool:
@@ -454,28 +493,27 @@ def flex_sliding_attention(
     **kwargs,
 ) -> tuple[torch.Tensor, None]:
     """Mem-efficient-only causal global calls within the budget on matmul attention, masked causal calls on
-    FlexAttention, wide-head ones past the budget on mem-efficient attention per document, the rest on ``sdpa``."""
-    boolean_mask = attention_mask is None or attention_mask.dtype == torch.bool
-    eligible = (
-        query.is_cuda
-        and not dropout
+    FlexAttention, wide-head ones past the budget on mem-efficient attention per document, the rest on ``sdpa``. A call
+    carrying a tree plan reads it instead of ``attention_mask`` (:func:`_tree_attention`)."""
+    plan = kwargs.pop(TREE_ATTENTION_KEY, None)
+    plain_call = (
+        not dropout
         and not kwargs.get("output_attentions", False)
-        and boolean_mask
         and getattr(module, "is_causal", False)
         and all(kwargs.get(name) is None for name in _SDPA_ONLY_KWARGS)
     )
-    mem_efficient_only = (
-        eligible
-        and sliding_window is None
-        and query.shape[-1] == value.shape[-1]
-        # SDPA would run this head on its mem-efficient kernel alone.
-        and (query.shape[-1] > FLASH_MAX_HEAD_DIM or not torch.backends.cuda.flash_sdp_enabled())
-    )
+    if plan is not None:
+        if not plain_call:
+            raise ValueError(
+                f"{SDPA_FLEX_SLIDING} cannot read a tree plan for a {type(module).__name__} call that is not causal "
+                f"or carries dropout, attention weights or one of {list(_SDPA_ONLY_KWARGS)}."
+            )
+        return _tree_attention(module, query, key, value, plan, scaling, sliding_window, **kwargs), None
+    boolean_mask = attention_mask is None or attention_mask.dtype == torch.bool
+    eligible = query.is_cuda and plain_call and boolean_mask
+    mem_efficient_only = eligible and _is_mem_efficient_only_call(query, value, sliding_window)
     scale = query.shape[-1] ** -0.5 if scaling is None else scaling
-    if (
-        mem_efficient_only
-        and query.shape[:-1].numel() * key.shape[-2] * _SAVED_BYTES_PER_SCORE <= MATMUL_GLOBAL_BUDGET_BYTES
-    ):
+    if mem_efficient_only and _fits_matmul_budget(query, key):
         causal = module.is_causal if is_causal is None else is_causal
         return _matmul_global_attention(query, key, value, attention_mask, scale, causal), None
     if eligible and _flex_serves(module, query, key, value, attention_mask, sliding_window, scaling):
@@ -485,10 +523,85 @@ def flex_sliding_attention(
     if mem_efficient_only and _varlen_serves(query, key, attention_mask):
         documents = causal_documents(attention_mask)
         if documents is not None:
-            return _varlen_causal_attention(query, key, value, documents, scale), None
+            cu_seqlens, max_len = documents
+            sequences = (cu_seqlens, cu_seqlens, max_len, max_len)
+            return _varlen_causal_attention(query, key, value, sequences, _CAUSAL_FROM_TOP_LEFT, scale), None
     return ALL_ATTENTION_FUNCTIONS["sdpa"](
         module, query, key, value, attention_mask, dropout=dropout, scaling=scaling, is_causal=is_causal, **kwargs
     )
+
+
+def tree_key_bounds(plan: dict, part: dict, window: int | None, q_len: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per query of a tree row ``q_len`` tokens long, the first and last of the keys ``part`` of ``plan`` gathers for
+    its sequence (its path above, then its own run), as int32 ``[Q]``: from the sequence's first key, or ``window``
+    positions back, to the query itself."""
+    cu_q, cu_k = plan["cu_seqlens_q"].long(), part["cu_seqlens_k"].long()
+    q_lengths = cu_q.diff()
+    sequence = torch.repeat_interleave(
+        torch.arange(q_lengths.numel(), device=cu_q.device), q_lengths, output_size=q_len
+    )
+    own = torch.arange(q_len, device=cu_q.device) - cu_q[sequence]
+    last = cu_k[sequence + 1] - q_lengths[sequence] + own
+    first = cu_k[sequence] if window is None else torch.maximum(cu_k[sequence], last - (window - 1))
+    return first.to(torch.int32), last.to(torch.int32)
+
+
+def _tree_masks(plan: dict, part: dict, window: int | None, q_len: int) -> dict:
+    """The bounds of :func:`tree_key_bounds` and the masks built from them, filled as calls need them and shared by
+    every layer of a forward."""
+    by_window = getattr(part["k_index"], _TREE_MASKS_ATTR, None)
+    if by_window is None:
+        by_window = {}
+        setattr(part["k_index"], _TREE_MASKS_ATTR, by_window)
+    if window not in by_window:
+        by_window[window] = dict(zip(("first", "last"), tree_key_bounds(plan, part, window, q_len), strict=True))
+    return by_window[window]
+
+
+def _tree_attention(
+    module: torch.nn.Module,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    plan: dict,
+    scaling: float | None,
+    sliding_window: int | None,
+    **kwargs,
+) -> torch.Tensor:
+    """A tree row's call on the keys its plan gathers per sequence: mem-efficient-only heads past the matmul budget on
+    mem-efficient attention per sequence, FlexAttention where :func:`_flex_serves` would take the call, and every other
+    call under the dense mask of :func:`tree_key_bounds`. Raises ``ValueError`` on a plan it cannot read."""
+    if "full" not in plan or "q_index" in plan["full"] or "sparse" in plan:
+        raise ValueError(
+            f"{SDPA_FLEX_SLIDING} reads a tree plan's gather form only; this plan holds "
+            f"{sorted(name for name in ('full', 'sparse') if name in plan)} (the split form or key selection). "
+            "Install tree attention with full_form='gather'."
+        )
+    part = plan["sliding" if sliding_window is not None else "full"]
+    key, value = (GatherTokens.apply(states, part["k_index"], 2) for states in (key, value))
+    q_len = query.shape[-2]
+    scale = query.shape[-1] ** -0.5 if scaling is None else scaling
+    mem_efficient_only = query.is_cuda and _is_mem_efficient_only_call(query, value, sliding_window)
+    if mem_efficient_only and not _fits_matmul_budget(query, key):
+        sequences = (plan["cu_seqlens_q"], part["cu_seqlens_k"], plan["max_seqlen_q"], part["max_seqlen_k"])
+        return _varlen_causal_attention(query, key, value, sequences, _CAUSAL_FROM_BOTTOM_RIGHT, scale)
+    masks = _tree_masks(plan, part, sliding_window, q_len)
+    if (
+        query.is_cuda
+        and _flex_widths(query.shape[-1], value.shape[-1])
+        and min(q_len, key.shape[-2]) > _TILE
+        and _is_warmed_call(module, query, key, value, scaling)
+    ):
+        if "block" not in masks:
+            masks["block"] = interval_block_mask(masks["first"], masks["last"], key.shape[-2])
+        return _block_sparse_attention(query, key, value, [masks["block"]], scaling)
+    if "dense" not in masks:
+        keys = torch.arange(key.shape[-2], device=query.device, dtype=torch.int32)
+        masks["dense"] = ((keys >= masks["first"][:, None]) & (keys <= masks["last"][:, None]))[None, None]
+    if mem_efficient_only:
+        return _matmul_global_attention(query, key, value, masks["dense"], scale, False)
+    out, _ = ALL_ATTENTION_FUNCTIONS["sdpa"](module, query, key, value, masks["dense"], scaling=scaling, **kwargs)
+    return out
 
 
 def register_flex_sliding_attention() -> str:
@@ -535,6 +648,22 @@ def flex_attention_calls(model: torch.nn.Module) -> set[AttentionCall]:
     return {call for call in attention_calls(model) if _flex_runs(call)}
 
 
+def _warm_call(
+    call: AttentionCall, block_mask: BlockMask, q_len: int, kv_len: int, *, dtype: torch.dtype, device: torch.device
+) -> None:
+    """The training and the forward-only graph of ``call`` at these lengths."""
+    q_shape, k_shape = (1, call.heads, q_len, call.head_dim), (1, call.kv_heads, kv_len, call.head_dim)
+    v_shape = (1, call.kv_heads, kv_len, call.v_head_dim)
+    for records_grad in (True, False):
+        q, k, v = (
+            torch.zeros(shape, device=device, dtype=dtype, requires_grad=records_grad)
+            for shape in (q_shape, k_shape, v_shape)
+        )
+        out = _block_sparse_attention(q, k, v, [block_mask], call.scaling)
+        if records_grad:
+            out.sum().backward()
+
+
 def warm_flex_sliding_kernels(
     model: torch.nn.Module, *, dtype: torch.dtype, device: torch.device | None = None
 ) -> None:
@@ -556,20 +685,34 @@ def warm_flex_sliding_kernels(
         mask = (positions[None] <= positions[:, None]) & (document[None] == document[:, None])
         if call.window:
             mask &= positions[:, None] - positions[None] < call.window
-        block_masks = row_block_masks(mask[None, None])
-        q_shape, k_shape = (1, call.heads, seq, call.head_dim), (1, call.kv_heads, seq, call.head_dim)
-        v_shape = (1, call.kv_heads, seq, call.v_head_dim)
-        for records_grad in (True, False):
-            q = torch.zeros(q_shape, device=device, dtype=dtype, requires_grad=records_grad)
-            k = torch.zeros(k_shape, device=device, dtype=dtype, requires_grad=records_grad)
-            v = torch.zeros(v_shape, device=device, dtype=dtype, requires_grad=records_grad)
-            out = _block_sparse_attention(q, k, v, block_masks, call.scaling)
-            if records_grad:
-                out.sum().backward()
+        _warm_call(call, row_block_masks(mask[None, None])[0], seq, seq, dtype=dtype, device=device)
     _warmed_deterministic = torch.are_deterministic_algorithms_enabled()
     logger.info(
         f"Compiled the {SDPA_FLEX_SLIDING} FlexAttention kernels of {len(calls)} call(s) (training and forward-only)"
     )
+
+
+def warm_flex_tree_kernels(model: torch.nn.Module, *, dtype: torch.dtype, device: torch.device | None = None) -> None:
+    """Compile the graphs of each masked call on a tree row, whose gathered keys outnumber its queries, as
+    :func:`warm_flex_sliding_kernels` does for rows of documents. Rank-local; the caller fences it."""
+    global _warmed_deterministic
+    if effective_attn_implementation(model.config) != SDPA_FLEX_SLIDING:
+        return
+    calls = flex_attention_calls(model)
+    if not calls:
+        return
+    if device is None:
+        device = torch.device(f"cuda:{torch.cuda.current_device()}")
+    for call in sorted(calls, key=str):
+        span = max(call.window or 0, _TILE)
+        # The second sequence continues the first's first ``span`` tokens, as a rejected answer reads its prompt.
+        plan = build_prefix_attention_plan([span + 3, span], [(0, 0), (0, span)], sliding_window=call.window)
+        part = plan["sliding" if call.window else "full"]
+        q_len, kv_len = 2 * span + 3, int(part["cu_seqlens_k"][-1])
+        first, last = (bound.to(device) for bound in tree_key_bounds(plan, part, call.window, q_len))
+        _warm_call(call, interval_block_mask(first, last, kv_len), q_len, kv_len, dtype=dtype, device=device)
+    _warmed_deterministic = torch.are_deterministic_algorithms_enabled()
+    logger.info(f"Compiled the {SDPA_FLEX_SLIDING} FlexAttention kernels of {len(calls)} call(s) on tree rows")
 
 
 def reject_full_determinism_after_warmup(full_determinism: bool) -> None:

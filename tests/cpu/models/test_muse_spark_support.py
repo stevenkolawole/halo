@@ -11,7 +11,6 @@ import re
 import weakref
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 import torch
@@ -20,10 +19,8 @@ import yaml
 from peft import LoraConfig, get_peft_model
 from peft.tuners.tuners_utils import BaseTunerLayer
 from torch import nn
-from torch.nn.attention import flex_attention as flex_attention_module
 from torch.overrides import TorchFunctionMode
 from transformers import MuseSparkForConditionalGeneration
-from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.models.muse_spark.configuration_muse_spark import MuseSparkTextConfig
 from transformers.models.muse_spark.modeling_muse_spark import (
     MuseSparkMoE,
@@ -54,7 +51,6 @@ from halo.model_loading.model_preparation import resolve_auto_model_class
 from halo.model_loading.parallel.frozen_experts import reject_frozen_experts_family
 from halo.model_loading.parallel.load_rules import reject_unsupported_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
-from halo.models.attention import sdpa_flex_sliding
 from halo.models.attention.gpt_oss_sinks import SinksPolicy
 from halo.models.attention.sdpa_flex_sliding import SDPA_FLEX_SLIDING, register_flex_sliding_attention
 from halo.models.families.muse_spark import UPSTREAM_RESIDUAL_GATE_FORWARD, apply_muse_spark_patches
@@ -74,7 +70,7 @@ from halo.trainers.grpo.rollout.weight_push import reject_unsyncable_config, rej
 from halo.trainers.parallelism.adapter_rules import reject_peft_lora_in_ep_layers
 from tests.common.ep_reference import random_token_batch
 from tests.common.ep_stubs import stubbed_rank_ep_layer
-from tests.common.flex_sliding import flex_sliding_on_cpu, no_device_check
+from tests.common.flex_sliding import flex_sliding_kernels_on_cpu
 from tests.common.models import (
     MUSE_SPARK_OPEN,
     MUSE_SPARK_OPEN_NVFP4,
@@ -96,7 +92,7 @@ from tests.common.tiny_models import (
 from tests.common.tokenizers import TemplateTokenizer, load_cached_tokenizer, resolve_cached_eos_token_ids
 from tests.common.tolerances import TOL
 from tests.cpu.kernels.test_grouped_mm_backward import _reference_grouped_mm
-from tests.cpu.models.test_flex_sliding_masked_layers import _loss_and_grads, _packed, _uncompiled_kernel
+from tests.cpu.models.test_flex_sliding_masked_layers import _loss_and_grads, _packed
 
 E = TINY_MUSE_SPARK_TEXT_CONFIG["num_local_experts"]
 H = TINY_MUSE_SPARK_TEXT_CONFIG["hidden_size"]
@@ -773,12 +769,7 @@ def test_the_flex_sliding_model_matches_the_sdpa_model_at_fp64():
     lengths = [150, 30, 90]
     assert max(lengths) > text.sliding_window, "premise: the window masks keys"
     inputs = _packed(lengths, text.vocab_size)
-    calls = []
-    with (
-        patch.object(flex_attention_module, "_validate_device", no_device_check),
-        patch.object(sdpa_flex_sliding, "_compiled_flex", _uncompiled_kernel(calls)),
-        patch.dict(ALL_ATTENTION_FUNCTIONS._global_mapping, {SDPA_FLEX_SLIDING: flex_sliding_on_cpu}),
-    ):
+    with flex_sliding_kernels_on_cpu() as calls:
         loss, grads = _loss_and_grads(candidate, inputs)
     ref_loss, ref_grads = _loss_and_grads(reference, inputs)
     assert len(calls) == LAYERS
