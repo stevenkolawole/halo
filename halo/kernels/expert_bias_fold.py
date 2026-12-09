@@ -17,7 +17,7 @@ from halo.kernels.fused_glu import (
     _glu_launch,
     fused_glu_enabled,
 )
-from halo.kernels.moe_permute import _BLOCK_H, padded_gather_reduce
+from halo.kernels.moe_permute import _BLOCK_H, padded_gather_reduce, wire_rows
 
 
 def bias_fold_applies(combine: GluCombine, dtype: torch.dtype, *biases: torch.Tensor | None) -> bool:
@@ -276,9 +276,11 @@ def _gather_reduce_bias_kernel(
     out_ptr,
     n_src,
     hidden,
+    out_width,
     TOP_K: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
+    # ``out`` rows are ``out_width`` wide (moe_permute.wire_rows); the columns past ``hidden`` get zeros.
     row = tl.program_id(0).to(tl.int64)
     cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
     col_mask = cols < hidden
@@ -292,7 +294,7 @@ def _gather_reduce_bias_kernel(
         vals = (vals + bias).to(tl.bfloat16).to(tl.float32)
         vals = vals * tl.load(weight_ptr + src_row, mask=valid, other=0.0).to(tl.float32)
         acc += vals
-    tl.store(out_ptr + row * hidden + cols, acc, mask=col_mask)
+    tl.store(out_ptr + row * out_width + cols, acc, mask=cols < out_width)
 
 
 @triton.jit(do_not_specialize=["grad_out_stride"])
@@ -336,17 +338,18 @@ class BiasedWeightedUnpermute(torch.autograd.Function):
             return padded_gather_reduce(expert_out + bias.index_select(0, eids), inv_map, weights)
         n_out, top_k = inv_map.shape
         hidden = expert_out.shape[-1]
-        out = torch.empty((n_out, hidden), device=expert_out.device, dtype=expert_out.dtype)
+        full, out = wire_rows(n_out, hidden, expert_out.device, expert_out.dtype)
         if n_out:
-            _gather_reduce_bias_kernel[(n_out, triton.cdiv(hidden, _BLOCK_H))](
+            _gather_reduce_bias_kernel[(n_out, triton.cdiv(full.shape[1], _BLOCK_H))](
                 expert_out,
                 bias.contiguous(),
                 eids,
                 weights,
                 inv_map.contiguous(),
-                out,
+                full,
                 expert_out.shape[0],
                 hidden,
+                full.shape[1],
                 TOP_K=top_k,
                 BLOCK_H=_BLOCK_H,
             )

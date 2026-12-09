@@ -17,6 +17,7 @@ from halo.distributed.expert_parallel.deepep.backends import (
     deep_ep,
     deep_ep_available,
     free_all_ep_buffers,
+    wire_rows_of,
 )
 from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
 from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass
@@ -48,10 +49,15 @@ def _release_uninitialized_memory_fill() -> None:
             )
 
 
+def _wire_ready(t: torch.Tensor) -> torch.Tensor:
+    """``t`` contiguous, or as it is when it is a view of rows already padded for the wire (the backend sends those)."""
+    return t if wire_rows_of(t) is not None else t.contiguous()
+
+
 def _dispatch_backward(ctx, grad_recv_x: torch.Tensor, grad_recv_topk_weights) -> tuple[torch.Tensor, torch.Tensor]:
     """The gradient of a dispatch: a combine over the layout cached on ``ctx.handle``."""
     grad_x, grad_topk_weights = ctx.dispatcher.backend.dispatch_backward(
-        grad_recv_x.contiguous(), grad_recv_topk_weights, ctx.handle
+        _wire_ready(grad_recv_x), grad_recv_topk_weights, ctx.handle
     )
     if grad_x.dtype != ctx.input_dtype:
         grad_x = grad_x.to(ctx.input_dtype)
@@ -94,7 +100,7 @@ class DeepEPCombineFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, topk_weights: torch.Tensor, handle: object, dispatcher):
-        x = x.contiguous()
+        x = _wire_ready(x)
         topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
         combined_x = dispatcher.backend.combine_forward(x, topk_weights, handle)
         ctx.dispatcher = dispatcher
