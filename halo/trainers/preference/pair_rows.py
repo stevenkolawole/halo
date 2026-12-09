@@ -19,6 +19,7 @@ from halo.model_loading.dtype import resolve_training_dtype
 from halo.model_loading.model_preparation import apply_family_patches
 from halo.model_loading.parallel.whole_model import warm_tree_attention_kernels
 from halo.models.attention.gpt_oss_sinks import is_sink_key
+from halo.models.attention.sdpa_flex_sliding import SDPA_FLEX_SLIDING
 from halo.models.attention.selection import (
     effective_attn_implementation,
     has_attention_logit_softcap,
@@ -44,7 +45,7 @@ def log_flattening(method: str, refusal: str | None) -> None:
 
 
 def varlen_in_place_of_sdpa(models: list[nn.Module]) -> bool:
-    """Where the config asks for SDPA and FlashAttention 2 runs here, joined rows take its varlen kernel, which this sets
+    """Where the config asks for SDPA (built as ``sdpa_flex_sliding`` for a windowed model) and FlashAttention 2 runs here, joined rows take its varlen kernel, which this sets
     on ``models``: SDPA would need a dense block mask over every joined token, and tree attention runs on flash kernels
     only. The attention of each row is the same; on the KTO row at batch 8 on an H200 the 8 full-attention layers took
     11.1 ms per step against 125 ms, with outputs and gradients as near float32 (runs/dense_models/results/fa3_kto).
@@ -53,7 +54,9 @@ def varlen_in_place_of_sdpa(models: list[nn.Module]) -> bool:
         return False
     for model in models:
         config = base_transformers_model(model).config
-        if effective_attn_implementation(config) != "sdpa" or has_head_dim_beyond_flash(config):
+        if effective_attn_implementation(config) not in ("sdpa", SDPA_FLEX_SLIDING) or has_head_dim_beyond_flash(
+            config
+        ):
             return False
         if has_attention_logit_softcap(config):
             return False

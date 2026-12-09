@@ -18,7 +18,7 @@ FA2 = "flash_attention_2"
 
 @pytest.fixture(autouse=True)
 def stand_in_kernel() -> Iterator[list[dict]]:
-    """FlashAttention 2's varlen entry point, served by the stand-in, without the package."""
+    """FlashAttention 2's varlen entry point, served by the stand-in, without the package, loaded afresh."""
     calls: list[dict] = []
     names = (
         "_loaded_implementation",
@@ -28,15 +28,12 @@ def stand_in_kernel() -> Iterator[list[dict]]:
         "_pad_fn",
         "_unpad_fn",
     )
-    imports = lambda *args, **kwargs: (
-        None,
-        reference_varlen(calls),
-        None,
-        flash_utils._pad_input,
-        flash_utils._unpad_input,
-    )  # noqa: E731
+
+    def imports(*_args, **_kwargs):
+        return None, reference_varlen(calls), None, flash_utils._pad_input, flash_utils._unpad_input
+
     with (
-        mock.patch.multiple(flash_utils, **{name: getattr(flash_utils, name) for name in names}),
+        mock.patch.multiple(flash_utils, **dict.fromkeys(names)),  # unloaded, whatever an earlier test cached
         mock.patch.object(flash_utils, "_lazy_imports", imports),
     ):
         yield calls
@@ -69,7 +66,8 @@ def test_kept_layers_train_as_full_checkpointing(tmp_path, usable, stand_in_kern
         rows._assert_same_step(kept, plain, 0.0)
 
 
-def test_kept_layers_are_on_by_default_where_they_can_run(tmp_path):
+def test_kept_layers_are_on_by_default_where_they_can_run(tmp_path, monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     assert _checkpointed(tmp_path / "on")._keeps_layers
     plain = rows._trainer(_model(), tmp_path / "off", attn_implementation=FA2, gradient_checkpointing=False)
     assert plain._flattens_rows and not plain._keeps_layers

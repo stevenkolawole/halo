@@ -36,6 +36,7 @@ from tests.common.tiny_models import (
     TINY_DENSE_FAMILIES,
     TINY_MINISTRAL3_VLM_FAMILY,
     TINY_MOE_FAMILIES,
+    TINY_SLIDING_DENSE_FAMILIES,
     tiny_family_model,
 )
 from tests.common.trees import randomize_sinks, reference_varlen
@@ -708,16 +709,20 @@ if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
 
 
-@pytest.mark.parametrize("family", ["qwen3", "llama"])
-def test_joined_rows_share_prompts_on_varlen_where_the_config_asks_for_sdpa(tmp_path, monkeypatch, family):
+@pytest.mark.parametrize(
+    ("family", "built_as"), [("qwen3", "sdpa"), ("llama", "sdpa"), ("olmo3", "sdpa_flex_sliding")]
+)
+def test_joined_rows_share_prompts_on_varlen_where_the_config_asks_for_sdpa(tmp_path, monkeypatch, family, built_as):
     """The choice only: tree rows on the CPU stand-in run on FA4's reference kernel (the tests above), and the GPU job
     checks the switched step's signals against shipped."""
     torch.manual_seed(1234)
-    model = tiny_family_model({**TINY_DENSE_FAMILIES, **TINY_DENSE_ATTENTION_FAMILIES}[family])
+    model = tiny_family_model(
+        {**TINY_DENSE_FAMILIES, **TINY_DENSE_ATTENTION_FAMILIES, **TINY_SLIDING_DENSE_FAMILIES}[family]
+    )
     plain = _trainer(model, tmp_path / "sdpa", "sdpa")
     assert not plain._shares_prompts and plain.model.config._attn_implementation == "sdpa"
     patched = flash_here(monkeypatch)
-    varlen = _trainer(model, tmp_path / "varlen", "sdpa")
+    varlen = _trainer(model, tmp_path / "varlen", built_as)
     assert varlen._flattens_rows and varlen._shares_prompts
     assert effective_attn_implementation(varlen.model.config) == "flash_attention_2"
     assert patched and set(patched) == {"flash_attention_2"}

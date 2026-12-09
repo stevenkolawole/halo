@@ -579,15 +579,16 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         )
 
     def _resolve_kept_layers(self, model: nn.Module, args: SMPOConfig) -> bool:
-        """Unset: on where pairs flatten under checkpointing on a dense model. Set, taken as given where it can run."""
+        """Unset: on where pairs flatten under checkpointing on a dense model on a GPU. Set, taken as given where it can
+        run."""
         able = bool(self._flattens_rows and args.gradient_checkpointing and self.parallelism_config.pp_size == 1)
         config = base_transformers_model(model).config
         dense = not any(
             getattr(config, name, None) for name in ("num_local_experts", "num_experts", "n_routed_experts")
         )
         wanted = args.kept_layers_per_step
-        if wanted is None:
-            return able and dense
+        if wanted is None:  # the forecast reads the GPU's memory
+            return able and dense and torch.cuda.is_available()
         if wanted and not able:
             raise ValueError(
                 "kept_layers_per_step chooses which checkpointed layers keep their activations on SMPO's flattened pairs: "
