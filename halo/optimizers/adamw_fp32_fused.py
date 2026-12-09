@@ -31,6 +31,7 @@ def _adam_fp32_kernel(
     ea_ptr,
     easq_ptr,
     scale_ptr,
+    skip_ptr,
     numel,
     multiplier,
     beta1,
@@ -43,6 +44,7 @@ def _adam_fp32_kernel(
     neg_step_size,
     HAS_MULTIPLIER: tl.constexpr,
     HAS_SCALE: tl.constexpr,
+    HAS_SKIP: tl.constexpr,
     HAS_WD: tl.constexpr,
     VARIANT: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -54,6 +56,14 @@ def _adam_fp32_kernel(
         g = g * multiplier
     if HAS_SCALE:
         g = g * tl.load(scale_ptr)
+    if HAS_SKIP:
+        # As the eager step's flagged operands: a -0.0 gradient, decays of one and an infinite eps keep every value.
+        skipped = tl.load(skip_ptr) != 0
+        g = tl.where(skipped, -0.0, g)
+        beta1 = tl.where(skipped, 1.0, beta1)
+        beta2 = tl.where(skipped, 1.0, beta2)
+        wd_factor = tl.where(skipped, 1.0, wd_factor)
+        eps = tl.where(skipped, float("inf"), eps)
     # The first moment: scaled by beta1, then plus (1 - beta1) times the gradient.
     ea = tl.load(ea_ptr + offsets, mask=mask) * beta1
     if VARIANT & 1:  # noqa: SIM108 - a constexpr branch compiles one side only
@@ -100,9 +110,10 @@ def fused_adam_fp32_step(
     wd_factor: float,
     grad_scale: Tensor | None,
     grad_multiplier: float,
+    skip: Tensor | None = None,
     variant: int | None = None,
 ) -> None:
-    """The eager fp32 step of AdamWBF16 (without a step skip) on contiguous local tensors, in one pass."""
+    """The eager fp32 step of AdamWBF16 on contiguous local tensors, in one pass; ``skip`` is the device step-skip flag."""
     variant = ROUNDING if variant is None else variant
     numel = p.numel()
     if not numel:
@@ -120,6 +131,7 @@ def fused_adam_fp32_step(
         exp_avg,
         exp_avg_sq,
         grad_scale if grad_scale is not None else p,
+        skip if skip is not None else p,
         numel,
         grad_multiplier,
         beta1,
@@ -132,6 +144,7 @@ def fused_adam_fp32_step(
         -step_size,
         HAS_MULTIPLIER=grad_multiplier != 1.0,
         HAS_SCALE=grad_scale is not None,
+        HAS_SKIP=skip is not None,
         HAS_WD=wd_factor != 1.0,
         VARIANT=variant,
         BLOCK=_BLOCK,

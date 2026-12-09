@@ -525,7 +525,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 exp_avg = to_local(state["exp_avg"])
                 exp_avg_sq = to_local(state["exp_avg_sq"])
                 local_grad = to_local(p.grad)
-                if skip is None and self._fuses_fp32 and can_fuse(p_data, local_grad, exp_avg, exp_avg_sq):
+                if self._fuses_fp32 and can_fuse(p_data, local_grad, exp_avg, exp_avg_sq):
                     fused_adam_fp32_step(
                         p_data,
                         local_grad,
@@ -539,6 +539,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                         wd_factor=wd_factor,
                         grad_scale=grad_scale,
                         grad_multiplier=multipliers.get(id(p), 1.0),
+                        skip=skip,
                     )
                     continue
                 grad_fp32 = _scaled_grad(to_local(p.grad), grad_scale, multipliers.get(id(p), 1.0)).float()
