@@ -52,3 +52,42 @@ def test_chunks_cover_every_token_and_attend_as_whole_documents(chunks, window):
             qs, ks, vs = (x[row, :n].transpose(0, 1).unsqueeze(0) for x in (q, k, v))
             ref, _ = _eager(None, qs, ks, vs, None, [0, n], [0, n], n, n, sliding_window=window)
             assert torch.allclose(out[0, t], ref[0, col], atol=1e-12, rtol=0)
+
+
+@pytest.mark.parametrize("chunks", (1, 2, 3, 4, 5))
+@pytest.mark.parametrize("window", (16, None))
+def test_cut_documents_attend_as_whole_documents(chunks, window):
+    from halo.distributed.expert_parallel.chunk_split import build_pieces_plan, cut_documents
+    from halo.models.attention.tree_plan import build_prefix_attention_plan as whole_plan
+    from halo.data.collators.smpo import share_pair_prompts
+
+    torch.manual_seed(1)
+    pairs = len(LENGTHS)
+    q, k, v = (torch.randn(2 * pairs, W, H, D, dtype=torch.float64) for _ in range(3))
+    for p, (prompt, _, _) in enumerate(LENGTHS):
+        for x in (q, k, v):
+            x[pairs + p, :prompt] = x[p, :prompt]
+    chunked = cut_documents(LENGTHS, W, chunks)
+    sizes = [sum(len(piece.tokens) for piece in chunk) for chunk in chunked]
+    assert max(sizes) - min(sizes) <= 1
+    pieces = [piece for chunk in chunked for piece in chunk]
+    tokens = torch.cat([piece.tokens for piece in pieces])
+    reference_tokens, reference_plan = share_pair_prompts(LENGTHS, W, sliding_window=window)
+    assert torch.equal(tokens, reference_tokens)  # the stream is the shared-prompt row itself
+    plan = build_pieces_plan(pieces, sliding_window=window)
+    assert torch.equal(plan["leaf_count"], reference_plan["leaf_count"])
+    flat = lambda x: x.reshape(1, -1, H, D)[:, tokens].transpose(1, 2)  # noqa: E731
+    part = plan["sliding"] if window else plan["full"]
+    out, _ = _gather_form(_eager, None, flat(q), flat(k), flat(v), plan, part, sliding_window=window)
+    # Each chunk reads only keys up to its own end.
+    end = 0
+    for chunk in chunked:
+        end += sum(len(piece.tokens) for piece in chunk)
+        for piece in chunk:
+            assert all(start + length <= end for start, length in piece.prefix_runs)
+    for t in range(len(tokens)):
+        row, col = divmod(int(tokens[t]), W)
+        n = LENGTHS[row][1] if row < pairs else LENGTHS[row - pairs][2]
+        qs, ks, vs = (x[row, :n].transpose(0, 1).unsqueeze(0) for x in (q, k, v))
+        ref, _ = _eager(None, qs, ks, vs, None, [0, n], [0, n], n, n, sliding_window=window)
+        assert torch.allclose(out[0, t], ref[0, col], atol=1e-12, rtol=0)

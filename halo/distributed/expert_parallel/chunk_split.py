@@ -68,3 +68,66 @@ def layout_through(chunked: list[list[Document]], upto: int):
     prefixes = [(0, 0) if doc.chosen else (chosen_start[doc.prefix_pair], doc.prefix_length) for doc in docs]
     own_start = offset - sum(len(doc.tokens) for doc in chunked[upto])
     return torch.cat([doc.tokens for doc in docs]), [len(doc.tokens) for doc in docs], prefixes, slice(own_start, offset)
+
+
+
+@dataclass(frozen=True)
+class Piece:
+    tokens: torch.Tensor
+    prefix_runs: tuple[tuple[int, int], ...]  # (start, length) in the token stream of all chunks
+    prompt_run: tuple[int, int] | None  # the chosen prompt a rejected document reads, on its first piece only
+
+
+def cut_documents(lengths: list[list[int]], width: int, chunks: int) -> list[list[Piece]]:
+    """The documents of :func:`pair_documents` laid end to end, each chosen one before its rejected one, and cut into
+    ``chunks`` runs of equal token count (the last takes the remainder). A document cut at a chunk boundary continues
+    in the next chunk, whose piece reads the earlier pieces as its prefix, after the chosen prompt for a rejected one.
+    A chunk's pieces only read keys of that chunk or earlier ones, which exist when a layer-pipelined forward runs it."""
+    docs = pair_documents(lengths, width)
+    total = sum(len(doc.tokens) for doc in docs)
+    bounds = [total * index // chunks for index in range(1, chunks + 1)]
+    out: list[list[Piece]] = [[] for _ in range(chunks)]
+    chosen_start: dict[int, int] = {}
+    position = chunk = 0
+    for doc in docs:
+        start = position
+        if doc.chosen:
+            chosen_start[doc.pair] = start
+        prompt = None if doc.chosen or not doc.prefix_length else (chosen_start[doc.prefix_pair], doc.prefix_length)
+        taken = 0
+        while taken < len(doc.tokens):
+            while position >= bounds[chunk]:
+                chunk += 1
+            size = min(len(doc.tokens) - taken, bounds[chunk] - position)
+            runs = ((prompt,) if prompt else ()) + (((start, taken),) if taken else ())
+            out[chunk].append(Piece(doc.tokens[taken : taken + size], runs, prompt if not taken else None))
+            taken += size
+            position += size
+    return out
+
+
+def build_pieces_plan(pieces: list[Piece], *, sliding_window: int | None) -> dict:
+    """:func:`halo.models.attention.tree_plan.build_prefix_attention_plan` for pieces in stream order whose prefix is
+    several runs. ``leaf_count`` counts a prompt once more per rejected document that reads it, never a document's own
+    earlier piece."""
+    import numpy as np
+
+    from halo.models.attention.tree_plan import _behind_tail
+
+    lengths = [len(piece.tokens) for piece in pieces]
+    runs = [(sum(lengths[:i]), length) for i, length in enumerate(lengths)]
+    leaf_count = torch.ones(sum(lengths), dtype=torch.int64)
+    for piece in pieces:
+        if piece.prompt_run is not None:
+            start, length = piece.prompt_run
+            leaf_count[start : start + length] += 1
+    ancestors = [list(piece.prefix_runs) for piece in pieces]
+    plan = {
+        "cu_seqlens_q": torch.tensor([0, *np.cumsum(lengths)], dtype=torch.int32),
+        "max_seqlen_q": max(lengths),
+        "leaf_count": leaf_count,
+        "full": _behind_tail(ancestors, runs, None),
+    }
+    if sliding_window is not None:
+        plan["sliding"] = _behind_tail(ancestors, runs, sliding_window - 1)
+    return plan
