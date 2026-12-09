@@ -111,6 +111,8 @@ class OfflineGRPOTrainer(
     POLICY_GRADIENT_LOSS = True
     # Each micro-batch divides by its share of the step's denominator, so the parent's grad-accum division stands.
     LOSS_IS_OWN_MEAN = True
+    # A KL reference is a separate model or the run-start scores, so only the saves read the policy's experts by id.
+    _supports_expert_placement = True
 
     # Set by :meth:`_configure_row_packing`: every scoring forward flattens its rows in place of padding them.
     _packs_rows = False

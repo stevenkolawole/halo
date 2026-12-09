@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 """Experts seated by load train what experts seated by id train: log-probs, loss, every gradient, the weights and the
-optimizer state, on a tiny GPT-OSS over gloo ranks, against the fixed layout and against the undistributed model."""
+optimizer state, on a tiny GPT-OSS and a tiny Mistral 4 over gloo ranks, against the fixed layout and against the
+undistributed model."""
 
 import copy
 import datetime
@@ -24,6 +25,8 @@ from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.optimizers.muon import build_muon_optimizer
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
+from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
+from halo.trainers.preference.smpo import SMPOTrainer
 from tests.common.ep_gloo import by_expert_id, use_gloo_dispatch
 from tests.common.gloo import run_gloo_ranks
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
@@ -135,19 +138,44 @@ def _log_probs(model: torch.nn.Module, ids: torch.Tensor) -> torch.Tensor:
     return logits.log_softmax(-1).gather(-1, ids[:, 1:, None]).squeeze(-1)
 
 
-def _tiny_gpt_oss(routing: str) -> torch.nn.Module:
+def _bias_gpt_oss_router(model: torch.nn.Module, bias: torch.Tensor) -> None:
+    for layer in model.model.layers:
+        layer.mlp.router.bias.copy_(bias)
+
+
+def _bias_mistral4_router(model: torch.nn.Module, bias: torch.Tensor) -> None:
+    """Mistral 4's router has no bias: a first feature of every token that no layer writes stays positive at every
+    router, which weighs it per expert, so an expert at -50 gets no token at all."""
+    model.model.embed_tokens.weight[:, 0] = 1
+    for layer in model.model.layers:
+        layer.self_attn.o_proj.weight[0] = 0
+        layer.mlp.shared_experts.down_proj.weight[0] = 0
+        layer.mlp.experts.down_proj[:, 0] = 0
+        layer.mlp.gate.weight[:, 0] = bias / 5
+
+
+# Each family's expert count field, the lever that skews its routing, and whether transformers stores its experts as
+# ``F.linear`` weights, which the EP layer keeps transposed. Mistral 4 routes within its 3 best groups of 2 experts, so
+# the group mask picks the experts before the seats move them.
+FAMILIES = {
+    "gpt_oss": ({"num_local_experts": EXPERTS}, _bias_gpt_oss_router, False),
+    "mistral4": ({"n_routed_experts": EXPERTS, "n_group": 4, "topk_group": 3}, _bias_mistral4_router, True),
+}
+
+
+def _tiny_model(family: str, routing: str) -> torch.nn.Module:
     torch.manual_seed(0)
+    fields, bias_router, _ = FAMILIES[family]
     overrides = {
         "num_hidden_layers": 2,
         "vocab_size": VOCAB,
-        "num_local_experts": EXPERTS,
         "num_experts_per_tok": TOP_K,
         "initializer_range": 0.1,
+        **fields,
     }
-    model = tiny_family_model(TINY_MOE_FAMILIES["gpt_oss"], overrides=overrides)
+    model = tiny_family_model(TINY_MOE_FAMILIES[family], overrides=overrides)
     with torch.no_grad():
-        for layer in model.model.layers:
-            layer.mlp.router.bias.copy_(torch.tensor(ROUTER_BIAS[routing]))
+        bias_router(model, torch.tensor(ROUTER_BIAS[routing], dtype=torch.float32))
     return model
 
 
@@ -174,10 +202,10 @@ def _save(trainer: _Trainer) -> tuple[dict[str, torch.Tensor], dict]:
     return weights, copy.deepcopy(trainer.optimizer.state_dict())
 
 
-def _worker(rank: int, world: int, routing: str, grouped: bool, out: str) -> None:
+def _worker(rank: int, world: int, family: str, routing: str, grouped: bool, out: str) -> None:
     """Compares here and leaves only numbers, since every step holds the model's gradients, weights and moments."""
     use_gloo_dispatch()
-    start = _tiny_gpt_oss(routing)
+    start = _tiny_model(family, routing)
     runs = {}
     for kind in ("fixed", "placed"):
         trainer = _ep_trainer(copy.deepcopy(start), world, placed=kind == "placed", grouped=grouped)
@@ -204,7 +232,7 @@ def _worker(rank: int, world: int, routing: str, grouped: bool, out: str) -> Non
         "received": {kind: [step["received"] for step in run["steps"]] for kind, run in runs.items()},
     }
     if rank == 0:
-        result["undistributed"] = _undistributed_gaps(start, placed, world, routing, grouped)
+        result["undistributed"] = _undistributed_gaps(start, placed, world, family, routing, grouped)
     torch.save(result, f"{out}.{rank}")
 
 
@@ -225,7 +253,15 @@ def _checkpoint_gaps(actual: tuple, expected: tuple, start: torch.nn.Module) -> 
     return {"weights": _gap(weights, expected_weights), "state": _gap(*moments)}
 
 
-def _undistributed_gaps(start: torch.nn.Module, placed: dict, world: int, routing: str, grouped: bool) -> dict:
+def _ep_layout(model: torch.nn.Module, name: str, family: str) -> torch.Tensor:
+    """The gradient of parameter ``name`` laid out as the EP layer stores it."""
+    grad = model.get_parameter(name).grad
+    return grad.transpose(1, 2) if FAMILIES[family][2] and ".experts." in name else grad
+
+
+def _undistributed_gaps(
+    start: torch.nn.Module, placed: dict, world: int, family: str, routing: str, grouped: bool
+) -> dict:
     """The fixed layout shares the gloo dispatch with the placement; this reference shares nothing."""
     model = copy.deepcopy(start).train()
     optimizer = torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE, weight_decay=0.01)
@@ -236,7 +272,7 @@ def _undistributed_gaps(start: torch.nn.Module, placed: dict, world: int, routin
         worst["logps"] = max(worst["logps"], _gap(actual["logps"], logps[0].detach()))
         # The grouped layout stores gate and up apart, so there the final weights alone cover the experts.
         names = [name for name, _ in model.named_parameters() if not (grouped and ".experts." in name)]
-        grads = {name.replace("experts.", ""): model.get_parameter(name).grad for name in names}
+        grads = {name.replace(".experts.", "."): _ep_layout(model, name, family) for name in names}
         worst["grads"] = max(worst["grads"], _gap({name: actual["grads"][name] for name in grads}, grads))
         optimizer.step()
         optimizer.zero_grad()
@@ -265,14 +301,24 @@ def _gather_refuses(trainer: _Trainer) -> bool:
     return False
 
 
-CASES = [(4, "skewed", False), (4, "skewed", True), (2, "mild", False), (4, "idle", False)]
+CASES = [
+    ("gpt_oss", 4, "skewed", False),
+    ("gpt_oss", 4, "skewed", True),
+    ("gpt_oss", 2, "mild", False),
+    ("gpt_oss", 4, "idle", False),
+    ("mistral4", 4, "skewed", False),
+    ("mistral4", 4, "skewed", True),
+    ("mistral4", 4, "idle", False),
+]
 
 
-@pytest.fixture(scope="module", params=CASES, ids=lambda c: f"{c[0]}ranks-{c[1]}-{'grouped' if c[2] else 'loop'}")
+@pytest.fixture(
+    scope="module", params=CASES, ids=lambda c: f"{c[0]}-{c[1]}ranks-{c[2]}-{'grouped' if c[3] else 'loop'}"
+)
 def runs(request, tmp_path_factory):
-    world, routing, grouped = request.param
+    family, world, routing, grouped = request.param
     out = str(tmp_path_factory.mktemp("placement") / "run")
-    run_gloo_ranks(_worker, world, world, routing, grouped, out, pg_timeout=PG_TIMEOUT)
+    run_gloo_ranks(_worker, world, world, family, routing, grouped, out, pg_timeout=PG_TIMEOUT)
     return request.param, [torch.load(f"{out}.{rank}", weights_only=False) for rank in range(world)]
 
 
@@ -294,7 +340,7 @@ def test_placement_trains_what_the_undistributed_model_trains(runs):
 
 def test_the_busiest_rank_gets_lighter(runs):
     """Otherwise the comparisons above could pass on experts that never moved."""
-    (_, routing, _), ranks = runs
+    (_, _, routing, _), ranks = runs
     for step in range(STEPS):
         moved = routing != "idle" and step not in (0, SAVED_AFTER)
         for layer in range(2):
@@ -305,7 +351,7 @@ def test_the_busiest_rank_gets_lighter(runs):
 
 
 def test_a_checkpoint_is_the_fixed_layouts_and_resumes(runs):
-    (_, routing, _), ranks = runs
+    (_, _, routing, _), ranks = runs
     for run in ranks:
         assert run["refused"] == (routing != "idle")
         for gaps in (*run["checkpoints"], *run["resumed"]):
@@ -331,13 +377,18 @@ class _WentHome(Exception):
     pass
 
 
+# The trainers whose runs place experts.
+PLACING_TRAINERS = [SMPOTrainer, OfflineGRPOTrainer]
+
+
+@pytest.mark.parametrize("trainer_cls", [DistributedTrainerMixin, *PLACING_TRAINERS])
 @pytest.mark.parametrize("method", ["save_model", "_load_from_checkpoint"])
-def test_experts_go_home_before_a_checkpoint_is_touched(method, monkeypatch, tmp_path):
+def test_experts_go_home_before_a_checkpoint_is_touched(trainer_cls, method, monkeypatch, tmp_path):
     def send_home(self):
         raise _WentHome
 
     monkeypatch.setattr(DistributedTrainerMixin, "_send_experts_home", send_home)
-    trainer = DistributedTrainerMixin.__new__(DistributedTrainerMixin)
+    trainer = trainer_cls.__new__(trainer_cls)
     trainer.model = torch.nn.Linear(1, 1)
     monkeypatch.setattr(trainer, "_top_level_model", lambda: trainer.model, raising=False)
     args = {"save_model": (str(tmp_path / "out"),), "_load_from_checkpoint": ("x",)}
@@ -404,6 +455,27 @@ def test_only_optimizers_that_update_each_expert_by_itself_are_placed(optimizer,
     trainer.optimizer = optimizer([("w", layer.expert_named_params()[0][1])], lr=1e-3)
     trainer._install_expert_placement()
     assert (trainer._expert_placement is not None) == placed
+
+
+@pytest.mark.parametrize("trainer_cls", PLACING_TRAINERS)
+def test_a_placing_trainer_plans_around_every_optimizer_step(trainer_cls, monkeypatch):
+    calls = []
+    monkeypatch.setattr(ExpertPlacement, "before_step", lambda self: calls.append("before"))
+    monkeypatch.setattr(ExpertPlacement, "after_step", lambda self: calls.append("after"))
+    layer = _refusal_layer()
+    layer.num_experts = 8
+    layer.ep_config.__dict__.update(dispatch_ep_group=None, dispatch_ep_rank=0, ep_size=8)
+    trainer = trainer_cls.__new__(trainer_cls)
+    trainer.parallelism_config = SimpleNamespace(
+        is_tp_mode=False, is_cp_mode=False, is_pp_mode=False, has_ep_group=True
+    )
+    trainer._ep_layers = lambda: [layer]
+    weight = layer.expert_named_params()[0][1]
+    trainer.optimizer = AdamWBF16([("w", weight)], lr=1e-3)
+    trainer._install_expert_placement()
+    weight.grad = torch.ones_like(weight)
+    trainer.optimizer.step()
+    assert calls == ["before", "after"]
 
 
 if __name__ == "__main__":
