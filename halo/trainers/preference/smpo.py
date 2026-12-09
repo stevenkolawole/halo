@@ -551,6 +551,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         token_counts = flat_logps.new_zeros(num_seqs).scatter_add_(0, sequence, flat_mask.to(flat_logps.dtype))
         # padding_free is refused under CP, so these means are rank-local.
         seq_logps = cp_global_mean(logp_sums, token_counts, None)
+        _dump_first_forward(seq_logps, token_counts, sequence, flat_logps, row)
 
         chosen_valid, rejected_valid = flat_mask & is_chosen, flat_mask & ~is_chosen
         return _side_statistics(
@@ -579,3 +580,30 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
             constants=SMPOStepConstants(target_margin=self.args.target_margin),
         )
         return self._pp_loss.build()
+
+
+def _dump_first_forward(seq_logps, token_counts, sequence, flat_logps, row) -> None:
+    """Probe for the dual-batch loss gap: the first training forward's per-sequence log-probs and token counts, and the
+    forwarded row's layout, saved once per rank to ``$HALO_DUMP_FIRST_FORWARD/rank<r>.pt``. Off unless that variable is set."""
+    import os
+
+    folder = os.environ.get("HALO_DUMP_FIRST_FORWARD")
+    if not folder or not torch.is_grad_enabled() or getattr(_dump_first_forward, "done", False):
+        return
+    _dump_first_forward.done = True
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    os.makedirs(folder, exist_ok=True)
+    kwargs = row.forward_kwargs
+    torch.save(
+        {
+            "seq_logps": seq_logps.detach().float().cpu(),
+            "token_counts": token_counts.detach().cpu(),
+            "sequence": sequence.detach().cpu(),
+            "flat_logps": flat_logps.detach().float().cpu(),
+            "targets": row.targets.detach().cpu(),
+            "column": row.column.detach().cpu(),
+            "input_ids": kwargs["input_ids"].detach().cpu(),
+            "position_ids": kwargs["position_ids"].detach().cpu(),
+        },
+        os.path.join(folder, f"rank{rank}.pt"),
+    )
