@@ -15,6 +15,8 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from halo.env import env_flag
+from halo.optimizers.adamw_fp32_fused import can_fuse, fused_adam_fp32_step
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -429,6 +431,8 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         super().__init__(params, {"lr": lr, "betas": betas, "eps": eps, "weight_decay": weight_decay})
         require_param_names(self.param_groups, type(self).__name__)
         self._use_triton = use_triton
+        # fp32 params step in one pass, with the eager step's bits; HALO_ADAMW_FP32_FUSED=0 keeps the eager step.
+        self._fuses_fp32 = use_triton and env_flag("HALO_ADAMW_FP32_FUSED", default=True)
         self._grad_scale: Tensor | None = None
         self._grad_multipliers: dict[int, float] = {}
 
@@ -520,6 +524,23 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 p_data = to_local(p).detach()
                 exp_avg = to_local(state["exp_avg"])
                 exp_avg_sq = to_local(state["exp_avg_sq"])
+                local_grad = to_local(p.grad)
+                if skip is None and self._fuses_fp32 and can_fuse(p_data, local_grad, exp_avg, exp_avg_sq):
+                    fused_adam_fp32_step(
+                        p_data,
+                        local_grad,
+                        exp_avg,
+                        exp_avg_sq,
+                        beta1=beta1,
+                        beta2=beta2,
+                        step_size=step_size,
+                        bc2_sqrt=bc2_sqrt,
+                        eps=eps,
+                        wd_factor=wd_factor,
+                        grad_scale=grad_scale,
+                        grad_multiplier=multipliers.get(id(p), 1.0),
+                    )
+                    continue
                 grad_fp32 = _scaled_grad(to_local(p.grad), grad_scale, multipliers.get(id(p), 1.0)).float()
                 ea_decay, easq_decay, p_decay, denom_eps = beta1, beta2, wd_factor, eps
                 if skip is not None:
