@@ -117,6 +117,8 @@ class _Fp8Linear(torch.autograd.Function):
 def _fp8_forward(self: nn.Linear, x: torch.Tensor) -> torch.Tensor:
     if STATE.mode == "off" or x.dtype != torch.bfloat16 or self.weight.dtype != torch.bfloat16:
         return F.linear(x, self.weight, self.bias)
+    if not STATE.calls:
+        logger.info("First FP8 product: %s, %s scaling, input %s.", STATE.mode, STATE.scaling, tuple(x.shape))
     STATE.calls += 1
     return _Fp8Linear.apply(x, self.weight, self.bias, STATE.mode == "forward_backward", STATE.scaling == "rowwise")
 
