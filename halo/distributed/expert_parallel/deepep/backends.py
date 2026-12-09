@@ -263,6 +263,13 @@ class DeepEPBackend(ABC):
             arena.release(free_buffer=free_buffer)
 
 
+def wire_rows_of(t: torch.Tensor) -> torch.Tensor | None:
+    """The zero-padded rows ``t`` is a view of, when its producer wrote it padded for the wire; else None."""
+    from halo.kernels.moe_permute import WIRE_ROWS_ATTR
+
+    return getattr(t, WIRE_ROWS_ATTR, None)
+
+
 class _ElasticBackend(DeepEPBackend):
     """DeepEP V2 ``ElasticBuffer``, the default: grow-only sizing, hidden zero-padded to a multiple of
     256 on the wire and sliced back before results re-enter autograd."""
@@ -275,6 +282,11 @@ class _ElasticBackend(DeepEPBackend):
         self._resolved_num_sms = 0
         self._padded_hidden = padded_wire_hidden(dispatcher.hidden_dim)
         self._needs_pad = self._padded_hidden != dispatcher.hidden_dim
+        if self._needs_pad:
+            from halo.kernels.moe_permute import set_wire_width
+
+            # The expert outputs and the dispatch's input gradients are then written straight into padded rows.
+            set_wire_width(dispatcher.hidden_dim, self._padded_hidden)
 
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
         d = self._d
@@ -396,6 +408,9 @@ class _ElasticBackend(DeepEPBackend):
         """Zero-pad the feature dim to the wire width in one pass (``F.pad`` makes two)."""
         if not self._needs_pad:
             return t
+        rows = wire_rows_of(t)
+        if rows is not None and rows.shape == (*t.shape[:-1], self._padded_hidden):
+            return rows  # written padded by its producer (moe_permute.wire_rows), its extra columns zero
         hidden = self._d.hidden_dim
         out = t.new_empty((*t.shape[:-1], self._padded_hidden))
         out[..., :hidden].copy_(t)

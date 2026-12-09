@@ -13,6 +13,29 @@ _BLOCK_H = 1024
 # index_select reads an index of up to this many rows with a kernel of its own, and a longer one through gather's.
 _SMALL_INDEX_ROWS = 16
 
+# The attribute on a gather-reduce result that holds the zero-padded rows it is a view of. DeepEP's elastic buffer sends
+# rows padded to a multiple of 256 (gpt-oss: 2,880 to 3,072); a result written straight into those rows is sent as it
+# is, without the pad copy and its fill (deepep/backends.py, ``_ElasticBackend._pad``).
+WIRE_ROWS_ATTR = "_halo_wire_rows"
+# hidden width -> wire width, set by the elastic backend of a layer that pads. Empty without EP or without padding.
+_WIRE_WIDTH: dict[int, int] = {}
+
+
+def set_wire_width(hidden: int, width: int) -> None:
+    _WIRE_WIDTH[hidden] = width
+
+
+def wire_rows(n_rows: int, hidden: int, device: torch.device, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(full, out)``: ``out`` is ``[n_rows, hidden]``, a view of ``full``'s first ``hidden`` columns when this width is
+    sent padded, else ``full`` itself. A kernel writing ``full``'s row stride and width must zero the extra columns."""
+    width = _WIRE_WIDTH.get(hidden, hidden)
+    full = torch.empty((n_rows, width), device=device, dtype=dtype)
+    if width == hidden:
+        return full, full
+    out = full[:, :hidden]
+    setattr(out, WIRE_ROWS_ATTR, full)
+    return full, out
+
 
 # ``n_src`` (the dispatch's sorted-row count) changes every step; see ``fused_glu._glu_fwd_kernel``.
 @triton.jit(do_not_specialize=["n_src"])
@@ -23,10 +46,12 @@ def _gather_reduce_kernel(
     out_ptr,
     n_src,
     hidden,
+    out_width,
     TOP_K: tl.constexpr,
     HAS_WEIGHT: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
+    # ``out`` rows are ``out_width`` wide; the columns past ``hidden`` get zeros (the masked loads below).
     row = tl.program_id(0).to(tl.int64)
     cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
     col_mask = cols < hidden
@@ -38,7 +63,7 @@ def _gather_reduce_kernel(
         if HAS_WEIGHT:
             vals = vals * tl.load(weight_ptr + src_row, mask=valid, other=0.0).to(tl.float32)
         acc += vals
-    tl.store(out_ptr + row * hidden + cols, acc, mask=col_mask)
+    tl.store(out_ptr + row * out_width + cols, acc, mask=cols < out_width)
 
 
 # ``weight_grad`` is a runtime branch, so the one binary the EP warm-up compiles serves both cases.
@@ -93,18 +118,19 @@ def _gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tenso
     """``out[r] = sum_k w[j] * src[j]`` over ``j = inv_map[r, k] < len(src)``; ``w = 1`` without a weight."""
     n_out, top_k = inv_map.shape
     hidden = src.shape[-1]
-    out = torch.empty((n_out, hidden), device=src.device, dtype=src.dtype)
+    full, out = wire_rows(n_out, hidden, src.device, src.dtype)
     if n_out == 0:
         return out
     src = src.contiguous()
-    grid = (n_out, triton.cdiv(hidden, _BLOCK_H))
+    grid = (n_out, triton.cdiv(full.shape[1], _BLOCK_H))
     _gather_reduce_kernel[grid](
         src,
         weight.contiguous() if weight is not None else src,
         inv_map.contiguous(),
-        out,
+        full,
         src.shape[0],
         hidden,
+        full.shape[1],
         TOP_K=top_k,
         HAS_WEIGHT=weight is not None,
         BLOCK_H=_BLOCK_H,
