@@ -219,7 +219,8 @@ class GradientClippingMixin:
             if id(param) in expert_ids:
                 bucket = "expert"
             elif is_dtensor and self._device_mesh is None:
-                bucket = "fsdp_full"
+                # A replicated group's gradient is whole and equal on every rank: counted once, not summed over ranks.
+                bucket = "other" if all(placement.is_replicate() for placement in grad.placements) else "fsdp_full"
             elif is_dtensor or tp_disjoint:
                 bucket = self._sharded_grad_bucket(grad, tp_disjoint)
             else:

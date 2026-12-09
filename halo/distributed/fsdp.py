@@ -8,6 +8,7 @@ from collections.abc import Sequence
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+from torch.distributed._composable.replicate_with_fsdp import replicate
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, fully_shard
 from torch.distributed.fsdp._fully_shard._fsdp_common import (
@@ -28,6 +29,7 @@ from halo.distributed.transfer_savings import (
     gather_output_layer_early,
     keep_embedding_rows_on_their_owners,
     output_layer_for_its_own_group,
+    resolve_replicate_dense,
 )
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
@@ -364,15 +366,19 @@ def apply_fsdp2_per_layer(
             if p in ignored_params or p in reserved or p in row_fetched
         )
 
+    # Replicated groups hold whole parameters, so they gather nothing and all-reduce their gradients.
+    replicated = resolve_replicate_dense() is not None
+
     def _shard(*modules: nn.Module, reserved: "IdentityParamSet") -> None:
         scoped = _left_out(modules, reserved)
-        fully_shard(
-            modules[0] if len(modules) == 1 else list(modules),
-            mesh=dp_mesh,
-            mp_policy=mp_policy,
-            reshard_after_forward=reshard_after_forward,
-            **({"ignored_params": scoped} if scoped else {}),
-        )
+        target = modules[0] if len(modules) == 1 else list(modules)
+        ignored = {"ignored_params": scoped} if scoped else {}
+        if replicated:
+            replicate(target, mesh=dp_mesh, mp_policy=mp_policy, **ignored)
+        else:
+            fully_shard(
+                target, mesh=dp_mesh, mp_policy=mp_policy, reshard_after_forward=reshard_after_forward, **ignored
+            )
 
     layers = decoder_layers(underlying_model)
     if layers is None:
@@ -387,6 +393,8 @@ def apply_fsdp2_per_layer(
         left_out = [_left_out((layer,), root_reserved) for layer in layers]
         splits = [_uniform_dtype_split(layer, scoped) for layer, scoped in zip(layers, left_out, strict=True)]
         per_unit = layers_per_shard_group(reshard_after_forward) if layers_per_unit is None else layers_per_unit
+        if replicated:
+            per_unit = 1  # one all-reduce per layer, launched as the backward leaves it
         layer_calls = module_calls(model)
         units = _layer_units(trunk, splits, left_out, per_unit, [layer_calls.get(id(layer), 1) for layer in trunk])
         if head is not None:
@@ -420,7 +428,7 @@ def apply_fsdp2_per_layer(
             sharded += 1
         _shard(model, reserved=IdentityParamSet())
         sharded += 1
-        if output_layer is not None:
+        if output_layer is not None and not replicated:
             gather_output_layer_early(model, output_layer)
 
     if config_declares_multimodality(getattr(model, "config", None)):

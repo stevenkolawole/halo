@@ -10,7 +10,11 @@ optimizer steps the chunk as it steps FSDP2's shard.
 
 ``HALO_FSDP_EARLY_OUTPUT_LAYER``: the output layer shares the root's shard group, gathered before the forward and
 reduced after the whole backward. As a group of its own it is gathered while the layers below it run, and reduced when
-the backward leaves it."""
+the backward leaves it.
+
+``HALO_FSDP_REPLICATE_DENSE`` (off by default): every rank holds the whole of each parameter FSDP2 would shard, so no
+gather runs and each group's gradient is averaged by one all-reduce as the backward leaves it. ``1`` keeps the input
+embedding on its rows where ``HALO_FSDP_EMBEDDING_ROWS`` holds; ``embedding`` replicates the embedding too."""
 
 import torch
 import torch.distributed as dist
@@ -24,9 +28,28 @@ from halo.runtime.dtensor import to_local
 
 EMBEDDING_ROWS_ENV = "HALO_FSDP_EMBEDDING_ROWS"
 EARLY_OUTPUT_LAYER_ENV = "HALO_FSDP_EARLY_OUTPUT_LAYER"
+REPLICATE_DENSE_ENV = "HALO_FSDP_REPLICATE_DENSE"
+
+
+def resolve_replicate_dense() -> str | None:
+    """``None`` (shard), ``"rows"`` (replicate, the embedding still on its rows) or ``"embedding"`` (replicate it too)."""
+    value = (env_str(REPLICATE_DENSE_ENV) or "0").strip().lower()
+    if value in ("0", "false", "off"):
+        return None
+    if value in ("1", "true", "on"):
+        return "rows"
+    if value == "embedding":
+        return "embedding"
+    raise ValueError(f"{REPLICATE_DENSE_ENV}={value!r}: expected 0, 1 or embedding.")
 
 
 def embedding_rows_enabled() -> bool:
+    if resolve_replicate_dense() == "embedding":
+        if env_flag(EMBEDDING_ROWS_ENV, default=False):
+            raise ValueError(
+                f"{EMBEDDING_ROWS_ENV}=1 cannot hold while {REPLICATE_DENSE_ENV}=embedding replicates it."
+            )
+        return False
     return env_flag(EMBEDDING_ROWS_ENV, default=True)
 
 
