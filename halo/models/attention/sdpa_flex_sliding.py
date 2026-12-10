@@ -495,7 +495,7 @@ def _wide_tree_call(
 ) -> bool:
     """Whether a tree call is the 512-wide global call the tree warm-up compiled for ``module``."""
     call = attention_call(module)
-    if call is None or not query.is_cuda or not _wide_tree_runs(call):
+    if call is None or query.device.type != "cuda" or not _wide_tree_runs(call):
         return False
     made = (query.shape[1], key.shape[1], query.shape[-1], value.shape[-1], scaling)
     return (
@@ -607,7 +607,7 @@ def _flash_sliding_kernel(query: torch.Tensor, value: torch.Tensor, sliding_wind
     flash takes, 16-bit inputs after autocast."""
     if (
         sliding_window is None
-        or not query.is_cuda
+        or query.device.type != "cuda"  # a CUDA-like stand-in has no capability to read
         or query.shape[0] != 1
         or query.shape[-1] != value.shape[-1]
         or query.shape[-1] > FLASH_MAX_HEAD_DIM
