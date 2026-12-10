@@ -1,12 +1,14 @@
 """The flex-sliding backend reads head widths per layer, in the resolver's wide-head check and the warm-up's calls.
 A heterogeneous ``config.head_dim`` raises a ``RuntimeError``, which ``getattr(..., None)`` does not catch."""
 
+import types
+
 import pytest
 from transformers import Gemma4ForCausalLM, Gemma4TextConfig, MistralConfig
 from transformers.models.gemma4.modeling_gemma4 import Gemma4TextAttention
 
-from halo.models.attention.layout import AttentionCall
 from halo.models.attention import sdpa_flex_sliding
+from halo.models.attention.layout import AttentionCall
 from halo.models.attention.sdpa_flex_sliding import flex_attention_calls
 from halo.models.attention.selection import FLASH_MAX_HEAD_DIM, has_head_dim_beyond_flash
 from tests.common.models import TINY_GEMMA4_WIDE_HEAD_CONFIG
@@ -53,7 +55,9 @@ def test_the_warmup_compiles_what_the_sliding_layers_call_with():
 WIDE_CALL = AttentionCall(16, 2, 512, 512, None, 1.0, None)
 
 
-@pytest.mark.parametrize(("capability", "runs"), [((9, 0), True), ((10, 0), True), ((10, 3), True), ((12, 0), False), ((8, 0), False)])
+@pytest.mark.parametrize(
+    ("capability", "runs"), [((9, 0), True), ((10, 0), True), ((10, 3), True), ((12, 0), False), ((8, 0), False)]
+)
 def test_wide_tree_calls_run_on_hopper_and_blackwell_datacenter_cards(monkeypatch, capability, runs):
     monkeypatch.setattr(sdpa_flex_sliding.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(sdpa_flex_sliding.torch.cuda, "get_device_capability", lambda *_: capability)
@@ -65,7 +69,9 @@ def test_a_wide_warmup_that_fails_off_hopper_leaves_the_global_calls_on_matmul(m
     monkeypatch.setattr(sdpa_flex_sliding.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(sdpa_flex_sliding.torch.cuda, "get_device_capability", lambda *_: (10, 0))
     monkeypatch.setattr(sdpa_flex_sliding, "_wide_tree_failed", False)
-    monkeypatch.setattr(sdpa_flex_sliding, "effective_attn_implementation", lambda _: sdpa_flex_sliding.SDPA_FLEX_SLIDING)
+    monkeypatch.setattr(
+        sdpa_flex_sliding, "effective_attn_implementation", lambda _: sdpa_flex_sliding.SDPA_FLEX_SLIDING
+    )
     monkeypatch.setattr(sdpa_flex_sliding, "flex_attention_calls", lambda _: set())
     monkeypatch.setattr(sdpa_flex_sliding, "attention_calls", lambda _: {WIDE_CALL})
     monkeypatch.setattr(sdpa_flex_sliding, "interval_block_mask", lambda *_: None)
@@ -74,7 +80,11 @@ def test_a_wide_warmup_that_fails_off_hopper_leaves_the_global_calls_on_matmul(m
         raise RuntimeError("out of resource: shared memory")
 
     monkeypatch.setattr(sdpa_flex_sliding, "_warm_call", too_big)
-    sdpa_flex_sliding.warm_flex_tree_kernels(object(), dtype=sdpa_flex_sliding.torch.bfloat16, device=sdpa_flex_sliding.torch.device("cpu"))
+    sdpa_flex_sliding.warm_flex_tree_kernels(
+        types.SimpleNamespace(config=None),
+        dtype=sdpa_flex_sliding.torch.bfloat16,
+        device=sdpa_flex_sliding.torch.device("cpu"),
+    )
     assert sdpa_flex_sliding._wide_tree_failed is True
     assert sdpa_flex_sliding._wide_tree_runs(WIDE_CALL) is False
 
@@ -83,13 +93,19 @@ def test_a_wide_warmup_that_fails_on_hopper_still_raises(monkeypatch):
     monkeypatch.setattr(sdpa_flex_sliding.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(sdpa_flex_sliding.torch.cuda, "get_device_capability", lambda *_: (9, 0))
     monkeypatch.setattr(sdpa_flex_sliding, "_wide_tree_failed", False)
-    monkeypatch.setattr(sdpa_flex_sliding, "effective_attn_implementation", lambda _: sdpa_flex_sliding.SDPA_FLEX_SLIDING)
+    monkeypatch.setattr(
+        sdpa_flex_sliding, "effective_attn_implementation", lambda _: sdpa_flex_sliding.SDPA_FLEX_SLIDING
+    )
     monkeypatch.setattr(sdpa_flex_sliding, "flex_attention_calls", lambda _: set())
     monkeypatch.setattr(sdpa_flex_sliding, "attention_calls", lambda _: {WIDE_CALL})
     monkeypatch.setattr(sdpa_flex_sliding, "interval_block_mask", lambda *_: None)
     monkeypatch.setattr(sdpa_flex_sliding, "_warm_call", lambda *_, **__: (_ for _ in ()).throw(RuntimeError("bug")))
     with pytest.raises(RuntimeError):
-        sdpa_flex_sliding.warm_flex_tree_kernels(object(), dtype=sdpa_flex_sliding.torch.bfloat16, device=sdpa_flex_sliding.torch.device("cpu"))
+        sdpa_flex_sliding.warm_flex_tree_kernels(
+            types.SimpleNamespace(config=None),
+            dtype=sdpa_flex_sliding.torch.bfloat16,
+            device=sdpa_flex_sliding.torch.device("cpu"),
+        )
 
 
 if __name__ == "__main__":

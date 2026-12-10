@@ -854,8 +854,10 @@ def warm_flex_tree_kernels(model: torch.nn.Module, *, dtype: torch.dtype, device
             _warm_call(call, block_mask, q_len, kv_len, dtype=dtype, device=device)
         except Exception as error:  # noqa: BLE001  (Inductor raises several types for a kernel that does not fit)
             _wide_tree_failed = True
-            logger.warning(f"{SDPA_FLEX_SLIDING}: the 512-wide FlexAttention tiles did not compile on this GPU "
-                           f"({type(error).__name__}: {str(error)[:200]}); global tree calls stay on the matmul path")
+            logger.warning(
+                f"{SDPA_FLEX_SLIDING}: the 512-wide FlexAttention tiles did not compile on this GPU "
+                f"({type(error).__name__}: {str(error)[:200]}); global tree calls stay on the matmul path"
+            )
     _warmed_deterministic = torch.are_deterministic_algorithms_enabled()
     logger.info(f"Compiled the {SDPA_FLEX_SLIDING} FlexAttention kernels of {len(calls)} call(s) on tree rows")
 
