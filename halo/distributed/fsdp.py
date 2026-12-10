@@ -24,6 +24,11 @@ from torch.distributed.utils import _apply_to_tensors
 from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
+from halo.distributed.transfer_savings import (
+    gather_output_layer_early,
+    keep_embedding_rows_on_their_owners,
+    output_layer_for_its_own_group,
+)
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import (
@@ -347,9 +352,16 @@ def apply_fsdp2_per_layer(
     # severs the tie, leaving each half with half the gradient.
     root_reserved = _tied_parameters(model) if model is not embed_backbone else IdentityParamSet()
 
+    # Its rows travel on their own, so its parameter stays out of every shard group.
+    embedding_rows = keep_embedding_rows_on_their_owners(model, dp_mesh)
+    row_fetched = IdentityParamSet(() if embedding_rows is None else (embedding_rows,))
+
     def _left_out(modules: tuple[nn.Module, ...], reserved: "IdentityParamSet") -> "IdentityParamSet":
         return IdentityParamSet(
-            p for module in modules for p in module.parameters() if p in ignored_params or p in reserved
+            p
+            for module in modules
+            for p in module.parameters()
+            if p in ignored_params or p in reserved or p in row_fetched
         )
 
     def _shard(*modules: nn.Module, reserved: "IdentityParamSet") -> None:
@@ -402,8 +414,14 @@ def apply_fsdp2_per_layer(
 
     # With no reachable layer list the root is sharded anyway, or nothing would sync its gradients.
     if model is not embed_backbone or layers is None:
+        output_layer = output_layer_for_its_own_group(model)
+        if output_layer is not None:
+            _shard(output_layer, reserved=IdentityParamSet())
+            sharded += 1
         _shard(model, reserved=IdentityParamSet())
         sharded += 1
+        if output_layer is not None:
+            gather_output_layer_early(model, output_layer)
 
     if config_declares_multimodality(getattr(model, "config", None)):
         for module in {embed_backbone, model}:

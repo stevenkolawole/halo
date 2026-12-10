@@ -281,6 +281,55 @@ def _split_form(module, query, key, value, plan, *, dropout=0.0, scaling=None, s
     return _MergeAncestors.apply(out, lse, out_anc, lse_anc, index).unsqueeze(0), None
 
 
+_DUMPED_CALLS: list[int] = []
+_NOTED: list[int] = []
+
+
+def _note_branch(module, plan, kwargs) -> None:
+    """Under ``HALO_DUMP_ATTENTION``, one line per call of layer 0 for the first 4 calls: whether a plan arrived and
+    which kwargs did (round 7 of runs/why/dual_loss_check.md). Diagnosis only."""
+    import json
+    import os
+
+    folder = os.environ.get("HALO_DUMP_ATTENTION")
+    if not folder or getattr(module, "layer_idx", None) != 0 or len(_NOTED) >= 4:
+        return
+    os.makedirs(folder, exist_ok=True)
+    line = {
+        "rank": int(os.environ.get("RANK", "0")), "call": len(_NOTED), "grad": torch.is_grad_enabled(),
+        "plan": None if plan is None else sorted(plan), "kwargs": sorted(kwargs),
+        "sliding_window": kwargs.get("sliding_window"), "module": type(module).__name__,
+    }
+    with open(f"{folder}/branches.jsonl", "a") as out:
+        out.write(json.dumps(line) + "\n")
+    _NOTED.append(1)
+
+
+def _dump_attention_call(module, query, key, value, plan, part, out, kwargs) -> None:
+    """Under ``HALO_DUMP_ATTENTION=<folder>``, the first forward's calls of layer 0's sliding attention, whole: q, k, v
+    as the kernel gets them, the plan part, and the output (runs/why/dual_loss_check.md, round 6). Diagnosis only."""
+    import os
+
+    folder = os.environ.get("HALO_DUMP_ATTENTION")
+    if not folder or getattr(module, "layer_idx", None) != 0 or len(_DUMPED_CALLS) >= 2 or not torch.is_grad_enabled():
+        return
+    rank = int(os.environ.get("RANK", "0"))
+    os.makedirs(folder, exist_ok=True)
+    cpu = lambda t: t.detach().to("cpu") if torch.is_tensor(t) else t  # noqa: E731
+    torch.save(
+        {
+            "query": cpu(query), "key": cpu(key), "value": cpu(value), "out": cpu(out),
+            "part": {k: cpu(v) for k, v in part.items()},
+            "cu_seqlens_q": cpu(plan["cu_seqlens_q"]), "max_seqlen_q": plan["max_seqlen_q"],
+            "sliding_window": kwargs.get("sliding_window"), "scaling": kwargs.get("scaling"),
+            "s_aux": cpu(kwargs.get("s_aux")),
+            "kwargs": sorted(k for k in kwargs),
+        },
+        f"{folder}/rank{rank}_call{len(_DUMPED_CALLS)}.pt",
+    )
+    _DUMPED_CALLS.append(1)
+
+
 class TreeAttentionRegistry(FlashInterfaceViewBase):
     """A plan without attention parts describes plain documents, which the stock interface isolates by itself.
     ``sdpa_flex_sliding`` reads the plan itself."""
@@ -289,6 +338,7 @@ class TreeAttentionRegistry(FlashInterfaceViewBase):
         @functools.wraps(fn)
         def with_tree_plan(module, query, key, value, attention_mask, **kwargs):
             plan = kwargs.pop(TREE_ATTENTION_KEY, None)
+            _note_branch(module, plan, kwargs)
             if plan is not None and "sparse" in plan:
                 # A sparse family's plan carries no flash parts, so a flash layer would run it as one sequence.
                 raise ValueError(
@@ -296,8 +346,17 @@ class TreeAttentionRegistry(FlashInterfaceViewBase):
                 )
             if plan is None or "full" not in plan:
                 return fn(module, query, key, value, attention_mask, **kwargs)
+            if (stash := plan.get("kv_stash")) is not None:
+                # A pipeline chunk: its keys follow the earlier chunks' keys of this layer, which its plan indexes.
+                earlier = stash.setdefault(id(module), [])
+                earlier.append((key, value))
+                if len(earlier) > 1:
+                    key = torch.cat([k for k, _ in earlier], dim=2)
+                    value = torch.cat([v for _, v in earlier], dim=2)
             if kwargs.get("sliding_window") is not None:
-                return _gather_form(fn, module, query, key, value, plan, plan["sliding"], **kwargs)
+                out = _gather_form(fn, module, query, key, value, plan, plan["sliding"], **kwargs)
+                _dump_attention_call(module, query, key, value, plan, plan["sliding"], out[0], kwargs)
+                return out
             if "q_index" in plan["full"]:
                 return _split_form(module, query, key, value, plan, **kwargs)
             return _gather_form(fn, module, query, key, value, plan, plan["full"], **kwargs)

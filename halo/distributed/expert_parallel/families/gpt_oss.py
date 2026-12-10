@@ -7,6 +7,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
+from halo.kernels.expert_bias_fold import BiasedGluCombine, BiasedWeightedUnpermute, bias_fold_applies
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 from halo.kernels.moe_permute import MoEExpertBiasGather
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
@@ -99,7 +100,23 @@ class EPGptOssMoELayer(EPMoELayerBase):
         B, S, H = hidden_states.shape
         input_dtype = hidden_states.dtype
         flat = hidden_states.view(-1, H)
+        logits, weights, experts = self._route(flat)
+        result = self._dispatch_compute_combine(flat, experts, weights, input_dtype)
+        return result.view(B, S, H), logits.to(input_dtype)
 
+    def dual_stages(self, hidden_states: torch.Tensor, *, second: bool):
+        """:meth:`forward`'s routed output in the stages of :meth:`_dispatch_compute_combine_stages`, for
+        ``HALO_EP_DUAL_BATCH``. The router logits, which the decoder layer drops, are not returned."""
+        B, S, H = hidden_states.shape
+        flat = hidden_states.view(-1, H)
+        _, weights, experts = self._route(flat)
+        result = yield from self._dispatch_compute_combine_stages(
+            flat, experts, weights, hidden_states.dtype, second=second
+        )
+        return result.view(B, S, H)
+
+    def _route(self, flat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Router logits, gate weights and expert ids of each token."""
         bias = getattr(self, BALANCING_BIASES_ATTR, None)
         with torch.amp.autocast("cuda", enabled=False):
             router_input = self._router_input(flat)
@@ -115,9 +132,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
                     )
                 logits, weights, experts = router_out
                 experts, weights = self._replay_router_choice(logits, experts.long(), weights.float())
-
-        result = self._dispatch_compute_combine(flat, experts, weights, input_dtype)
-        return result.view(B, S, H), logits.to(input_dtype)
+        return logits, weights, experts
 
     def _expert_forward(self, idx: int, x: torch.Tensor) -> torch.Tensor:
         """One local expert from this rank's layout: ETP keeps gate/up de-interleaved, every other mode interleaved."""
@@ -136,6 +151,32 @@ class EPGptOssMoELayer(EPMoELayerBase):
 
     def _deinterleaved_gate_up_attrs(self) -> tuple[str, str]:
         return ("gate_proj_gmm", "up_proj_gmm") if hasattr(self, "gate_proj_gmm") else ("gate_proj", "up_proj")
+
+    # The three expert biases are added inside the GLU combine and the weighted unpermute, where their kernels cover
+    # the layer; off, or elsewhere, each is gathered and added to its product.
+    bias_fold: bool = True
+
+    def _compute_experts_grouped(self, tokens, experts, weights, output_dtype, *, recv_counts):
+        gate_attr, up_attr = self._deinterleaved_gate_up_attrs()
+        biases = [getattr(self, f"{attr}_bias", None) for attr in (gate_attr, up_attr, "down_proj")]
+        if not (self.bias_fold and tokens.shape[0] and bias_fold_applies(self._gptoss_glu, output_dtype, *biases)):
+            return super()._compute_experts_grouped(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
+        sorted_tokens, offs, sorted_token_idx, sorted_weights, eids, inv_map = self._sort_tokens_for_grouped_mm(
+            tokens, experts, weights, recv_counts=recv_counts
+        )
+        with torch.amp.autocast("cuda", dtype=output_dtype):
+            gate = self._expert_proj(sorted_tokens, gate_attr, offs, output_dtype)
+            up = self._expert_proj(sorted_tokens, up_attr, offs, output_dtype)
+            gated = BiasedGluCombine.apply(gate, up, biases[0], biases[1], eids, self._gptoss_glu)
+            down = self._expert_proj(gated.to(output_dtype), "down_proj", offs, output_dtype)
+        return BiasedWeightedUnpermute.apply(
+            down.to(output_dtype).contiguous(),
+            biases[2],
+            eids,
+            sorted_weights.to(output_dtype),
+            sorted_token_idx,
+            inv_map,
+        )
 
     def _grouped_expert_ffn(
         self,

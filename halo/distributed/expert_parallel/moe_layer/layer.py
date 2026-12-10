@@ -9,6 +9,8 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from typing import ClassVar
 
+import os
+
 import torch
 import torch.nn as nn
 
@@ -23,6 +25,7 @@ from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
 from halo.env import env_flag
 from halo.hardware import current_device
+from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.family_specs import MoEFamilySpec
 from halo.runtime.ranks import is_global_main_process
 
@@ -316,6 +319,7 @@ class EPMoELayerBase(
         inside it, the strided ETP all-reduce couples DeepEP dispatch groups and times out their barrier."""
         # Before the dispatch, not inside the span: a first-call trace between dispatch and combine
         # stalls every peer in DeepEP's barrier.
+        experts = _forced_skew(experts, self.experts_per_rank)
         self._warm_expert_kernels(flat.device, input_dtype, flat.shape[-1], experts.shape[1])
 
         self._record_expert_load(experts)
@@ -358,6 +362,67 @@ class EPMoELayerBase(
 
         return combined
 
+    def _dispatch_compute_combine_stages(
+        self,
+        flat: torch.Tensor,
+        experts: torch.Tensor,
+        weights: torch.Tensor,
+        input_dtype: torch.dtype,
+        *,
+        second: bool,
+    ):
+        """:meth:`_dispatch_compute_combine` for ``HALO_EP_DUAL_BATCH``, paused after each stage so a caller can run each
+        on its own stream. Yields the tensors each stage made for the next: the routed tokens (compute), the received
+        tokens (communication), the expert outputs (compute); returns the combined output (communication). ``second``
+        dispatches through a second dispatcher, whose arena may be in flight beside the first's."""
+        if self.expert_tp_size > 1 or self._capture_routing:
+            raise ValueError("HALO_EP_DUAL_BATCH supports neither expert tensor parallelism nor routing capture.")
+        if active_recompute_scope() is not None:
+            raise ValueError(
+                "HALO_EP_DUAL_BATCH needs gradient checkpointing off: a recompute replays by layer, not by half."
+            )
+        experts = _forced_skew(experts, self.experts_per_rank)
+        dispatcher = self.second_dispatcher() if second else self.dispatcher
+        self._warm_expert_kernels(flat.device, input_dtype, flat.shape[-1], experts.shape[1])
+        self._record_expert_load(experts)
+        flat = self._rank_uniform_dispatch_input(flat, weights)
+        if self.expert_seats is not None:
+            experts = self.expert_seats.route(experts)
+        yield flat, experts, weights
+
+        with self._perf("ep.dispatch"):
+            recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = dispatcher.dispatch(
+                flat, experts, weights, owner=self
+            )
+        if self.expert_seats is not None and self.training:
+            self.expert_seats.record(recv_counts)
+        yield recv_x, recv_topk_idx, recv_topk_weights
+
+        with self._perf("ep.expert_compute"):
+            output = self._compute_experts(
+                recv_x, recv_topk_idx, recv_topk_weights, input_dtype, recv_counts=recv_counts
+            )
+        yield output, recv_topk_weights
+
+        with self._perf("ep.combine"):
+            return dispatcher.combine(output, recv_topk_weights, handle, owner=self)
+
+    def second_dispatcher(self) -> DeepEPDispatcher:
+        """The dispatcher of the second micro-batch under ``HALO_EP_DUAL_BATCH``, built on first use."""
+        if getattr(self, "_second_dispatcher", None) is None:
+            first = self.dispatcher
+            self._second_dispatcher = DeepEPDispatcher(
+                first.ep_config, first.num_experts, first.hidden_dim, second_lane=True
+            )
+        return self._second_dispatcher
+
+    def reserve_dual_capacity(self, num_tokens: int) -> None:
+        """COLLECTIVE over the EP group on the forward's first layer: size both dispatchers for the larger half, since
+        the capacity is fixed by the forward's first dispatch."""
+        for dispatcher in (self.dispatcher, self.second_dispatcher()):
+            if not dispatcher._noop:
+                dispatcher.reserve(num_tokens, self.top_k)
+
     def _rank_uniform_dispatch_input(self, flat: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
         """``flat`` as a grad-requiring leaf when the experts train but no dispatch operand needs grad, so every rank
         builds the same dispatch/combine backward nodes."""
@@ -376,3 +441,15 @@ def named_ep_layers(model: nn.Module) -> list[tuple[str, EPMoELayerBase]]:
     """This model's EP layers as ``(module path, layer)``. By ``isinstance``, since a PEFT ``modules_to_save`` wrapper
     forwards ``__getattr__`` to the layer it holds and a probe would match it too."""
     return [(name, module) for name, module in model.named_modules() if isinstance(module, EPMoELayerBase)]
+
+
+def _forced_skew(experts: torch.Tensor, experts_per_rank: int) -> torch.Tensor:
+    """Under ``HALO_EP_FORCE_SKEW=f``, about a share ``f`` of tokens (chosen by their own routing, so any layout picks
+    the same ones) sent to distinct experts of rank 0, for timing a skewed exchange. Changes the maths: timing only."""
+    share = float(os.environ.get("HALO_EP_FORCE_SKEW", "0") or 0)
+    if share <= 0:
+        return experts
+    k = experts.shape[1]
+    picked = (experts.sum(dim=1) % 100) < int(share * 100)
+    local = (experts[:, :1] + torch.arange(k, device=experts.device)) % experts_per_rank
+    return torch.where(picked[:, None], local.to(experts.dtype), experts)

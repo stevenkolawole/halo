@@ -188,6 +188,11 @@ class _ElasticArena(_Arena):
         return [*self._retired, *super()._owned_buffers()]
 
 
+class _SecondElasticArena(_ElasticArena):
+    """The second micro-batch's arena under ``HALO_EP_DUAL_BATCH``: its dispatch is in flight while the first one's
+    is, so the two may not share a buffer. The class name keeps its registry key apart from the first's."""
+
+
 class _LegacyArena(_Arena):
     """A DeepEP V1 ``Buffer``: a fixed chunked pipeline sized by hidden and ep_size, never grown, so
     every layer on the group shares one whatever the capacity dedup is set to."""
@@ -293,7 +298,8 @@ class _ElasticBackend(DeepEPBackend):
             self._arena.release(free_buffer=True)
             self._arena = None
         if self._arena is None:
-            self._arena = _ElasticArena.acquire(
+            arena_class = _SecondElasticArena if d.second_lane else _ElasticArena
+            self._arena = arena_class.acquire(
                 d.dispatch_group, self._padded_hidden, num_topk, DEEPEP_NUM_QPS, deterministic
             )
         # A shared arena already holding `needed` is reused as it is; only a build or grow takes headroom.
@@ -461,6 +467,8 @@ class _LegacyBackend(DeepEPBackend):
         for cfg in (buffer_cls.get_dispatch_config(d.ep_size), buffer_cls.get_combine_config(d.ep_size)):
             num_nvl_bytes = max(num_nvl_bytes, cfg.get_nvl_buffer_size_hint(hidden_bytes, d.ep_size))
         # The byte size is the whole shape: it already folds in hidden, ep_size and the SM pin.
+        if d.second_lane:
+            raise ValueError("HALO_EP_DUAL_BATCH needs ep_buffer_backend='elastic': the legacy Buffer is one per group.")
         self._arena = _LegacyArena.acquire(d.dispatch_group, num_nvl_bytes)
         if self._arena.ensure():
             logger.info(

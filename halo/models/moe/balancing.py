@@ -283,6 +283,11 @@ def expert_load_token_weights(weights: torch.Tensor | None) -> Iterator[None]:
         _expert_load_weights.reset(token)
 
 
+def current_expert_load_token_weights() -> torch.Tensor | None:
+    """The token weights :func:`expert_load_token_weights` set for this forward, or ``None``."""
+    return _expert_load_weights.get()
+
+
 def resolve_expert_load_weights(indices: torch.Tensor) -> torch.Tensor | None:
     weights = _expert_load_weights.get()
     if weights is None:
