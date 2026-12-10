@@ -56,11 +56,14 @@ LENGTHS = ((30, 9), (20, 12), (44, 20), (25, 3), (2, 1), (4, 6), (3, 2), (5, 4))
 
 
 @pytest.fixture(autouse=True)
-def segment_kernels(monkeypatch):
-    _install_segment_kernels(monkeypatch)
+def segment_kernels(monkeypatch) -> list[bool]:
+    """Per gated delta layer call with markers, whether fla was handed its chunk table."""
+    chunk_tables = []
+    _install_segment_kernels(monkeypatch, chunk_tables)
+    return chunk_tables
 
 
-def _install_segment_kernels(patch) -> None:
+def _install_segment_kernels(patch, chunk_tables: list[bool] | None = None) -> None:
     forward = Qwen3_5GatedDeltaNet.forward
 
     def per_document(self, hidden_states, cache=None, attention_mask=None, seq_idx=None, cu_seq_lens_q=None, **kwargs):
@@ -70,7 +73,10 @@ def _install_segment_kernels(patch) -> None:
         lengths = cu_seq_lens_q.diff().tolist()
         bounds = torch.tensor([0, *itertools.accumulate(lengths)], dtype=cu_seq_lens_q.dtype).as_subclass(HostCopy)
         expected = prepare_chunk_indices(bounds, segment_markers.GATED_DELTA_CHUNK_SIZE)
-        assert torch.equal(kwargs["chunk_indices"], expected), "fla would read another chunk table than its own"
+        given = kwargs.get("chunk_indices")
+        assert given is None or torch.equal(given, expected), "fla would read another chunk table than its own"
+        if chunk_tables is not None:
+            chunk_tables.append(given is not None)
         documents = hidden_states.split(lengths, dim=1)
         return torch.cat([forward(self, document) for document in documents], dim=1)
 
@@ -340,17 +346,22 @@ def test_flat_logprobs_equal_the_padded_plane_bitwise(tmp_path, monkeypatch, fam
     ("family", "attn", "stored"), [("qwen3_5", FA2, False), ("qwen3_5", "sdpa", True), ("qwen3", FA2, False)]
 )
 def test_the_host_layout_trains_the_device_layouts_step_bitwise(
-    tmp_path, monkeypatch, family, attn, stored, loss_type
+    tmp_path, monkeypatch, segment_kernels, family, attn, stored, loss_type
 ):
     """Read off one host copy of the masks, with TRL's metric reads held until logging, the step's loss, every metric
     and every gradient equal those of the layout read off the device masks under TRL's own loss."""
     trainer = _trainer(tmp_path, family, attn, loss_type=loss_type, precompute_ref_log_probs=stored)
+    segment_kernels.clear()
     for rows in (range(BATCH), range(BATCH, 2 * BATCH)):
         batch = _batch(trainer, rows)
         monkeypatch.setenv(flat_kto.HOST_LAYOUT_ENV, "0")
         device, device_grads = _step(trainer, batch)
+        assert not any(segment_kernels), "off, the forward takes no chunk table"
+        segment_kernels.clear()
         monkeypatch.setenv(flat_kto.HOST_LAYOUT_ENV, "1")
         host, host_grads = _step(trainer, batch)
+        assert all(segment_kernels) and bool(segment_kernels) == (family == "qwen3_5")
+        segment_kernels.clear()
         assert list(host) == list(device) and "rewards/margins" in host and "logits/rejected" in host
         for name, value in device.items():
             assert torch.equal(torch.as_tensor(host[name]), torch.as_tensor(value)), name
@@ -376,7 +387,7 @@ def test_logged_metrics_are_the_deferred_steps_in_order(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("loss_type", ["kto", "apo_zero_unpaired"])
-def test_a_training_step_reads_the_device_once(tmp_path, monkeypatch, loss_type):
+def test_a_training_step_reads_the_device_once(tmp_path, monkeypatch, segment_kernels, loss_type):
     """Qwen3.5's joined rows with kept layers, as the entry trains them: one copy of the masks to the host, and no other
     read of a device value by Halo, TRL or fla (transformers' test of the row for packing aside)."""
     monkeypatch.setenv(flat_kto.HOST_LAYOUT_ENV, "1")
@@ -403,6 +414,7 @@ def test_a_training_step_reads_the_device_once(tmp_path, monkeypatch, loss_type)
         if place not in outside:
             sites[f"{read} @ {place}"] = sites.get(f"{read} @ {place}", 0) + count
     assert sites == {"cpu @ flat_kto.py": 1}
+    assert segment_kernels and all(segment_kernels), "every gated delta layer takes fla's chunk table from the host"
 
 
 if __name__ == "__main__":

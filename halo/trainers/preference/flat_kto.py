@@ -4,6 +4,7 @@ host copy of its masks, and its loss is TRL's op for op with the metrics held on
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
@@ -23,6 +24,7 @@ from halo.data.completion_spans import completion_labels
 from halo.env import env_flag
 from halo.hardware import supports_flash_attention
 from halo.model_loading.model_preparation import apply_family_patches
+from halo.models.attention.layout import has_gated_delta_net_layers
 from halo.models.attention.selection import (
     effective_attn_implementation,
     has_attention_logit_softcap,
@@ -31,6 +33,7 @@ from halo.models.attention.selection import (
 )
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.kept_layers import CUDA_MEMORY, DeviceMemory, KeptLayers
+from halo.models.segment_markers import SegmentMarkers
 from halo.runtime.collectives import all_gather_cat
 from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 from halo.trainers.preference.flat_logits import scoring_flat_logits, stand_in
@@ -387,9 +390,12 @@ class FlatKTOMixin:
         off it, and its completion masks are cut as the yielded ones are."""
         prefixes = [prefix for prefix in (_ANSWERS, _KL) if f"{prefix}input_ids" in inputs]
         cuts, answers, running = [], dict(inputs), []
+        # Built on the host, fla's chunk table spares each forward fla's own read of the device bounds.
+        chunk_indices = host is not None and has_gated_delta_net_layers(self.model.config)
+        markers = dataclasses.replace(self._segment_markers, chunk_indices=chunk_indices)
         for prefix in prefixes:
             other_than = cuts[0].input_ids.size(1) if cuts else None
-            cuts.append(self._cut_rows(inputs, host or inputs, prefix, other_than))
+            cuts.append(self._cut_rows(inputs, host or inputs, markers, prefix, other_than))
         for prefix, cut in zip(prefixes, cuts, strict=True):
             answers |= {f"{prefix}input_ids": cut.input_ids, f"{prefix}completion_mask": cut.completion_mask}
             if host is not None:
@@ -439,7 +445,12 @@ class FlatKTOMixin:
                 hook.remove()
 
     def _cut_rows(
-        self, inputs: dict[str, torch.Tensor], masks: dict[str, torch.Tensor], prefix: str, other_than: int | None
+        self,
+        inputs: dict[str, torch.Tensor],
+        masks: dict[str, torch.Tensor],
+        markers: SegmentMarkers,
+        prefix: str,
+        other_than: int | None,
     ) -> _CutRows:
         """The layout is read off ``masks``, the batch or its host copy; a host one costs no device read. ``other_than``
         is a width these rows must not have; they get one unscored column more instead."""
@@ -448,14 +459,14 @@ class FlatKTOMixin:
         lengths = attention_mask.sum(dim=1)
         starts = (lengths - completion_mask.sum(dim=1) - 1).clamp(min=0)
         # completion_labels holds a label exactly where completion_mask is set.
-        layout = mask_layout(attention_mask, completion_mask.bool(), self._segment_markers)
+        layout = mask_layout(attention_mask, completion_mask.bool(), markers)
         row = flatten_pairs(
             input_ids,
             inputs[f"{prefix}attention_mask"],
             completion_labels(input_ids, inputs[f"{prefix}completion_mask"]),
             None,
             config=self.model.config,
-            markers=self._segment_markers,
+            markers=markers,
             scored_only=True,
             layout=layout.to(device),
         )

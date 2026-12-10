@@ -16,7 +16,6 @@ from halo.kernels.logprobs import LABEL_IGNORE_INDEX, next_token_targets
 from halo.model_loading.dtype import resolve_training_dtype
 from halo.model_loading.parallel.whole_model import warm_tree_attention_kernels
 from halo.models.attention.gpt_oss_sinks import is_sink_key
-from halo.models.attention.layout import has_gated_delta_net_layers
 from halo.models.attention.selection import effective_attn_implementation, is_flash_attn_implementation
 from halo.models.attention.tree import install_tree_attention, resolve_tree_plan_options
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
@@ -70,12 +69,11 @@ def takes_logits_to_keep(model: nn.Module) -> bool:
 def flat_row_markers(config) -> SegmentMarkers:
     """``position_ids`` alone keep the flattened row's documents apart in attention; these are the segment markers this
     family's conv / linear-attention mixers read on top. A flash backend takes the varlen set too, which every attention
-    layer would otherwise derive from ``position_ids``, each a host read, and a gated delta rule fla's chunk table."""
+    layer would otherwise derive from ``position_ids``, each a host read."""
     markers = segment_markers_for(config)
     return SegmentMarkers(
         seq_idx=markers.seq_idx,
         cu_seq_lens=markers.cu_seq_lens or is_flash_attn_implementation(effective_attn_implementation(config)),
-        chunk_indices=has_gated_delta_net_layers(config),
     )
 
 
