@@ -313,7 +313,7 @@ def _matmul_global_attention(
     if pad:
         key, value = (torch.nn.functional.pad(states, (0, 0, 0, pad)) for states in (key, value))
     q = query.reshape(batch * kv_heads, group * q_len, dim)
-    k = key.reshape(batch * kv_heads, kv_len, dim)
+    k = key.reshape(batch * kv_heads, kv_len + pad, dim)
     q, k = to_autocast_dtype(q, k)  # bmm's out_dtype form falls through autocast
     scores = _Fp32ScoreMatmul.apply(q, k.transpose(1, 2))
     if scaling != 1.0:
