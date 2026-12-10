@@ -112,6 +112,14 @@ SHAPE_CASES = [
 ]
 CASES = DENSE_CASES + PARTIAL_GC_CASES + SHAPE_CASES
 MESH_4_CASES = [Case(layers=3, gc=gc) for gc in ("nonreentrant", "reentrant")]
+# Trained with the forward prefetch off and on: the gathers move earlier, the arithmetic does not.
+PREFETCH_CASES = [
+    Case(layers=layers, gc=gc, raf=raf, rows=rows)
+    for layers in (3, 4)
+    for gc in ("off", "nonreentrant", "reentrant")
+    for raf in (False, True)
+    for rows in (1, 3)
+] + [Case(window="defer"), Case(window="keep"), Case(variant="lora", layers=3), Case(family="hybrid", layers=5, gc="nonreentrant")]
 
 
 def _rows(case: Case, step: int, micro: int, rank: int) -> list[torch.Tensor]:
@@ -339,6 +347,24 @@ def _train(case: Case, unit: int, mesh, tp_mesh=None) -> dict:
     return record
 
 
+def _prefetching_train(case: Case, unit: int, mesh, prefetch: bool) -> dict:
+    """``_train`` with the wrap's forward prefetch on or off, counting the all-gathers a prefetch issued."""
+    issued = []
+    original = _fsdp_param_group.FSDPParamGroup._prefetch_unshard
+
+    def counted(group, pass_type):
+        issued.append(pass_type)
+        return original(group, pass_type)
+
+    depths = fsdp.FORWARD_PREFETCH_UNITS if prefetch else dict.fromkeys(fsdp.FORWARD_PREFETCH_UNITS, 0)
+    with (
+        patch.object(fsdp, "FORWARD_PREFETCH_UNITS", depths),
+        patch.object(_fsdp_param_group.FSDPParamGroup, "_prefetch_unshard", staticmethod(counted)),
+    ):
+        record = _train(case, unit, mesh)
+    return record | {"forward_prefetches": issued.count("forward")}
+
+
 def _attempt(fn, *args, **kwargs) -> dict:
     """Every rank builds the same structure, so a raise is on all."""
     try:
@@ -432,6 +458,10 @@ def _worker(rank: int, out: str) -> None:
     for case in CASES:
         for unit in (1, *UNIT_SIZES):
             results["cases"][f"{case.name}|{unit}"] = _attempt(_train, case, unit, mesh)
+    for case in PREFETCH_CASES:
+        for depth in ("off", "on"):
+            unit = 1 if case.raf else fsdp.LAYERS_PER_UNIT
+            results["cases"][f"{case.name}|prefetch_{depth}"] = _attempt(_prefetching_train, case, unit, mesh, depth == "on")
     results["torch_group_hooks"] = _torch_group_hooks_case(mesh)
     results["no_recompute_registration"] = _no_recompute_registration_case(mesh)
     results["dtype_blind_units"] = _dtype_blind_units_case(mesh)
@@ -507,6 +537,28 @@ def test_every_fsdp2_state_settles_after_the_backward(runs, case):
         for unit in (1, *UNIT_SIZES):
             run = _ok(rank_runs["cases"][f"{case.name}|{unit}"], case.name)
             assert run["settled"] == [True] * STEPS, (unit, run["settled"])
+
+
+@pytest.mark.parametrize("case", PREFETCH_CASES, ids=lambda case: case.name)
+def test_the_forward_prefetch_trains_bit_for_bit_as_without_it(runs, case):
+    for rank_runs in runs:
+        off = _ok(rank_runs["cases"][f"{case.name}|prefetch_off"], case.name)
+        on = _ok(rank_runs["cases"][f"{case.name}|prefetch_on"], case.name)
+        for key in ("loss", "grads", "weights", "layout", "reduces", "settled"):
+            assert on[key] == off[key], f"{case.name}: {key} differs with the forward prefetch"
+        assert off["forward_prefetches"] == 0 and on["forward_prefetches"] > 0, (off, on)
+
+
+@pytest.mark.parametrize(("raf", "expected"), [(False, [[0, 1], [1], []]), (True, [[0], [1], [2], [3], []])])
+def test_each_group_prefetches_the_next_units_in_forward_order(single_rank_mesh, raf, expected):
+    """The backbone and each unit name the units after them, two ahead under ZeRO-2 and one under ZeRO-3."""
+    model, _ = _build(Case(gc="off"), None)
+    policy = mixed_precision_policy(torch.bfloat16, fp32_reduce=True, cast_forward_inputs=True)
+    apply_fsdp2_per_layer(model, single_rank_mesh, policy, raf, IdentityParamSet())
+    states = list(dict.fromkeys(layer._get_fsdp_state() for layer in model.model.layers))
+    owners = [model.model._get_fsdp_state(), *states]
+    found = [[states.index(target) for target in owner._states_to_forward_prefetch] for owner in owners]
+    assert found == expected, found
 
 
 @pytest.mark.parametrize("case", DENSE_CASES, ids=lambda case: case.name)

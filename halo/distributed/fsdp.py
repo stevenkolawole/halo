@@ -45,6 +45,9 @@ logger = logging.getLogger(__name__)
 # ZeRO-2 keeps every layer gathered from forward to backward anyway; under ZeRO-3 FSDP2 holds the running group and its
 # prefetch, so units would multiply the gathered window ZeRO-3 exists to bound.
 LAYERS_PER_UNIT = 2
+# Shard groups ahead whose all-gather a group's forward issues. ZeRO-2 keeps every group gathered until the backward,
+# so a deeper prefetch costs no memory there; under ZeRO-3 one group ahead is what FSDP2 holds by default.
+FORWARD_PREFETCH_UNITS = {False: 2, True: 1}
 
 
 class IdentityParamSet:
@@ -279,6 +282,17 @@ def _install_unit_hooks(unit: list[nn.Module]) -> None:
     last.register_forward_hook(last_post_forward)
 
 
+def _prefetch_forward_gathers(first: nn.Module, units: Sequence[nn.Module], reshard_after_forward: bool) -> None:
+    """Make ``first`` and each unit of ``units`` (decoder units in forward order) issue the next units' all-gathers from
+    their own pre-forward. Without it a unit's gather is issued when the host reaches that unit, so any host wait inside
+    the unit before it (a sync, a slow launch) leaves the gather exposed in front of the unit's compute."""
+    depth = FORWARD_PREFETCH_UNITS[reshard_after_forward]
+    for ahead, module in enumerate([first, *units]):
+        targets = [unit for unit in units[ahead : ahead + depth] if isinstance(unit, FSDPModule)]
+        if isinstance(module, FSDPModule) and targets:
+            module.set_modules_to_forward_prefetch(targets)
+
+
 def _agree_unsharded_grad_presence(group: FSDPParamGroup) -> None:
     """COLLECTIVE over the group's reduce: a rank whose batch holds no image reaches no tower parameter, so its
     reduce-scatter would take a smaller list than its peers' and fault or hang. Zero-filled where another rank holds a
@@ -394,6 +408,10 @@ def apply_fsdp2_per_layer(
             sharded += 1 + sum(len(splits[index]) for index in unit)
         _shard(embed_backbone, reserved=root_reserved)
         sharded += 1
+        # A looped model calls a unit more than once per forward, so "the next unit" has no fixed meaning there.
+        if all(layer_calls.get(id(layer), 1) == 1 for layer in trunk):
+            trunk_units = [layers[unit[0]] for unit in units if unit[0] < len(trunk)]
+            _prefetch_forward_gathers(embed_backbone, trunk_units, reshard_after_forward)
         if split_off and is_global_main_process():
             logger.info(
                 f"    - {len(split_off)} submodule(s) sharded as their own group for a uniform trainable "
