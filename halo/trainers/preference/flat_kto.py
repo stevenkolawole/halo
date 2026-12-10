@@ -16,6 +16,7 @@ from transformers.utils import is_flash_attn_2_available
 from trl.trainer.kto_trainer import DataCollatorForUnpairedPreference
 
 from halo.data.completion_spans import completion_labels
+from halo.env import env_flag
 from halo.hardware import supports_flash_attention
 from halo.model_loading.model_preparation import apply_family_patches
 from halo.models.attention.selection import (
@@ -28,6 +29,7 @@ from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.kept_layers import CUDA_MEMORY, DeviceMemory, KeptLayers
 from halo.runtime.collectives import all_gather_cat
 from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
+from halo.trainers.preference.flat_logits import scoring_flat_logits, stand_in
 from halo.trainers.preference.moved_pairs import plan_pairs
 from halo.trainers.preference.pair_rows import (
     FlatRow,
@@ -44,6 +46,8 @@ logger = logging.getLogger(__name__)
 _ANSWERS, _KL = "", "KL_"
 # A dense kernel's mask is the square of the joined row: 1 GiB of booleans at this length.
 _MAX_DENSE_ROW = 2**15
+# Kill switch: off, TRL's log-probs run over a padded [rows, width, vocabulary] plane of the flattened logits.
+FLAT_LOGPROBS_ENV = "HALO_KTO_FLAT_LOGPROBS"
 
 
 class _CutRows(NamedTuple):
@@ -64,6 +68,7 @@ class FlatKTOMixin:
     _kept_layers: KeptLayers | None = None
     _kept_layers_memory: DeviceMemory = CUDA_MEMORY
     _kept_count: int | None = None
+    _logged_flat_scores = False
 
     def __init__(self, *args, kept_layers_per_step: bool | None = None, **kwargs):
         self.kept_layers_per_step = kept_layers_per_step
@@ -214,9 +219,20 @@ class FlatKTOMixin:
 
         def restore(model, args, outputs):
             cut, logits = running.pop(), outputs.logits
-            outputs.logits = logits.new_zeros(*cut.input_ids.shape, logits.size(-1)).index_put(cut.place, logits[0])
+            if flat_scores:
+                outputs.logits = stand_in(logits[0], cut.place, tuple(cut.input_ids.shape))
+            else:
+                outputs.logits = logits.new_zeros(*cut.input_ids.shape, logits.size(-1)).index_put(
+                    cut.place, logits[0]
+                )
             return outputs
 
+        # TRL's log-prob functions score the flattened logits behind a stand-in, so no padded logits plane is built.
+        flat_scores = env_flag(FLAT_LOGPROBS_ENV, default=True)
+        if flat_scores and not self._logged_flat_scores:
+            self._logged_flat_scores = True
+            if is_global_main_process():
+                logger.info("KTO scores the flattened logits without a padded logits plane.")
         hooks = []
         for model in self._scored_models():
             hooks += [
@@ -224,7 +240,8 @@ class FlatKTOMixin:
                 model.register_forward_hook(restore),
             ]
         try:
-            yield answers
+            with scoring_flat_logits() if flat_scores else nullcontext():
+                yield answers
         finally:
             for hook in hooks:
                 hook.remove()

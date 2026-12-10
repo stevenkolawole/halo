@@ -302,3 +302,29 @@ def test_joined_rows_run_varlen_where_the_config_asks_for_sdpa(tmp_path, monkeyp
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+@pytest.mark.parametrize("loss_type", ["kto", "apo_zero_unpaired"])
+@pytest.mark.parametrize(("family", "attn"), [("qwen3_5", "sdpa"), ("qwen3", FA2)])
+def test_flat_logprobs_equal_the_padded_plane_bitwise(tmp_path, monkeypatch, family, attn, loss_type):
+    """Scoring the flattened logits gives the padded plane's loss, metrics and gradients exactly; each of the four
+    forwards (policy and reference, answers and, under `kto`, KL rows) hands TRL a stand-in, not a padded logits plane."""
+    trainer = _trainer(tmp_path, family, attn, loss_type=loss_type)
+    made = []
+    real_stand_in = flat_kto.stand_in
+    monkeypatch.setattr(flat_kto, "stand_in", lambda *args: made.append(real_stand_in(*args)) or made[-1])
+    for rows in (range(BATCH), range(BATCH, 2 * BATCH)):
+        batch = _batch(trainer, rows)
+        monkeypatch.setenv(flat_kto.FLAT_LOGPROBS_ENV, "0")
+        padded, padded_grads = _step(trainer, batch)
+        assert not made
+        monkeypatch.setenv(flat_kto.FLAT_LOGPROBS_ENV, "1")
+        flat, flat_grads = _step(trainer, batch)
+        assert len(made) == (4 if loss_type == "kto" else 2) and all(plane.size(-1) == 1 for plane in made)
+        made.clear()
+        assert flat.keys() == padded.keys() and "logits/chosen" in flat
+        for name, value in padded.items():
+            assert torch.equal(torch.as_tensor(flat[name]), torch.as_tensor(value)), name
+        assert flat_grads.keys() == padded_grads.keys()
+        for name, grad in padded_grads.items():
+            assert torch.equal(flat_grads[name], grad), name
