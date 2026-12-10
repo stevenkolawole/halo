@@ -618,6 +618,43 @@ def test_gemma4_wide_tree_call_on_flex_matches_fp64_no_worse_than_mem_efficient(
                 )
 
 
+def test_gemma4_matmul_global_call_on_aligned_keys_matches_fp64_no_worse_than_unaligned():
+    """A shared-prompt row's global call at Gemma 4's shapes on the matmul path, its gathered keys padded to whole
+    16-byte rows, within 1.5x the unpadded path's error against fp64 (rows whose key count is not a multiple of 8)."""
+    patch_sdpa_for_wide_heads()
+    unaligned = 0
+    for pairs in FLASH_ROWS:
+        _, plan = _shared_row(pairs, None)
+        seq = int(plan["cu_seqlens_q"][-1])
+        if not len(plan["full"]["k_index"]) % 8:
+            continue
+        unaligned += 1
+        generator = torch.Generator(device="cuda").manual_seed(seq + 8)
+        q = _rms_normed(1, 16, seq, 512, generator=generator)
+        k = _rms_normed(1, 2, seq, 512, generator=generator)
+        v = _rms_normed(1, 2, seq, 512, generator=generator)
+        grad = torch.randn(1, seq, 16, 512, device="cuda", generator=generator).bfloat16()
+        q64, k64, v64 = (t.double().requires_grad_() for t in (q, k, v))
+        expected, _ = _tree_reference(q64, k64, v64, plan, None, 1.0)
+        expected.backward(grad.double())
+        expected_grads = (q64.grad, k64.grad, v64.grad)
+        errors = {}
+        for alignment in (1, sdpa_flex_sliding._SCORE_KEY_ALIGNMENT):
+            q2, k2, v2 = (t.detach().clone().requires_grad_() for t in (q, k, v))
+            with (
+                patch.object(sdpa_flex_sliding, "_SCORE_KEY_ALIGNMENT", alignment),
+                patch.object(sdpa_flex_sliding, "wide_tree_flex_enabled", lambda: False),  # the matmul path
+            ):
+                out, _ = sdpa_flex_sliding.flex_sliding_attention(
+                    causal_attention(16, 2, 512, 1.0), q2, k2, v2, None, scaling=1.0, **{TREE_ATTENTION_KEY: plan}
+                )
+            out.backward(grad)
+            errors[alignment] = _errors(out, (q2.grad, k2.grad, v2.grad), expected, expected_grads)
+        for label, got, floor in zip(("output", "dq", "dk", "dv"), errors[8], errors[1], strict=True):
+            assert got <= 1.5 * floor + 1e-4, f"{seq} tokens {label}: {got:.2e} against unaligned {floor:.2e}"
+    assert unaligned, "premise: a row whose key count is not a multiple of 8"
+
+
 def test_gemma4_sliding_flash_matches_whole_documents_in_fp64():
     """Independent of the plan's bounds: each pair's chosen and rejected documents forwarded whole, fp64 eager attention
     with a causal window of 1,024, against the shared row's sliding call on FA3, FA2 and FlexAttention. The rejected
@@ -762,6 +799,11 @@ def run(ctx) -> dict:
         checks,
         "gemma4_wide_tree_call_on_flex_matches_fp64_no_worse_than_mem_efficient",
         test_gemma4_wide_tree_call_on_flex_matches_fp64_no_worse_than_mem_efficient,
+    )
+    record_check(
+        checks,
+        "gemma4_matmul_global_call_on_aligned_keys_matches_fp64_no_worse_than_unaligned",
+        test_gemma4_matmul_global_call_on_aligned_keys_matches_fp64_no_worse_than_unaligned,
     )
     record_check(
         checks,
