@@ -15,6 +15,10 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 
+# Every launch passes enable_fp_fusion=False. Triton folds each float32 round trip into a native bf16 op (mul.rn.bf16,
+# add.rn.bf16), which rounds as eager does, but with FP fusion on it contracts a product and the add after it into one
+# fma.rn.bf16, so the product is never rounded: about 23% of rotary outputs and gradients then differ from eager by one
+# or two ulps (glimmer_rope_probe on an H200, 10 December; PTX read with triton.compile for sm_90).
 @triton.jit
 def _round(x, DTYPE: tl.constexpr):
     """Round a float32 value to the activation dtype and back, as an eager op on that dtype would."""
@@ -87,7 +91,7 @@ def _launch(x, cos, sin, scale, backward):
     grid = (triton.cdiv(rows, tile),)
     _rope[grid](
         x, cos, sin, out, rows, heads, float(scale), half, scale != 1.0, backward, _TRITON_DTYPE[x.dtype], tile,
-        triton.next_power_of_2(half),
+        triton.next_power_of_2(half), enable_fp_fusion=False,
     )
     return out
 
@@ -145,7 +149,7 @@ class _SigmoidGate(torch.autograd.Function):
         ctx.save_for_backward(a, g)
         out = torch.empty_like(a)
         n = a.numel()
-        _gate[(triton.cdiv(n, 2048),)](a, g, out, None, None, None, n, False, _TRITON_DTYPE[a.dtype], 2048)
+        _gate[(triton.cdiv(n, 2048),)](a, g, out, None, None, None, n, False, _TRITON_DTYPE[a.dtype], 2048, enable_fp_fusion=False)
         return out
 
     @staticmethod
@@ -154,7 +158,7 @@ class _SigmoidGate(torch.autograd.Function):
         a, g = ctx.saved_tensors
         da, dg = torch.empty_like(a), torch.empty_like(g)
         n = a.numel()
-        _gate[(triton.cdiv(n, 2048),)](a, g, None, grad.contiguous(), da, dg, n, True, _TRITON_DTYPE[a.dtype], 2048)
+        _gate[(triton.cdiv(n, 2048),)](a, g, None, grad.contiguous(), da, dg, n, True, _TRITON_DTYPE[a.dtype], 2048, enable_fp_fusion=False)
         return da, dg
 
 
