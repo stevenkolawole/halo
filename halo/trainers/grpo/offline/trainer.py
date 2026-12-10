@@ -94,6 +94,16 @@ from halo.trainers.metrics.world_metrics import WorldMetrics
 logger = logging.getLogger(__name__)
 
 
+# A card this large keeps Muse Glimmer's layers whole rather than saving their matmuls' outputs.
+_KEPT_LAYERS_MEMORY_GIB = 160
+
+
+def _device_memory_gib() -> float:
+    if not torch.cuda.is_available():
+        return 0.0
+    return torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory / 2**30
+
+
 class OfflineGRPOTrainer(
     LogprobScoringMixin,
     OfflineGRPOPipelineMixin,
@@ -354,7 +364,13 @@ class OfflineGRPOTrainer(
                 "Drop them, or turn gradient_checkpointing on on a run whose rows pack."
             )
         if saves is None and keeps is None:
-            saves = able and "muse_glimmer" in str(getattr(getattr(self.model, "config", None), "model_type", ""))
+            # Muse Glimmer measured faster with saved matmuls on a 141 GB H200 and with kept layers on a 180 GB B200,
+            # where most layers fit whole.
+            saves = (
+                able
+                and "muse_glimmer" in str(getattr(getattr(self.model, "config", None), "model_type", ""))
+                and _device_memory_gib() < _KEPT_LAYERS_MEMORY_GIB
+            )
             keeps = able and not saves
         return bool(saves), bool(keeps)
 

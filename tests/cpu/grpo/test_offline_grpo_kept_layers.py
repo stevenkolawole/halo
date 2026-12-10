@@ -10,6 +10,7 @@ import torch.distributed as dist
 
 from halo.models.gradient_checkpointing_plan import plan_layers
 from halo.models.kept_layers import DeviceMemory, KeptLayers
+from halo.trainers.grpo.offline import trainer as offline_trainer
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 from tests.common.gloo import run_gloo_ranks
 from tests.cpu.grpo.test_offline_grpo_moved_rows import _AverageGradients, _trainer
@@ -124,6 +125,13 @@ def _resolved(model_type, checkpointing=True, packs=True, saves=None, keeps=None
 )
 def test_unset_switches_follow_the_model_and_the_run(model_type, checkpointing, packs, expected):
     assert _resolved(model_type, checkpointing, packs) == expected
+
+
+@pytest.mark.parametrize(("memory_gib", "expected"), [(141.0, (True, False)), (179.0, (False, True))])
+def test_muse_glimmer_keeps_whole_layers_on_a_large_card(monkeypatch, memory_gib, expected):
+    monkeypatch.setattr(offline_trainer, "_device_memory_gib", lambda: memory_gib)
+    assert _resolved("muse_glimmer") == expected
+    assert _resolved("qwen3") == (False, True)
 
 
 def test_a_set_switch_is_taken_as_given():
