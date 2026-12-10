@@ -102,5 +102,32 @@ def test_two_halves_train_the_step_of_one_row(tmp_path):
     run_gloo_ranks(_halves_train_one_row, RANKS, str(tmp_path))
 
 
+def _chunks_train_one_row(rank: int, tmp_path: str, chunks: int = 2) -> None:
+    use_gloo_dispatch()
+    rows = range(4 * rank, 4 * rank + 4)
+    with (
+        layouts.reference_kernel(),
+        mock.patch.object(mode_setup, "apply_fsdp2_for_dp", lambda *args, **kwargs: False),
+    ):
+        model = layouts._gpt_oss("neutralized")
+        one_row, split = (layouts._trainer(model, f"{tmp_path}/{rank}{name}", padding_free=None) for name in ("one", "chunks"))
+        for trainer in (one_row, split):
+            expert_parallel.split_experts(trainer)
+        with mock.patch.dict(os.environ, {dual_batch.SWITCH: "0"}):
+            expected = layouts._step(one_row, rows)
+        with (
+            mock.patch.dict(os.environ, {dual_batch.SWITCH: "0", dual_batch.CHUNKS: str(chunks)}),
+            mock.patch.object(dual_batch, "chunked_layer_forward", wraps=dual_batch.chunked_layer_forward) as layer_forward,
+        ):
+            actual = layouts._step(split, rows)
+        assert layer_forward.call_count == len(split.model.model.layers)
+        layouts._assert_same_step(actual, expected)
+
+
+def test_chunks_train_the_step_of_one_row(tmp_path):
+    pytest.importorskip("flash_attn.cute")
+    run_gloo_ranks(_chunks_train_one_row, RANKS, str(tmp_path))
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
