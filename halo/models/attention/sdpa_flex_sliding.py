@@ -37,6 +37,9 @@ _SDPA_ONLY_KWARGS = ("s_aux", "softcap", "position_bias")
 _SAVED_BYTES_PER_SCORE = 6
 # 16 heads at 4,096 tokens per row; past it a global layer moves to mem-efficient SDPA.
 MATMUL_GLOBAL_BUDGET_BYTES = 2 * 2**30
+# Keys per row of the matmul path's scores, a multiple of which keeps every operand's row stride 16-byte aligned: an
+# unaligned stride sends cuBLAS to its align1 kernels (on B200 the SM75 CUTLASS fallback, 60 ms a Gemma 4 step).
+_SCORE_KEY_ALIGNMENT = 8
 
 # Tuned on Gemma 4's head_dim-256 sliding layers on SM100 (compute capability 10.x). A length-dependent choice would be
 # a guard the compiled kernel recompiles on.
@@ -79,6 +82,11 @@ _SM90_WIDE_KERNEL_OPTIONS = {
     "num_warps": 8,
     "num_stages": 1,
 }
+
+# GPUs whose global tree calls run the wide tiles: SM90 (measured) and SM100/SM103 (B200, B300), whose 227 KiB per
+# block fits the same tiles. Off SM90 the warm-up is the check: a failed compile sends the calls back to matmul.
+_WIDE_TREE_CAPABILITIES = (9, 10)
+_wide_tree_failed = False
 
 # FlexAttention's block-sparsity tile.
 _TILE = 128
@@ -214,7 +222,7 @@ def _padded_rows(tensor: torch.Tensor) -> list[torch.Tensor]:
 def _resolve_sliding_kernel_options(query: torch.Tensor) -> dict | None:
     """The tiles of a 16-bit head_dim-256 call on this process's GPU, ``None`` for FlexAttention's defaults, which fit
     above 99 KiB of shared memory per block (SM80, SM90); a head_dim-512 call (only :func:`_wide_tree_call` makes one,
-    on SM90) takes its own. Raises ``RuntimeError`` on a GPU with less than 99 KiB."""
+    on SM90 and SM100) takes its own. Raises ``RuntimeError`` on a GPU with less than 99 KiB."""
     if query.dtype not in (torch.bfloat16, torch.float16) or not torch.cuda.is_available():
         return None
     if query.shape[-1] == _WIDE_HEAD_DIM:
@@ -305,13 +313,17 @@ def _matmul_global_attention(
     if causal:
         key, value = key[:, :, :q_len], value[:, :, :q_len]
     kv_len = key.shape[-2]
+    # Zero keys past the row's last one, never allowed below: their weights are exactly 0.
+    pad = -kv_len % _SCORE_KEY_ALIGNMENT
+    if pad:
+        key, value = (torch.nn.functional.pad(states, (0, 0, 0, pad)) for states in (key, value))
     q = query.reshape(batch * kv_heads, group * q_len, dim)
-    k = key.reshape(batch * kv_heads, kv_len, dim)
+    k = key.reshape(batch * kv_heads, kv_len + pad, dim)
     q, k = to_autocast_dtype(q, k)  # bmm's out_dtype form falls through autocast
     scores = _Fp32ScoreMatmul.apply(q, k.transpose(1, 2))
     if scaling != 1.0:
         scores.mul_(scaling)
-    scores = scores.view(batch, kv_heads, group, q_len, kv_len)
+    scores = scores.view(batch, kv_heads, group, q_len, kv_len + pad)
     if causal:
         allowed = torch.ones(q_len, kv_len, dtype=torch.bool, device=query.device).tril()
     elif attention_mask is not None:
@@ -321,12 +333,14 @@ def _matmul_global_attention(
             else attention_mask.view(batch, kv_heads, group, q_len, kv_len)
         )
     else:
-        allowed = None
+        allowed = torch.ones(q_len, kv_len, dtype=torch.bool, device=query.device) if pad else None
+    if allowed is not None and pad:
+        allowed = torch.nn.functional.pad(allowed, (0, pad), value=False)
     if allowed is not None:
         scores = scores.masked_fill(~allowed, torch.finfo(scores.dtype).min)
     # Rebound, so the fp32 logits are freed before the 16-bit copy of the weights is made.
     scores = torch.softmax(scores, dim=-1)
-    out = torch.matmul(scores.to(query.dtype).view(batch, kv_heads, group * q_len, kv_len), value)
+    out = torch.matmul(scores.to(query.dtype).view(batch, kv_heads, group * q_len, kv_len + pad), value)
     return out.view(batch, heads, q_len, dim).transpose(1, 2).contiguous()
 
 
@@ -478,12 +492,14 @@ def wide_tree_flex_enabled() -> bool:
 
 
 def _wide_tree_runs(call: AttentionCall) -> bool:
-    """A global call on 512-wide heads that a tree row runs on FlexAttention: SM90 only (the tiles are untested on other
-    GPUs), equal widths, no window or softcap."""
+    """A global call on 512-wide heads that a tree row runs on FlexAttention: SM90 and SM100 (on Blackwell the matmul
+    path's unaligned scores ran cuBLAS's SM75 fallback, 60 ms a Gemma 4 step), equal widths, no window or softcap, and a
+    warm-up that compiled."""
     return (
         wide_tree_flex_enabled()
+        and not _wide_tree_failed
         and torch.cuda.is_available()
-        and torch.cuda.get_device_capability()[0] == 9
+        and torch.cuda.get_device_capability()[0] in _WIDE_TREE_CAPABILITIES
         and call.head_dim == call.v_head_dim == _WIDE_HEAD_DIM
         and call.window is None
         and call.softcap is None
@@ -822,6 +838,7 @@ def warm_flex_tree_kernels(model: torch.nn.Module, *, dtype: torch.dtype, device
         return
     if device is None:
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
+    global _wide_tree_failed
     for call in sorted(calls, key=str):
         span = max(call.window or 0, _TILE)
         # The second sequence continues the first's first ``span`` tokens, as a rejected answer reads its prompt.
@@ -829,7 +846,18 @@ def warm_flex_tree_kernels(model: torch.nn.Module, *, dtype: torch.dtype, device
         part = plan["sliding" if call.window else "full"]
         q_len, kv_len = 2 * span + 3, int(part["cu_seqlens_k"][-1])
         first, last = (bound.to(device) for bound in tree_key_bounds(plan, part, call.window, q_len))
-        _warm_call(call, interval_block_mask(first, last, kv_len), q_len, kv_len, dtype=dtype, device=device)
+        block_mask = interval_block_mask(first, last, kv_len)
+        if call.head_dim != _WIDE_HEAD_DIM or torch.cuda.get_device_capability(device)[0] == 9:
+            _warm_call(call, block_mask, q_len, kv_len, dtype=dtype, device=device)
+            continue
+        try:  # the wide tiles off SM90: a compile that fails here leaves the global calls on the matmul path
+            _warm_call(call, block_mask, q_len, kv_len, dtype=dtype, device=device)
+        except Exception as error:  # noqa: BLE001  (Inductor raises several types for a kernel that does not fit)
+            _wide_tree_failed = True
+            logger.warning(
+                f"{SDPA_FLEX_SLIDING}: the 512-wide FlexAttention tiles did not compile on this GPU "
+                f"({type(error).__name__}: {str(error)[:200]}); global tree calls stay on the matmul path"
+            )
     _warmed_deterministic = torch.are_deterministic_algorithms_enabled()
     logger.info(f"Compiled the {SDPA_FLEX_SLIDING} FlexAttention kernels of {len(calls)} call(s) on tree rows")
 
