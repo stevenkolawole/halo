@@ -94,6 +94,8 @@ from halo.trainers.preference.smpo_pipeline_loss import SMPOPipelineLoss
 # MoE families whose kit row was measured faster with kept layers on 8 H200s, loss signals inside the kit's margin.
 KEPT_LAYERS_MOE_FAMILIES = frozenset({"gemma4_text"})
 logger = logging.getLogger(__name__)
+# Whether this process has logged its first step in two halves.
+_halves_logged = [False]
 
 # The columns each data path's prepared rows carry; present, the dataset is already prepared.
 _TEXT_COLUMNS = ("prompt_input_ids", "chosen_input_ids", "rejected_input_ids")
@@ -577,6 +579,12 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         if isinstance(dual, DualBatch) and entered[0] == 0:
             raise RuntimeError(
                 "the row was split in two halves, but no decoder layer took them: attention would run on the joined row"
+            )
+        if isinstance(dual, DualBatch) and not _halves_logged[0]:
+            # Once per process: a speed arm reads this line to prove the halves ran (gpt-oss r12 found arms that never split).
+            _halves_logged[0] = True
+            logger.warning(
+                "Halves on: %d pairs in two halves, %d decoder layer calls took them", len(lengths), entered[0]
             )
         if layer_probe is not None:
             layer_probe.stop()

@@ -9,6 +9,7 @@ import pytest
 
 from halo.distributed.expert_parallel import dual_batch
 from halo.trainers.parallelism import mode_setup
+from halo.trainers.preference import smpo
 from tests.common.ep_gloo import use_gloo_dispatch
 from tests.common.flex_sliding import flex_sliding_kernels_on_cpu
 from tests.common.gloo import run_gloo_ranks
@@ -154,13 +155,21 @@ def _gemma4_halves_train_one_row(rank: int, tmp_path: str) -> None:
             expert_parallel.split_experts(trainer)
         assert halves._shares_prompts, "premise: each half gets its own tree plan"
         assert dual_batch.dual_batch_enabled(halves.model), "Gemma 4's staged experts split the row by default"
-        with mock.patch.dict(os.environ, {dual_batch.SWITCH: "0"}):
-            expected = layouts._step(one_row, rows)
-        with mock.patch.object(
-            dual_batch, "gemma4_dual_layer_forward", wraps=dual_batch.gemma4_dual_layer_forward
-        ) as layer_forward:
+        with mock.patch.dict(os.environ, {dual_batch.SWITCH: "0"}), mock.patch.object(smpo, "_halves_logged", [False]):
+            with mock.patch.object(smpo.logger, "warning") as warned_off:
+                expected = layouts._step(one_row, rows)
+        with (
+            mock.patch.object(
+                dual_batch, "gemma4_dual_layer_forward", wraps=dual_batch.gemma4_dual_layer_forward
+            ) as layer_forward,
+            mock.patch.object(smpo, "_halves_logged", [False]),
+            mock.patch.object(smpo.logger, "warning") as warned,
+        ):
             actual = layouts._step(halves, rows)
         assert layer_forward.call_count == len(halves.model.model.layers)
+        # The line a speed arm greps to prove the halves ran, and only when they did.
+        assert any(str(call.args[0]).startswith("Halves on:") for call in warned.call_args_list)
+        assert not any(str(call.args[0]).startswith("Halves on:") for call in warned_off.call_args_list)
         layouts._assert_same_step(actual, expected)
 
 
