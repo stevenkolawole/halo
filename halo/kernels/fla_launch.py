@@ -20,10 +20,10 @@ GATED_NORM_FIXED_NB_ENV = "HALO_FLA_GATED_NORM_FIXED_NB"
 _L2NORM_KERNELS = ("l2norm_fwd_kernel", "l2norm_bwd_kernel")
 # Only the kernels for widths up to 512 take NB; the per-row kernels above that have none.
 _GATED_NORM_KERNELS = ("layer_norm_gated_fwd_kernel", "layer_norm_gated_bwd_kernel")
-_L2NORM_LAUNCH_NB = 1
+_FIXED_NB = 1
 # One FLA NB bucket of rows (``cdiv(rows, 2048 * 32)``): the single tuned config is picked at a size a packed run reaches.
-_L2NORM_WARM_ROWS = 2048 * 32
-_L2NORM_WARM_DTYPES = (torch.bfloat16, torch.float16)
+_WARM_ROWS = 2048 * 32
+_WARM_DTYPES = (torch.bfloat16, torch.float16)
 
 
 def triton_autotuner(kernel) -> Autotuner | None:
@@ -42,7 +42,7 @@ class _ConstantNB:
 
     def run(self, *args, **kwargs):
         if "NB" in kwargs:
-            kwargs["NB"] = _L2NORM_LAUNCH_NB
+            kwargs["NB"] = _FIXED_NB
         return self.fn.run(*args, **kwargs)
 
     def __getattr__(self, name):
@@ -106,8 +106,8 @@ def patch_fla_gated_norm_nb() -> None:
 
 
 def _warm_l2norm_width(dim: int, device: torch.device) -> None:
-    for dtype in _L2NORM_WARM_DTYPES:
-        x = torch.randn(_L2NORM_WARM_ROWS, dim, device=device, dtype=dtype)
+    for dtype in _WARM_DTYPES:
+        x = torch.randn(_WARM_ROWS, dim, device=device, dtype=dtype)
         y, rstd = fla_l2norm.l2norm_fwd(x)
         fla_l2norm.l2norm_bwd(y, rstd, x)
 
@@ -140,10 +140,10 @@ def warm_fla_gated_norm(norms: Iterable[nn.Module]) -> None:
         if norm.weight.device.type == "cuda"
     }
     for width, activation, eps, weight_dtype, device in sorted(layouts, key=str):
-        for dtype in _L2NORM_WARM_DTYPES:
+        for dtype in _WARM_DTYPES:
             # A mixed-precision forward hands the kernel a weight in the activations' dtype, not the stored one.
             for launch_weight_dtype in {dtype, weight_dtype}:
-                x, g = (torch.randn(_L2NORM_WARM_ROWS, width, device=device, dtype=dtype) for _ in range(2))
+                x, g = (torch.randn(_WARM_ROWS, width, device=device, dtype=dtype) for _ in range(2))
                 weight = torch.ones(width, device=device, dtype=launch_weight_dtype)
                 y, _mean, rstd, _residual = fla_gated_norm.layer_norm_gated_fwd(
                     x=x, g=g, weight=weight, bias=None, activation=activation, eps=eps, is_rms_norm=True

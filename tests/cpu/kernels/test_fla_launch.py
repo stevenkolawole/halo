@@ -178,7 +178,7 @@ def test_the_warm_rows_are_the_nb_bucket_the_locked_fla_computes(launcher):
         node for node in ast.walk(source) if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "NB"
     )
     divisor = eval(compile(ast.Expression(assignment.value.args[1]), "<fla>", "eval"))  # noqa: S307
-    assert assignment.value.func.attr == "cdiv" and divisor == fla_launch._L2NORM_WARM_ROWS
+    assert assignment.value.func.attr == "cdiv" and divisor == fla_launch._WARM_ROWS
 
 
 class _GatedDeltaRule(torch.nn.Module):
@@ -232,7 +232,7 @@ def test_warming_runs_each_width_once_in_every_dtype_both_ways(l2norm_launches, 
         (direction, width, dtype)
         for direction in ("fwd", "bwd")
         for width in (64, 128)
-        for dtype in fla_launch._L2NORM_WARM_DTYPES
+        for dtype in fla_launch._WARM_DTYPES
     }
     assert len(l2norm_launches) == len(expected) and set(l2norm_launches) == expected
 
@@ -297,7 +297,7 @@ def test_gated_warming_tunes_each_layout_once_in_every_dtype_both_ways(gated_nor
         _GatedNorm(128, activation="sigmoid"),
     ]
     fla_launch.warm_fla_gated_norm(norms)
-    rows = fla_launch._L2NORM_WARM_ROWS
+    rows = fla_launch._WARM_ROWS
     expected = {
         (direction, (rows, width), dtype, weight_dtype, activation)
         for width, stored, activation in (
@@ -305,7 +305,7 @@ def test_gated_warming_tunes_each_layout_once_in_every_dtype_both_ways(gated_nor
             (64, torch.float32, "swish"),
             (128, torch.bfloat16, "sigmoid"),
         )
-        for dtype in fla_launch._L2NORM_WARM_DTYPES
+        for dtype in fla_launch._WARM_DTYPES
         for weight_dtype in {dtype, stored}
         for direction in ("fwd", "bwd")
     }
