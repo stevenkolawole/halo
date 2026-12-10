@@ -34,12 +34,14 @@ class RowBucket(NamedTuple):
     chunks: int
 
 
-def resolve_reference_graph_mode() -> ReferenceGraphMode:
-    """``padded`` pads the rows without capturing, so a run can tell what the padding changes from what the graphs do."""
-    mode = env_str(REFERENCE_GRAPHS_ENV) or "off"
+def resolve_reference_graph_mode() -> tuple[ReferenceGraphMode, bool]:
+    """The mode and whether the environment set it; unset means ``captured``, and ``0`` means ``off``. ``padded`` pads
+    the rows without capturing, so a run can tell what the padding changes from what the graphs do."""
+    given = env_str(REFERENCE_GRAPHS_ENV)
+    mode = {None: "captured", "": "captured", "0": "off"}.get(given, given)
     if mode not in get_args(ReferenceGraphMode):
-        raise ValueError(f"{REFERENCE_GRAPHS_ENV}={mode!r} is none of {get_args(ReferenceGraphMode)}.")
-    return cast(ReferenceGraphMode, mode)
+        raise ValueError(f"{REFERENCE_GRAPHS_ENV}={mode!r} is none of {(*get_args(ReferenceGraphMode), '0')}.")
+    return cast(ReferenceGraphMode, mode), bool(given)
 
 
 def resolve_bucket_granularity() -> int:

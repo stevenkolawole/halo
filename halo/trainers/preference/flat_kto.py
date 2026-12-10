@@ -152,7 +152,7 @@ class FlatKTOMixin:
         super()._configure_distributed_modes()
 
     def _configure_reference_graphs(self, refusal: str | None) -> None:
-        mode = resolve_reference_graph_mode()
+        mode, explicit = resolve_reference_graph_mode()
         if mode == "off":
             return
         why = None
@@ -166,6 +166,8 @@ class FlatKTOMixin:
             why = "the model takes no varlen set, so a tail of padding would not be a document of its own"
         elif mode == "captured" and not torch.cuda.is_available():
             why = "CUDA graphs need a GPU"
+        if why is not None and not explicit:
+            return
         if why is not None:
             raise ValueError(f"{REFERENCE_GRAPHS_ENV}={mode} pads KTO's reference rows, but {why}. Unset it.")
         self._reference_graph_mode = mode

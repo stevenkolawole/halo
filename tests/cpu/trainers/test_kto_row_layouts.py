@@ -26,6 +26,7 @@ from halo.trainers.preference import flat_kto
 from halo.trainers.preference.flat_kto import move_kto_rows
 from halo.trainers.preference.kto import DistributedKTOTrainer
 from halo.trainers.preference.moved_pairs import plan_pairs
+from halo.trainers.preference.reference_graphs import REFERENCE_GRAPHS_ENV
 from tests.common.gloo import run_gloo_ranks
 from tests.common.host_reads import HostCopy, HostReads
 from tests.common.packed_flash_varlen import install_reference_flash, set_attn_implementation
@@ -292,6 +293,8 @@ def _flash_here(monkeypatch) -> list[str]:
     install_reference_flash(attn_implementation=FA2)
     flash_utils._pad_fn, flash_utils._unpad_fn = flash_utils._pad_input, flash_utils._unpad_input
     monkeypatch.setattr(flat_kto.torch.cuda, "is_available", lambda: True)
+    # A faked CUDA host cannot capture the reference decoder, which the default would.
+    monkeypatch.setenv(REFERENCE_GRAPHS_ENV, "0")
     monkeypatch.setattr(flat_kto, "is_flash_attn_2_available", lambda: True)
     monkeypatch.setattr(flat_kto, "supports_flash_attention", lambda: True)
     # The load's patches for FlashAttention are the GPU image's; here only the call is recorded.

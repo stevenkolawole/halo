@@ -152,5 +152,14 @@ def test_a_steps_reference_passes_select_warmed_signatures(tmp_path, monkeypatch
     assert recorder.graph_count > 0 and (recorder.hits, recorder.misses) == (2, 0)
 
 
+@pytest.mark.parametrize(("given", "mode"), [(None, "off"), ("0", "off"), ("padded", "padded")])
+def test_an_unset_mode_captures_only_where_it_can(tmp_path, monkeypatch, given, mode):
+    if given is None:
+        monkeypatch.delenv(REFERENCE_GRAPHS_ENV, raising=False)
+    else:
+        monkeypatch.setenv(REFERENCE_GRAPHS_ENV, given)
+    assert _trainer(tmp_path)._reference_graph_mode == mode
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
