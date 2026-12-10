@@ -83,6 +83,11 @@ _SM90_WIDE_KERNEL_OPTIONS = {
     "num_stages": 1,
 }
 
+# GPUs whose global tree calls run the wide tiles: SM90 (measured) and SM100/SM103 (B200, B300), whose 227 KiB per
+# block fits the same tiles. Off SM90 the warm-up is the check: a failed compile sends the calls back to matmul.
+_WIDE_TREE_CAPABILITIES = (9, 10)
+_wide_tree_failed = False
+
 # FlexAttention's block-sparsity tile.
 _TILE = 128
 # The narrowest query/key or value head Inductor's FlexAttention kernel takes (``tl.dot``'s minimum); a narrower
@@ -217,7 +222,7 @@ def _padded_rows(tensor: torch.Tensor) -> list[torch.Tensor]:
 def _resolve_sliding_kernel_options(query: torch.Tensor) -> dict | None:
     """The tiles of a 16-bit head_dim-256 call on this process's GPU, ``None`` for FlexAttention's defaults, which fit
     above 99 KiB of shared memory per block (SM80, SM90); a head_dim-512 call (only :func:`_wide_tree_call` makes one,
-    on SM90) takes its own. Raises ``RuntimeError`` on a GPU with less than 99 KiB."""
+    on SM90 and SM100) takes its own. Raises ``RuntimeError`` on a GPU with less than 99 KiB."""
     if query.dtype not in (torch.bfloat16, torch.float16) or not torch.cuda.is_available():
         return None
     if query.shape[-1] == _WIDE_HEAD_DIM:
@@ -487,12 +492,14 @@ def wide_tree_flex_enabled() -> bool:
 
 
 def _wide_tree_runs(call: AttentionCall) -> bool:
-    """A global call on 512-wide heads that a tree row runs on FlexAttention: SM90 only (the tiles are untested on other
-    GPUs), equal widths, no window or softcap."""
+    """A global call on 512-wide heads that a tree row runs on FlexAttention: SM90 and SM100 (on Blackwell the matmul
+    path's unaligned scores ran cuBLAS's SM75 fallback, 60 ms a Gemma 4 step), equal widths, no window or softcap, and a
+    warm-up that compiled."""
     return (
         wide_tree_flex_enabled()
+        and not _wide_tree_failed
         and torch.cuda.is_available()
-        and torch.cuda.get_device_capability()[0] == 9
+        and torch.cuda.get_device_capability()[0] in _WIDE_TREE_CAPABILITIES
         and call.head_dim == call.v_head_dim == _WIDE_HEAD_DIM
         and call.window is None
         and call.softcap is None
@@ -831,6 +838,7 @@ def warm_flex_tree_kernels(model: torch.nn.Module, *, dtype: torch.dtype, device
         return
     if device is None:
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
+    global _wide_tree_failed
     for call in sorted(calls, key=str):
         span = max(call.window or 0, _TILE)
         # The second sequence continues the first's first ``span`` tokens, as a rejected answer reads its prompt.
@@ -838,7 +846,16 @@ def warm_flex_tree_kernels(model: torch.nn.Module, *, dtype: torch.dtype, device
         part = plan["sliding" if call.window else "full"]
         q_len, kv_len = 2 * span + 3, int(part["cu_seqlens_k"][-1])
         first, last = (bound.to(device) for bound in tree_key_bounds(plan, part, call.window, q_len))
-        _warm_call(call, interval_block_mask(first, last, kv_len), q_len, kv_len, dtype=dtype, device=device)
+        block_mask = interval_block_mask(first, last, kv_len)
+        if call.head_dim != _WIDE_HEAD_DIM or torch.cuda.get_device_capability(device)[0] == 9:
+            _warm_call(call, block_mask, q_len, kv_len, dtype=dtype, device=device)
+            continue
+        try:  # the wide tiles off SM90: a compile that fails here leaves the global calls on the matmul path
+            _warm_call(call, block_mask, q_len, kv_len, dtype=dtype, device=device)
+        except Exception as error:  # noqa: BLE001  (Inductor raises several types for a kernel that does not fit)
+            _wide_tree_failed = True
+            logger.warning(f"{SDPA_FLEX_SLIDING}: the 512-wide FlexAttention tiles did not compile on this GPU "
+                           f"({type(error).__name__}: {str(error)[:200]}); global tree calls stay on the matmul path")
     _warmed_deterministic = torch.are_deterministic_algorithms_enabled()
     logger.info(f"Compiled the {SDPA_FLEX_SLIDING} FlexAttention kernels of {len(calls)} call(s) on tree rows")
 

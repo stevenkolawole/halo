@@ -577,10 +577,10 @@ def _mem_efficient_tree_call(q, k, v, plan, mask, grad):
 
 def test_gemma4_wide_tree_call_on_flex_matches_fp64_no_worse_than_mem_efficient():
     """A shared-prompt row's global call at Gemma 4's shapes (16 query and 2 KV heads of 512) on FlexAttention with its
-    SM90 tiles, within 1.5x mem-efficient SDPA's error against fp64 under the same gathered keys, under the matmul
+    wide tiles (SM90, SM100), within 1.5x mem-efficient SDPA's error against fp64 under the same gathered keys, under the matmul
     budget and past it."""
-    if torch.cuda.get_device_capability()[0] != 9:
-        return  # the route is SM90's; elsewhere global calls keep the matmul and mem-efficient paths
+    if torch.cuda.get_device_capability()[0] not in sdpa_flex_sliding._WIDE_TREE_CAPABILITIES:
+        return  # the route is SM90's and SM100's; elsewhere global calls keep the matmul and mem-efficient paths
     patch_sdpa_for_wide_heads()
     for pairs in FLASH_ROWS:
         _, plan = _shared_row(pairs, None)
