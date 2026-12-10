@@ -47,6 +47,17 @@ def _halves_train_one_row(rank: int, tmp_path: str) -> None:
         layouts._assert_same_step(actual, expected)
 
 
+def test_gemma_halves_are_off_by_default_and_the_switch_turns_them_on():
+    staged = mock.Mock(spec=["dual_stages"])
+    gemma_layer = mock.Mock(spec=["mlp", "experts"], mlp=object(), experts=staged)
+    with mock.patch.object(dual_batch, "_dual_layers", return_value=[gemma_layer]):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(dual_batch.SWITCH, None)
+            assert not dual_batch.dual_batch_enabled(object())
+        with mock.patch.dict(os.environ, {dual_batch.SWITCH: "1"}):
+            assert dual_batch.dual_batch_enabled(object())
+
+
 def test_gpt_oss_splits_by_default_and_the_switch_overrides():
     model = layouts._gpt_oss("neutralized")
     with mock.patch.object(dual_batch, "_dual_layers", return_value=[object()]):
@@ -144,6 +155,7 @@ def _gemma4_halves_train_one_row(rank: int, tmp_path: str) -> None:
     use_gloo_dispatch()
     rows = range(4 * rank, 4 * rank + 4)
     with (
+        mock.patch.dict(os.environ, {dual_batch.SWITCH: "1"}),  # Gemma 4's halves are off by default
         flex_sliding_kernels_on_cpu(),
         mock.patch.object(mode_setup, "apply_fsdp2_for_dp", lambda *args, **kwargs: False),
     ):
@@ -154,7 +166,7 @@ def _gemma4_halves_train_one_row(rank: int, tmp_path: str) -> None:
         for trainer in (one_row, halves):
             expert_parallel.split_experts(trainer)
         assert halves._shares_prompts, "premise: each half gets its own tree plan"
-        assert dual_batch.dual_batch_enabled(halves.model), "Gemma 4's staged experts split the row by default"
+        assert dual_batch.dual_batch_enabled(halves.model), "the switch turns Gemma 4's halves on"
         with mock.patch.dict(os.environ, {dual_batch.SWITCH: "0"}), mock.patch.object(smpo, "_halves_logged", [False]):
             with mock.patch.object(smpo.logger, "warning") as warned_off:
                 expected = layouts._step(one_row, rows)

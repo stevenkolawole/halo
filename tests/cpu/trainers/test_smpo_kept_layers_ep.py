@@ -42,6 +42,7 @@ def _gemma4_kept_layers_train_as_full_checkpointing(rank: int, tmp_path: str, us
     use_gloo_dispatch()
     rows = range(4 * rank, 4 * rank + 4)
     with (
+        mock.patch.dict(os.environ, {dual_batch.SWITCH: "1"}),  # Gemma 4's halves are off by default
         flex_sliding_kernels_on_cpu(),
         mock.patch.object(mode_setup, "apply_fsdp2_for_dp", lambda *args, **kwargs: False),
     ):

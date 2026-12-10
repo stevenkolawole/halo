@@ -39,12 +39,16 @@ _streams: dict[int, torch.cuda.Stream] = {}
 
 
 def dual_batch_enabled(model: torch.nn.Module | None = None) -> bool:
-    """On by default for models whose expert-parallel layers run in stages (gpt-oss), off for the rest;
-    ``HALO_EP_DUAL_BATCH=0`` or ``=1`` overrides."""
+    """On by default for models whose expert-parallel ``mlp`` runs in stages (gpt-oss), off for the rest, Gemma 4
+    included: its halves stopped at step 4 on 8 H200s (DeepEP barrier timeout, gemma_halves8 at 5efe8a0d), so they stay
+    off until a run on 8 cards passes. ``HALO_EP_DUAL_BATCH=0`` or ``=1`` overrides."""
     setting = os.environ.get(SWITCH, "").strip()
     if setting:
         return env_flag(SWITCH)
-    return model is not None and bool(_dual_layers(model))
+    if model is None:
+        return False
+    layers = _dual_layers(model)
+    return bool(layers) and all(getattr(layer, "mlp", None) is _staged_moe(layer) for layer in layers)
 
 
 def _dual_layers(model: torch.nn.Module) -> list:
