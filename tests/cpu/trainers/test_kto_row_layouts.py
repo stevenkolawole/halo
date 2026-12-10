@@ -12,13 +12,14 @@ import torch.distributed as dist
 import transformers
 from datasets import Dataset
 from fla.ops.utils import prepare_chunk_indices
-from transformers import Qwen3_5Config, Qwen3_5ForConditionalGeneration
+from transformers import Qwen3_5Config, Qwen3_5ForConditionalGeneration, masking_utils
 from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet
 from trl import KTOConfig
 
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models import segment_markers
+from halo.models.attention.backend_setup import patch_transformers_packed_sequence_probe
 from halo.models.attention.selection import effective_attn_implementation
 from halo.models.kept_layers import DeviceMemory
 from halo.trainers.preference import flat_kto
@@ -389,8 +390,10 @@ def test_logged_metrics_are_the_deferred_steps_in_order(tmp_path, monkeypatch):
 @pytest.mark.parametrize("loss_type", ["kto", "apo_zero_unpaired"])
 def test_a_training_step_reads_the_device_once(tmp_path, monkeypatch, segment_kernels, loss_type):
     """Qwen3.5's joined rows with kept layers, as the entry trains them: one copy of the masks to the host, and no other
-    read of a device value by Halo, TRL or fla (transformers' test of the row for packing aside)."""
+    read of a device value by Halo, TRL, transformers or fla."""
     monkeypatch.setenv(flat_kto.HOST_LAYOUT_ENV, "1")
+    monkeypatch.setattr(masking_utils, "_preprocess_mask_arguments", masking_utils._preprocess_mask_arguments)
+    patch_transformers_packed_sequence_probe()
     read_masks = flat_kto.FlatKTOMixin._host_masks
     monkeypatch.setattr(
         flat_kto.FlatKTOMixin,
@@ -406,8 +409,8 @@ def test_a_training_step_reads_the_device_once(tmp_path, monkeypatch, segment_ke
     trainer.model.train()
     with HostReads() as reads:
         trainer.compute_loss(trainer.model, batch).backward()
-    # The test's kernel stand-ins, and transformers' packing test, which runs ahead of any Halo code in each forward.
-    outside = {"packed_flash_varlen.py", "test_kto_row_layouts.py", "masking_utils.py"}
+    # The test's kernel stand-ins.
+    outside = {"packed_flash_varlen.py", "test_kto_row_layouts.py"}
     sites = {}
     for site, count in reads.sites.items():
         read, place = site.rsplit(":", 1)[0].split(" @ ")
