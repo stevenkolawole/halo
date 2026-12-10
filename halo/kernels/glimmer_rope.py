@@ -130,7 +130,10 @@ def _gate(A, G, Y, DY, DA, DG, n, BACKWARD: tl.constexpr, DTYPE: tl.constexpr, B
         dy = tl.load(DY + at, mask, 0).to(tl.float32)
         tl.store(DA + at, _round(dy * s, DTYPE), mask)
         ds = _round(dy * a, DTYPE)
-        tl.store(DG + at, _round((ds * (1.0 - s)) * s, DTYPE), mask)  # ATen's sigmoid_backward: grad * (1 - y) * y
+        # ATen's CUDA sigmoid_backward is `a * (scalar_t(1.) - b) * b` in the tensor's own dtype, so in bfloat16 each of
+        # its three ops is rounded (its CPU kernel computes in float32 instead; the CPU test runs in float32).
+        one_minus = _round(1.0 - s, DTYPE)
+        tl.store(DG + at, _round(_round(ds * one_minus, DTYPE) * s, DTYPE), mask)
     else:
         tl.store(Y + at, _round(a * s, DTYPE), mask)
 
