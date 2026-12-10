@@ -91,6 +91,8 @@ from halo.trainers.preference.smpo_objective import (
 )
 from halo.trainers.preference.smpo_pipeline_loss import SMPOPipelineLoss
 
+# MoE families whose kit row was measured faster with kept layers on 8 H200s, loss signals inside the kit's margin.
+KEPT_LAYERS_MOE_FAMILIES = frozenset({"gemma4_text"})
 logger = logging.getLogger(__name__)
 
 # The columns each data path's prepared rows carry; present, the dataset is already prepared.
@@ -609,16 +611,17 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         )
 
     def _resolve_kept_layers(self, model: nn.Module, args: SMPOConfig) -> bool:
-        """Unset: on where pairs flatten under checkpointing on a dense model on a GPU. Set, taken as given where it can
-        run."""
+        """Unset: on where pairs flatten under checkpointing on a GPU, for a dense model or a family in
+        :data:`KEPT_LAYERS_MOE_FAMILIES`. Set, taken as given where it can run."""
         able = bool(self._flattens_rows and args.gradient_checkpointing and self.parallelism_config.pp_size == 1)
         config = base_transformers_model(model).config
         dense = not any(
             getattr(config, name, None) for name in ("num_local_experts", "num_experts", "n_routed_experts")
         )
+        measured = getattr(config.get_text_config(), "model_type", None) in KEPT_LAYERS_MOE_FAMILIES
         wanted = args.kept_layers_per_step
         if wanted is None:  # the forecast reads the GPU's memory
-            return able and dense and torch.cuda.is_available()
+            return able and (dense or measured) and torch.cuda.is_available()
         if wanted and not able:
             raise ValueError(
                 "kept_layers_per_step chooses which checkpointed layers keep their activations on SMPO's flattened pairs: "
