@@ -56,9 +56,9 @@ WIDE_CALL = AttentionCall(16, 2, 512, 512, None, 1.0, None)
 
 
 @pytest.mark.parametrize(
-    ("capability", "runs"), [((9, 0), True), ((10, 0), True), ((10, 3), True), ((12, 0), False), ((8, 0), False)]
+    ("capability", "runs"), [((9, 0), True), ((10, 0), False), ((10, 3), False), ((12, 0), False), ((8, 0), False)]
 )
-def test_wide_tree_calls_run_on_hopper_and_blackwell_datacenter_cards(monkeypatch, capability, runs):
+def test_wide_tree_calls_run_on_hopper_only(monkeypatch, capability, runs):
     monkeypatch.setattr(sdpa_flex_sliding.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(sdpa_flex_sliding.torch.cuda, "get_device_capability", lambda *_: capability)
     monkeypatch.setattr(sdpa_flex_sliding, "_wide_tree_failed", False)
@@ -66,6 +66,7 @@ def test_wide_tree_calls_run_on_hopper_and_blackwell_datacenter_cards(monkeypatc
 
 
 def test_a_wide_warmup_that_fails_off_hopper_leaves_the_global_calls_on_matmul(monkeypatch):
+    monkeypatch.setattr(sdpa_flex_sliding, "_WIDE_TREE_CAPABILITIES", (9, 10))  # a capability added later
     monkeypatch.setattr(sdpa_flex_sliding.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(sdpa_flex_sliding.torch.cuda, "get_device_capability", lambda *_: (10, 0))
     monkeypatch.setattr(sdpa_flex_sliding, "_wide_tree_failed", False)
