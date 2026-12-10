@@ -9,7 +9,7 @@ import torch
 from transformers import modeling_flash_attention_utils as flash_utils
 
 from halo.models.kept_layers import DeviceMemory
-from tests.common.tiny_models import TINY_DENSE_FAMILY, tiny_family_model
+from tests.common.tiny_models import TINY_DENSE_FAMILY, TINY_MOE_FAMILIES, tiny_family_model
 from tests.common.trees import reference_varlen
 from tests.cpu.trainers import test_smpo_row_layouts as rows
 
@@ -78,3 +78,12 @@ def test_kept_layers_need_flattened_checkpointed_pairs(tmp_path):
         rows._trainer(
             _model(), tmp_path, attn_implementation=FA2, gradient_checkpointing=False, kept_layers_per_step=True
         )
+
+
+@pytest.mark.parametrize(("family", "keeps"), [("gemma4_text", True), ("qwen3_moe", False)])
+def test_kept_layers_are_on_by_default_for_measured_moe_families(tmp_path, monkeypatch, family, keeps):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    torch.manual_seed(1234)
+    model = tiny_family_model(TINY_MOE_FAMILIES[family], overrides={"num_hidden_layers": 2})
+    trainer = rows._trainer(model, tmp_path, attn_implementation=FA2, gradient_checkpointing=True)
+    assert trainer._flattens_rows and trainer._keeps_layers is keeps
