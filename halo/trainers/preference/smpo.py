@@ -59,6 +59,7 @@ from halo.models.attention.selection import effective_attn_implementation
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.kept_layers import CUDA_MEMORY, DeviceMemory, KeptLayers
 from halo.models.moe.balancing import expert_load_token_weights
+from halo.runtime.consensus import rank_min
 from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
@@ -97,6 +98,15 @@ KEPT_LAYERS_MOE_FAMILIES = frozenset({"gemma4_text"})
 logger = logging.getLogger(__name__)
 # Whether this process has logged its first step in two halves.
 _halves_logged = [False]
+
+
+def _every_rank_splits(pairs: int) -> bool:
+    """COLLECTIVE across the world: a split row runs every layer's expert exchanges once per half, so a rank whose
+    moved pairs leave it one pair, and which would run the joined row, strands its peers in their exchanges. The halves
+    run only when every rank holds at least two pairs."""
+    if dist.is_initialized() and dist.get_world_size() > 1:
+        return rank_min([pairs])[0] > 1
+    return pairs > 1
 
 # The columns each data path's prepared rows carry; present, the dataset is already prepared.
 _TEXT_COLUMNS = ("prompt_input_ids", "chosen_input_ids", "rejected_input_ids")
@@ -568,7 +578,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         if chunk_count() > 1 and lengths is not None and torch.is_grad_enabled():
             install_dual_batch(model)
             row = flatten_chunks(flatten_pairs, input_ids, attention_mask, labels, lengths, chunks=chunk_count(), **options)
-        elif dual_batch_enabled(model) and lengths is not None and len(lengths) > 1 and torch.is_grad_enabled():
+        elif dual_batch_enabled(model) and lengths is not None and torch.is_grad_enabled() and _every_rank_splits(len(lengths)):
             install_dual_batch(model)
             row = flatten_halves(flatten_pairs, input_ids, attention_mask, labels, lengths, **options)
         else:

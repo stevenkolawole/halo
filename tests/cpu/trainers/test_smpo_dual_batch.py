@@ -179,3 +179,16 @@ def test_gemma4_two_halves_train_the_step_of_one_row(tmp_path):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def _halves_agree(rank, pairs_by_rank, expected):
+    assert smpo._every_rank_splits(pairs_by_rank[rank]) is expected
+
+
+@pytest.mark.parametrize(
+    ("pairs_by_rank", "expected"), [((1, 3), False), ((2, 3), True)], ids=["one_rank_holds_one_pair", "all_split"]
+)
+def test_ranks_agree_on_taking_the_halves(pairs_by_rank, expected):
+    """Moved pairs can leave a rank one pair; that rank would run the joined row while its peers exchange per half
+    (gemma_halves8 hung at step 4 on 8 H200s), so no rank splits."""
+    run_gloo_ranks(_halves_agree, 2, pairs_by_rank, expected)
