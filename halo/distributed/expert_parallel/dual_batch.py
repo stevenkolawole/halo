@@ -115,7 +115,11 @@ def install_dual_batch(model: torch.nn.Module) -> None:
     if not dual:
         backbone = backbone_with_layers(base_transformers_model(model))
         kinds = sorted(
-            {type(getattr(layer, name, None)).__name__ for layer in (decoder_layers(backbone) or []) for name in ("mlp", "experts")}
+            {
+                type(getattr(layer, name, None)).__name__
+                for layer in (decoder_layers(backbone) or [])
+                for name in ("mlp", "experts")
+            }
         )
         raise RuntimeError(f"{SWITCH}: no decoder layer's MoE runs in stages (dual_stages); MoE classes: {kinds}")
     # FSDP2 gives a sharded layer a subclass, and transformers' GradientCheckpointingLayer.__init_subclass__ gives that
@@ -138,6 +142,9 @@ def _taking_dual_batch(forward):
         dual = kwargs.pop(DUAL_BATCH_KEY, None)
         if dual is None:
             return forward(self, hidden_states, *args, **kwargs)
+        gemma4 = hasattr(getattr(self, "experts", None), "dual_stages")
+        if gemma4 and len(args) == 1:  # Gemma 4's model passes per_layer_input by position
+            kwargs["per_layer_input"], args = args[0], ()
         if args:
             raise ValueError(f"{SWITCH}: decoder layers take their arguments by name.")
         entered[0] += 1
@@ -145,7 +152,7 @@ def _taking_dual_batch(forward):
             return chunked_layer_forward(self, hidden_states, dual, **kwargs)
         if os.environ.get(PROBE) == "plain_halves":
             return _plain_halves(forward, self, hidden_states, dual, **kwargs)
-        if hasattr(getattr(self, "experts", None), "dual_stages"):
+        if gemma4:
             return gemma4_dual_layer_forward(self, hidden_states, dual, **kwargs)
         return dual_layer_forward(self, hidden_states, dual, **kwargs)
 
@@ -190,7 +197,9 @@ def _green_stream(device: torch.device) -> torch.cuda.Stream | None:
                 total = torch.cuda.get_device_properties(device).multi_processor_count
                 context = green_contexts.GreenContext.create(total - _deepep_sms(), device.index)
                 raw = context.Stream()
-                stream = torch.cuda.Stream(stream_id=raw.stream_id, device_index=raw.device_index, device_type=raw.device_type)
+                stream = torch.cuda.Stream(
+                    stream_id=raw.stream_id, device_index=raw.device_index, device_type=raw.device_type
+                )
                 _green_contexts.append(context)  # the stream lives only as long as its context
         except (ImportError, RuntimeError, AttributeError):
             stream = None
@@ -341,14 +350,14 @@ def gemma4_dual_layer_forward(
     from halo.models.attention.tree_plan import TREE_ATTENTION_KEY  # noqa: PLC0415
     from halo.models.families.gemma4 import _compiled_norm_add, _compiled_norm_sum  # noqa: PLC0415
 
-    if per_layer_input is not None or getattr(layer, "hidden_size_per_layer_input", 0):
-        raise ValueError(f"{SWITCH}: Gemma 4's per-layer inputs are not split into halves (the 26B-A4B has none).")
     if not (dual.first.get(TREE_ATTENTION_KEY) and dual.second.get(TREE_ATTENTION_KEY)):
         raise ValueError(f"{SWITCH}: each Gemma 4 half needs its own tree plan; the row's mask would join the halves.")
     n, total = dual.split, hidden_states.shape[1]
     weights = current_expert_load_token_weights()
     streams = _Streams(hidden_states.device)
     experts = layer.experts
+    if getattr(experts, "top_k", None) is None:  # Gemma 4's EP layer adopts no routing: the router sits in the layer
+        experts.top_k = layer.router.config.top_k_experts
     experts.reserve_dual_capacity(max(n, total - n) * hidden_states.shape[0])
     kwargs = {k: v for k, v in kwargs.items() if k != "cache"}
 
@@ -366,7 +375,9 @@ def gemma4_dual_layer_forward(
         dense = layer.mlp(layer.pre_feedforward_layernorm(residual))
         flat = residual.reshape(-1, residual.shape[-1])
         _, top_k_weights, top_k_index = layer.router(flat)
-        stages = experts.dual_stages(layer.pre_feedforward_layernorm_2(flat), top_k_index, top_k_weights, second=second)
+        stages = experts.dual_stages(
+            layer.pre_feedforward_layernorm_2(flat), top_k_index, top_k_weights, second=second
+        )
         with expert_load_token_weights(None if weights is None else weights.reshape(-1)[_flat(part, n, total)]):
             routed = next(stages)
         streams.hand_over(routed, "comm")
@@ -401,16 +412,26 @@ def gemma4_dual_layer_forward(
         halves = []
         for residual, dense, routed in ((a_res, a_dense, a_out), (b_res, b_dense, b_out)):
             mixed = _compiled_norm_sum(
-                layer.post_feedforward_layernorm_1, dense, layer.post_feedforward_layernorm_2, routed.reshape(residual.shape)
+                layer.post_feedforward_layernorm_1,
+                dense,
+                layer.post_feedforward_layernorm_2,
+                routed.reshape(residual.shape),
             )
             halves.append(_compiled_norm_add(layer.post_feedforward_layernorm, mixed, residual))
-        out = torch.cat(halves, dim=1) * layer.layer_scalar
+        out = torch.cat(halves, dim=1)
+        if layer.hidden_size_per_layer_input:  # token-wise, so on the joined row as the layer's own forward runs it
+            residual = out
+            out = layer.act_fn(layer.per_layer_input_gate(out)) * per_layer_input
+            out = residual + layer.post_per_layer_input_norm(layer.per_layer_projection(out))
+        out = out * layer.layer_scalar
     streams.close()
     streams.hand_over((out, a_res, b_res, a_out, b_out, a_dense, b_dense), "caller")
     return out
 
 
-def _plain_halves(forward, layer, hidden_states, dual: DualBatch, *, position_ids=None, position_embeddings=None, **kwargs):
+def _plain_halves(
+    forward, layer, hidden_states, dual: DualBatch, *, position_ids=None, position_embeddings=None, **kwargs
+):
     """The layer's own forward on each half in turn, each with its own attention plan and expert-load weights."""
     n, total = dual.split, hidden_states.shape[1]
     weights = current_expert_load_token_weights()
@@ -453,8 +474,8 @@ def flatten_chunks(flatten, input_ids, attention_mask, labels, lengths, *, chunk
     """``flatten(...)`` of the whole batch (the shared-prompt row; its tokens, targets and order are kept) with the tree
     plan replaced by ``chunks`` per-chunk plans over equal token counts (:func:`cut_documents`)."""
     from halo.distributed.expert_parallel.chunk_split import build_chunk_plan, cut_documents
-    from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
     from halo.models.attention.tree import resolve_tree_plan_options
+    from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 
     row = flatten(input_ids, attention_mask, labels, lengths, **options)
     window = resolve_tree_plan_options(options["config"])["sliding_window"]
@@ -482,7 +503,14 @@ def _to(value, device):
 
 
 def chunked_layer_forward(
-    layer, hidden_states, chunked: ChunkedBatch, *, attention_mask=None, position_ids=None, position_embeddings=None, **kwargs
+    layer,
+    hidden_states,
+    chunked: ChunkedBatch,
+    *,
+    attention_mask=None,
+    position_ids=None,
+    position_embeddings=None,
+    **kwargs,
 ):
     """:func:`dual_layer_forward` over K chunks. Issue order A0, D0, then per chunk c: A_c, E_{c-1}, D_c, C_{c-1}, so
     chunk c-1's experts run beside chunk c's dispatch and its combine beside the next attention. Chunks alternate the two

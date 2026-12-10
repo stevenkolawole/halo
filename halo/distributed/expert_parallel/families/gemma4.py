@@ -38,7 +38,9 @@ class EPGemma4MoELayer(EPMoELayerBase):
             hidden_states, top_k_index.long(), top_k_weights.float(), hidden_states.dtype
         )
 
-    def dual_stages(self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor, *, second: bool):
+    def dual_stages(
+        self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor, *, second: bool
+    ):
         """:meth:`forward` in the stages of :meth:`_dispatch_compute_combine_stages`, for the two halves of
         ``HALO_EP_DUAL_BATCH``: the routing comes in made by the sibling router, on flat ``[B*S, H]`` tokens."""
         return (

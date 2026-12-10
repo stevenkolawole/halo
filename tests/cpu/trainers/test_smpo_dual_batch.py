@@ -26,7 +26,9 @@ def _halves_train_one_row(rank: int, tmp_path: str) -> None:
         mock.patch.object(mode_setup, "apply_fsdp2_for_dp", lambda *args, **kwargs: False),
     ):
         model = layouts._gpt_oss("neutralized")
-        one_row, halves = (layouts._trainer(model, f"{tmp_path}/{rank}{name}", padding_free=None) for name in ("one", "two"))
+        one_row, halves = (
+            layouts._trainer(model, f"{tmp_path}/{rank}{name}", padding_free=None) for name in ("one", "two")
+        )
         for trainer in (one_row, halves):
             expert_parallel.split_experts(trainer)
         assert halves._shares_prompts and halves._moves_pairs
@@ -111,14 +113,18 @@ def _chunks_train_one_row(rank: int, tmp_path: str, chunks: int = 2) -> None:
         mock.patch.object(mode_setup, "apply_fsdp2_for_dp", lambda *args, **kwargs: False),
     ):
         model = layouts._gpt_oss("neutralized")
-        one_row, split = (layouts._trainer(model, f"{tmp_path}/{rank}{name}", padding_free=None) for name in ("one", "chunks"))
+        one_row, split = (
+            layouts._trainer(model, f"{tmp_path}/{rank}{name}", padding_free=None) for name in ("one", "chunks")
+        )
         for trainer in (one_row, split):
             expert_parallel.split_experts(trainer)
         with mock.patch.dict(os.environ, {dual_batch.SWITCH: "0"}):
             expected = layouts._step(one_row, rows)
         with (
             mock.patch.dict(os.environ, {dual_batch.SWITCH: "0", dual_batch.CHUNKS: str(chunks)}),
-            mock.patch.object(dual_batch, "chunked_layer_forward", wraps=dual_batch.chunked_layer_forward) as layer_forward,
+            mock.patch.object(
+                dual_batch, "chunked_layer_forward", wraps=dual_batch.chunked_layer_forward
+            ) as layer_forward,
         ):
             actual = layouts._step(split, rows)
         assert layer_forward.call_count == len(split.model.model.layers)
@@ -142,11 +148,11 @@ def _gemma4_halves_train_one_row(rank: int, tmp_path: str) -> None:
     ):
         model = layouts._gemma4("narrow")
         one_row, halves = (
-            layouts._trainer(model, f"{tmp_path}/{rank}{name}", SDPA_FLEX_SLIDING, padding_free=True)
-            for name in ("one", "two")
+            layouts._trainer(model, f"{tmp_path}/{rank}{name}", SDPA_FLEX_SLIDING) for name in ("one", "two")
         )
         for trainer in (one_row, halves):
             expert_parallel.split_experts(trainer)
+        assert halves._shares_prompts, "premise: each half gets its own tree plan"
         assert dual_batch.dual_batch_enabled(halves.model), "Gemma 4's staged experts split the row by default"
         with mock.patch.dict(os.environ, {dual_batch.SWITCH: "0"}):
             expected = layouts._step(one_row, rows)
