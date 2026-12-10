@@ -83,9 +83,11 @@ _SM90_WIDE_KERNEL_OPTIONS = {
     "num_stages": 1,
 }
 
-# GPUs whose global tree calls run the wide tiles: SM90 (measured) and SM100/SM103 (B200, B300), whose 227 KiB per
-# block fits the same tiles. Off SM90 the warm-up is the check: a failed compile sends the calls back to matmul.
-_WIDE_TREE_CAPABILITIES = (9, 10)
+# GPUs whose global tree calls run the wide tiles: SM90 only (measured). On a B200 the compiled kernel failed with
+# "misaligned address" at 3,500 tokens, a sticky CUDA error no fallback survives (Modal B200, 10 December), so SM100
+# and SM103 keep the matmul path with keys padded to a multiple of 8. A capability added here is warmed first, and a
+# failed compile sends its calls back to matmul.
+_WIDE_TREE_CAPABILITIES = (9,)
 _wide_tree_failed = False
 
 # FlexAttention's block-sparsity tile.
