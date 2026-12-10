@@ -2,6 +2,7 @@
 Whole, the fp32 upcast and the ``log_softmax`` output saved for backward are two fp32 planes, ~26 GB at ``V=201088``,
 ``S=8192``. The hidden-state form is :mod:`halo.kernels.head_logprobs`."""
 
+import functools
 from collections.abc import Callable, Iterator
 
 import torch
@@ -69,6 +70,39 @@ def _logprob_chunk(chunk_logits: torch.Tensor, chunk_labels: torch.Tensor) -> to
     return logps.gather(-1, chunk_labels.unsqueeze(-1)).squeeze(-1)
 
 
+@functools.cache
+def _quack_cross_entropy() -> Callable[..., torch.Tensor] | None:
+    """quack's CuTe DSL cross-entropy (quack-kernels, in both Halo images), or None where it cannot run."""
+    # Hopper only until a Blackwell run: quack ships sm100 kernels, but nothing here falls back if one fails to build.
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
+        return None
+    try:
+        from quack.cross_entropy import cross_entropy  # noqa: PLC0415 (optional, CUDA only)
+    except ImportError:
+        return None
+    return cross_entropy
+
+
+def _quack_logprobs(logits: torch.Tensor, index: torch.Tensor) -> torch.Tensor | None:
+    """Log-probs from quack's fused cross-entropy, one ``[T, V]`` row at a time: forward reads the bf16 logits once and
+    saves only their log-sum-exp, and backward writes the logits' gradient in one pass, so no fp32 plane is built or
+    recomputed. None when the logits are off a Hopper GPU, not 16-bit floats (a float32 reference keeps torch's
+    path), or not unit-stride."""
+    cross_entropy = _quack_cross_entropy() if logits.is_cuda else None
+    if (
+        cross_entropy is None
+        or logits.dtype not in (torch.bfloat16, torch.float16)
+        or logits.stride(-1) != 1
+        or logits.size(-1) % 8
+        or logits.numel() == 0
+    ):
+        return None
+    rows = [logits] if logits.dim() == 2 else list(logits)
+    targets = [index] if logits.dim() == 2 else list(index)
+    logps = [-cross_entropy(row, target.long(), reduction="none") for row, target in zip(rows, targets, strict=True)]
+    return logps[0] if logits.dim() == 2 else torch.stack(logps)
+
+
 def selective_logprobs(
     logits: torch.Tensor, index: torch.Tensor, row_mask: torch.Tensor | None = None
 ) -> torch.Tensor:
@@ -81,7 +115,9 @@ def selective_logprobs(
         )
     if row_mask is not None and row_mask.shape != index.shape:
         raise ValueError(f"row_mask {tuple(row_mask.shape)} must match index {tuple(index.shape)}.")
-    logps = map_token_chunks(_logprob_chunk, logits, index)
+    logps = _quack_logprobs(logits, index)
+    if logps is None:
+        logps = map_token_chunks(_logprob_chunk, logits, index)
     return logps if row_mask is None else logps.masked_fill(row_mask == 0, 0.0)
 
 
