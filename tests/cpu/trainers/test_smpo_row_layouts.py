@@ -29,8 +29,9 @@ from halo.trainers.preference.moved_pairs import plan_pairs
 from halo.trainers.preference.preference_rules import find_flattening_refusal
 from halo.trainers.preference.smpo import SMPOTrainer
 from scripts.benchmarks.reference.recording import batch_digest, count_batch, layout_digest
+from tests.common.gated_delta_segments import install_segment_kernel_stand_in
 from tests.common.gloo import run_gloo_ranks
-from tests.common.packed_flash_varlen import flash_here
+from tests.common.packed_flash_varlen import flash_here, install_reference_flash
 from tests.common.tiny_models import (
     TINY_DENSE_ATTENTION_FAMILIES,
     TINY_DENSE_FAMILIES,
@@ -733,3 +734,18 @@ def test_padded_rows_keep_sdpa(tmp_path, monkeypatch):
     flash_here(monkeypatch)
     trainer = _trainer(tiny_family_model(TINY_DENSE_FAMILIES["qwen3"]), tmp_path, "sdpa", padding_free=False)
     assert not trainer._flattens_rows and trainer.model.config._attn_implementation == "sdpa"
+
+
+@pytest.mark.parametrize("attn", ["sdpa", "flash_attention_2"])
+def test_gated_delta_hybrids_flatten_where_their_segment_kernels_are_installed(tmp_path, monkeypatch, attn):
+    """Qwen3.5's gated-delta layers keep a flattened row's documents apart through the segment-aware kernels, so SMPO
+    flattens it, as KTO does, and trains what the padded batch trains."""
+    install_segment_kernel_stand_in(monkeypatch)
+    if attn == "flash_attention_2":
+        install_reference_flash(attn_implementation=attn)
+    torch.manual_seed(1234)
+    model = tiny_family_model(TINY_DENSE_FAMILIES["qwen3_5"]).double()
+    flat = _trainer(model, f"{tmp_path}/flat", attn)
+    padded = _trainer(model, f"{tmp_path}/padded", attn, padding_free=False)
+    assert flat._flattens_rows and not padded._flattens_rows
+    _assert_same_step(_step(flat), _step(padded))

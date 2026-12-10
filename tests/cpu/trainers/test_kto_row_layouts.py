@@ -11,7 +11,6 @@ import torch.distributed as dist
 from datasets import Dataset
 from transformers import Qwen3_5Config, Qwen3_5ForConditionalGeneration
 from transformers import modeling_flash_attention_utils as flash_utils
-from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet
 from trl import KTOConfig
 
 from halo.distributed.parallelism_config import ParallelismConfig
@@ -21,6 +20,7 @@ from halo.models.kept_layers import DeviceMemory
 from halo.trainers.preference.flat_kto import move_kto_rows
 from halo.trainers.preference.kto import DistributedKTOTrainer
 from halo.trainers.preference.moved_pairs import plan_pairs
+from tests.common.gated_delta_segments import install_segment_kernel_stand_in
 from tests.common.gloo import run_gloo_ranks
 from tests.common.packed_flash_varlen import flash_here, install_reference_flash, set_attn_implementation
 from tests.common.tiny_models import (
@@ -52,21 +52,7 @@ LENGTHS = ((30, 9), (20, 12), (44, 20), (25, 3), (2, 1), (4, 6), (3, 2), (5, 4))
 
 @pytest.fixture(autouse=True)
 def segment_kernels(monkeypatch):
-    _install_segment_kernels(monkeypatch)
-
-
-def _install_segment_kernels(patch) -> None:
-    forward = Qwen3_5GatedDeltaNet.forward
-
-    def per_document(self, hidden_states, cache=None, attention_mask=None, seq_idx=None, cu_seq_lens_q=None, **kwargs):
-        if cu_seq_lens_q is None:
-            return forward(self, hidden_states, cache, attention_mask, **kwargs)
-        assert seq_idx.shape == hidden_states.shape[:2]
-        documents = hidden_states.split(cu_seq_lens_q.diff().tolist(), dim=1)
-        return torch.cat([forward(self, document) for document in documents], dim=1)
-
-    patch.setattr(Qwen3_5GatedDeltaNet, "forward", per_document)
-    patch.setattr(segment_markers, "GDN_SEGMENT_AWARE_BACKENDS", (("stand-in", lambda: True),))
+    install_segment_kernel_stand_in(monkeypatch)
 
 
 def _rows() -> list[dict]:
@@ -214,7 +200,7 @@ def test_an_equal_count_plan_gives_every_rank_as_many_rows():
 
 def _moved_rank(rank: int, path: str, stored: bool) -> None:
     patch = pytest.MonkeyPatch()
-    _install_segment_kernels(patch)
+    install_segment_kernel_stand_in(patch)
     patch.setattr(DistributedKTOTrainer, "_apply_dp_fsdp2", lambda *args, **kwargs: None)
     trainer = _trainer(path, precompute_ref_log_probs=stored)
     assert trainer._moves_rows

@@ -78,12 +78,21 @@ def log_varlen(method: str) -> None:
         logger.info(f"{method}'s joined rows run FlashAttention 2's varlen kernel in place of SDPA's block mask.")
 
 
+def _has_stateful_mixers(model: nn.Module) -> bool:
+    try:
+        return resolve_tree_plan_options(base_transformers_model(model).config)["conv_kernel"] is not None
+    except ValueError:  # no tree family: install_tree_attention gives the refusal
+        return False
+
+
 def resolve_prompt_sharing(method: str, model: nn.Module, args) -> bool:
     """COLLECTIVE. Whether a pair's answers can read one copy of their prompt, where tree attention is verified for the
     model, which this installs."""
     refusal = None
     if any(is_sink_key(name) and param.requires_grad for name, param in model.named_parameters()):
         refusal = "train_sinks is unverified under tree attention."
+    elif _has_stateful_mixers(model):
+        refusal = "the pair-prompt plan carries no conv or recurrence parts for linear-attention layers."
     else:
         try:
             install_tree_attention(model, "gather")
