@@ -14,6 +14,7 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.env import env_flag
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
+from halo.kernels.wide_tree_attention import folded_tree_attention, key_ranges
 from halo.log import warn_once
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
 from halo.models.attention.layout import AttentionCall, attention_call, attention_calls, has_sliding_window_layers
@@ -508,6 +509,25 @@ def _wide_tree_runs(call: AttentionCall) -> bool:
     )
 
 
+def folded_tree_enabled() -> bool:
+    return env_flag("HALO_WIDE_FOLDED_TREE", True)
+
+
+def _folded_tree_runs(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> bool:
+    """A 512-wide global tree call on the folded tiled kernel (:mod:`halo.kernels.wide_tree_attention`): on SM90, where
+    it ran 4.90 ms against FlexAttention's 6.40 at kit size and 10.38 against 18.77 at 7,305 tokens, forward and
+    backward, with FlexAttention's errors against fp64 (runs/gemma_wide_folded). Untimed on Blackwell."""
+    return (
+        folded_tree_enabled()
+        and query.shape[-1] == value.shape[-1] == _WIDE_HEAD_DIM
+        and query.shape[1] % key.shape[1] == 0
+        and query.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and query.device.type == "cuda"
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability(query.device)[0] == 9
+    )
+
+
 def _wide_tree_call(
     module: torch.nn.Module, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, scaling: float | None
 ) -> bool:
@@ -713,6 +733,12 @@ def _tree_attention(
     flash = _flash_sliding_kernel(query, value, sliding_window)
     if flash is not None:
         return _flash_sliding_attention(flash, query, key, value, plan, part, sliding_window, scale)
+    if sliding_window is None and _folded_tree_runs(query, key, value):
+        masks = _tree_masks(plan, part, None, q_len)
+        if "folded_ranges" not in masks:
+            masks["folded_ranges"] = key_ranges(masks["first"], masks["last"], q_len)
+        query, key, value = to_autocast_dtype(query, key, value)
+        return folded_tree_attention(query, key, value, masks["first"], masks["last"], scale, masks["folded_ranges"])
     if sliding_window is None and _wide_tree_call(module, query, key, value, scaling):
         masks = _tree_masks(plan, part, None, q_len)
         if "block" not in masks:
