@@ -48,6 +48,7 @@ from halo.distributed.expert_parallel.dual_batch import (
     flatten_chunks,
     flatten_halves,
     install_dual_batch,
+    overlapped,
 )
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, next_token_logprobs, selective_logprobs
@@ -269,6 +270,9 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
             **dist_kwargs,
         )
         self.model.add_model_tags(self._tag_names)
+        # Expert parallelism takes over checkpointing in _configure_distributed_modes and clears
+        # args.gradient_checkpointing, so kept layers read the value the run was configured with.
+        self._checkpoints_layers = bool(self.args.gradient_checkpointing)
         self._configure_distributed_modes()
         self._keeps_layers = self._resolve_kept_layers(model, args)
 
@@ -573,7 +577,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         sizes = (int(row.forward_kwargs["input_ids"].numel()), int(targets.numel()))
         layer_probe = _LayerProbe.start(model, input_ids, lengths)
         dual = row.forward_kwargs.get(DUAL_BATCH_KEY)
-        entered[0] = 0
+        entered[0] = overlapped[0] = 0
         with expert_load_token_weights(row.prompt_weights), self._keeping_layers(model, sizes):
             flat_logits = model(**row.forward_kwargs, use_cache=False).logits
         if isinstance(dual, DualBatch) and entered[0] == 0:
@@ -584,7 +588,10 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
             # Once per process: a speed arm reads this line to prove the halves ran (gpt-oss r12 found arms that never split).
             _halves_logged[0] = True
             logger.warning(
-                "Halves on: %d pairs in two halves, %d decoder layer calls took them", len(lengths), entered[0]
+                "Halves on: %d pairs in two halves, %d decoder layer calls took them, %d overlapped",
+                len(lengths),
+                entered[0],
+                overlapped[0],
             )
         if layer_probe is not None:
             layer_probe.stop()
@@ -621,7 +628,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
     def _resolve_kept_layers(self, model: nn.Module, args: SMPOConfig) -> bool:
         """Unset: on where pairs flatten under checkpointing on a GPU, for a dense model or a family in
         :data:`KEPT_LAYERS_MOE_FAMILIES`. Set, taken as given where it can run."""
-        able = bool(self._flattens_rows and args.gradient_checkpointing and self.parallelism_config.pp_size == 1)
+        able = bool(self._flattens_rows and self._checkpoints_layers and self.parallelism_config.pp_size == 1)
         config = base_transformers_model(model).config
         dense = not any(
             getattr(config, name, None) for name in ("num_local_experts", "num_experts", "n_routed_experts")

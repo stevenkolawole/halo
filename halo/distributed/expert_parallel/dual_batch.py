@@ -23,7 +23,7 @@ from itertools import pairwise
 import torch
 
 from halo.env import env_flag
-from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import current_expert_load_token_weights, expert_load_token_weights
@@ -66,6 +66,8 @@ def _staged_moe(layer: torch.nn.Module):
 # Decoder layers that took a DualBatch in the current forward: the trainer checks every layer did, so a patch that
 # never runs (the dual_loss_check_r7 fault: plain flash on the joined row) raises instead of training the wrong row.
 entered = [0]
+# Of those, the calls that overlapped one half's exchange with the other's compute (a kept layer, not a checkpointed one).
+overlapped = [0]
 
 
 class DualBatch:
@@ -150,8 +152,11 @@ def _taking_dual_batch(forward):
         entered[0] += 1
         if isinstance(dual, ChunkedBatch):
             return chunked_layer_forward(self, hidden_states, dual, **kwargs)
-        if os.environ.get(PROBE) == "plain_halves":
+        # A checkpointed layer's recompute replays its exchanges by layer, so it runs the halves in turn; a kept layer
+        # overlaps them.
+        if os.environ.get(PROBE) == "plain_halves" or active_recompute_scope() is not None:
             return _plain_halves(forward, self, hidden_states, dual, **kwargs)
+        overlapped[0] += 1
         if gemma4:
             return gemma4_dual_layer_forward(self, hidden_states, dual, **kwargs)
         return dual_layer_forward(self, hidden_states, dual, **kwargs)
@@ -430,20 +435,29 @@ def gemma4_dual_layer_forward(
 
 
 def _plain_halves(
-    forward, layer, hidden_states, dual: DualBatch, *, position_ids=None, position_embeddings=None, **kwargs
+    forward,
+    layer,
+    hidden_states,
+    dual: DualBatch,
+    *,
+    position_ids=None,
+    position_embeddings=None,
+    per_layer_input=None,
+    **kwargs,
 ):
     """The layer's own forward on each half in turn, each with its own attention plan and expert-load weights."""
     n, total = dual.split, hidden_states.shape[1]
     weights = current_expert_load_token_weights()
     outs = []
     for part, own in ((slice(None, n), dual.first), (slice(n, None), dual.second)):
+        per_token = {} if per_layer_input is None else {"per_layer_input": per_layer_input[:, part]}
         with expert_load_token_weights(None if weights is None else weights.reshape(-1)[_flat(part, n, total)]):
             out = forward(
                 layer,
                 hidden_states[:, part],
                 position_ids=position_ids[:, part],
                 position_embeddings=tuple(t[:, part] for t in position_embeddings),
-                **(kwargs | own),
+                **(kwargs | per_token | own),
             )
         outs.append(out[0] if isinstance(out, tuple) else out)
     return torch.cat(outs, dim=1)
