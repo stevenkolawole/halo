@@ -106,7 +106,11 @@ def install_dual_batch(model: torch.nn.Module) -> None:
         backbone = backbone_with_layers(base_transformers_model(model))
         kinds = sorted({type(getattr(layer, "mlp", None)).__name__ for layer in (decoder_layers(backbone) or [])})
         raise RuntimeError(f"{SWITCH}: no decoder layer's MoE runs in stages (dual_stages); MoE classes: {kinds}")
-    for owner in {_model_class(layer) for layer in dual}:
+    # FSDP2 gives a sharded layer a subclass, and transformers' GradientCheckpointingLayer.__init_subclass__ gives that
+    # subclass its own forward, which holds the model class's forward of that moment. Patching only the model class
+    # then leaves sharded layers on the old forward (dual_loss_check_r7: the halves reached attention as one row), so
+    # the layer's own class is patched too.
+    for owner in {cls for layer in dual for cls in (_model_class(layer), type(layer))}:
         if not getattr(owner.forward, "takes_dual_batch", False):
             patch_layer_forward(owner, _taking_dual_batch(owner.forward))
 

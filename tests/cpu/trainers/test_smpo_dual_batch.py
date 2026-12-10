@@ -62,6 +62,41 @@ def test_gpt_oss_splits_by_default_and_the_switch_overrides():
             raise AssertionError("install_dual_batch must refuse a model with no staged MoE layer")
 
 
+def test_a_sharded_layer_takes_the_halves():
+    """FSDP2 gives a sharded layer a subclass, and transformers gives that subclass a forward holding the model class's
+    forward of that moment. The install must reach it (dual_loss_check_r7: the halves ran as one row under FSDP2)."""
+    import torch
+    from transformers.modeling_layers import GradientCheckpointingLayer
+
+    class StagedMoE(torch.nn.Module):
+        def dual_stages(self, hidden_states, *, second):
+            yield
+
+    class Layer(GradientCheckpointingLayer):
+        def __init__(self):
+            super().__init__()
+            self.mlp = StagedMoE()
+
+        def forward(self, hidden_states, **kwargs):
+            return hidden_states
+
+    class FSDPModule:  # stands in for torch's FSDPModule, as FSDP2's fully_shard builds the class
+        pass
+
+    backbone = torch.nn.Module()
+    backbone.layers = torch.nn.ModuleList([Layer()])
+    model = torch.nn.Module()
+    model.model = backbone
+    layer = backbone.layers[0]
+    layer.__class__ = type("FSDPLayer", (FSDPModule, Layer), {})
+    assert "forward" in vars(type(layer))  # transformers' wrapper, holding Layer.forward as it was
+
+    dual_batch.install_dual_batch(model)
+    with mock.patch.object(dual_batch, "dual_layer_forward", return_value="took both halves") as layer_forward:
+        out = layer(torch.zeros(1, 4, 2), **{dual_batch.DUAL_BATCH_KEY: dual_batch.DualBatch(2, {}, {})})
+    assert out == "took both halves" and layer_forward.call_count == 1
+
+
 def test_two_halves_train_the_step_of_one_row(tmp_path):
     pytest.importorskip("flash_attn.cute")
     run_gloo_ranks(_halves_train_one_row, RANKS, str(tmp_path))
