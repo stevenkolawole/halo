@@ -33,7 +33,7 @@ from halo.models.attention.selection import (
 )
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.kept_layers import CUDA_MEMORY, DeviceMemory, KeptLayers
-from halo.models.segment_markers import SegmentMarkers
+from halo.models.segment_markers import SegmentMarkers, segment_marker_kwargs, send_marker_kwargs
 from halo.runtime.collectives import all_gather_cat
 from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 from halo.trainers.preference.flat_logits import scoring_flat_logits, stand_in
@@ -47,6 +47,17 @@ from halo.trainers.preference.pair_rows import (
     takes_logits_to_keep,
 )
 from halo.trainers.preference.preference_rules import find_flattening_refusal
+from halo.trainers.preference.reference_graphs import (
+    REFERENCE_GRAPHS_ENV,
+    CapturedForwards,
+    ReferenceGraphMode,
+    pad_flat_row,
+    resolve_bucket_granularity,
+    resolve_graphed_tokens,
+    resolve_reference_graph_mode,
+    resolve_row_bucket,
+    resolve_tail_reserve,
+)
 from halo.trainers.preference.trl_preference import (
     fp32_logprobs_and_entropy,
     fp32_selective_logprobs,
@@ -90,6 +101,7 @@ class _CutRows(NamedTuple):
     place: tuple[torch.Tensor, torch.Tensor]
     last_column: int
     masks_completion_mask: torch.Tensor  # ``completion_mask`` where the masks were read (the host, with a host copy)
+    host_cu_seq_lens: torch.Tensor | None  # the row's varlen set on the host, when the layout was read there
 
 
 class FlatKTOMixin:
@@ -104,6 +116,9 @@ class FlatKTOMixin:
     _logged_flat_scores = False
     # Per step of the deferred loss, its mode and its metric tensors, until ``log`` reads them.
     _pending_metrics: list[tuple[str, dict[str, torch.Tensor]]] | None = None
+    _reference_graph_mode: ReferenceGraphMode = "off"
+    # The reference decoder's forward under ``captured``, installed at the first training step.
+    _reference_forwards: CapturedForwards | None = None
 
     def __init__(self, *args, kept_layers_per_step: bool | None = None, **kwargs):
         self.kept_layers_per_step = kept_layers_per_step
@@ -133,7 +148,33 @@ class FlatKTOMixin:
             )
             if self._moves_rows and is_global_main_process():
                 logger.info("KTO evens out rows across ranks: a row may train away from the rank that drew it.")
+        self._configure_reference_graphs(refusal)
         super()._configure_distributed_modes()
+
+    def _configure_reference_graphs(self, refusal: str | None) -> None:
+        mode = resolve_reference_graph_mode()
+        if mode == "off":
+            return
+        why = None
+        if refusal is not None:
+            why = f"the rows stay padded ({refusal})"
+        elif self.ref_model is None:
+            why = "no reference model of its own runs a forward (stored references, or the adapter-free policy)"
+        elif not env_flag(HOST_LAYOUT_ENV, default=True):
+            why = f"{HOST_LAYOUT_ENV}=0 leaves the row's layout on the device, where padding it would read the device"
+        elif not self._segment_markers.cu_seq_lens:
+            why = "the model takes no varlen set, so a tail of padding would not be a document of its own"
+        elif mode == "captured" and not torch.cuda.is_available():
+            why = "CUDA graphs need a GPU"
+        if why is not None:
+            raise ValueError(f"{REFERENCE_GRAPHS_ENV}={mode} pads KTO's reference rows, but {why}. Unset it.")
+        self._reference_graph_mode = mode
+        if is_global_main_process():
+            logger.info(
+                "KTO pads its reference rows to %d-token buckets%s.",
+                resolve_bucket_granularity(),
+                " and replays them from CUDA graphs" if mode == "captured" else "",
+            )
 
     def _varlen_in_place_of_sdpa(self) -> bool:
         """Where the config asks for SDPA and FlashAttention 2 runs here, joined rows take its varlen kernel: SDPA would
@@ -201,6 +242,8 @@ class FlatKTOMixin:
         if self._moves_rows and self.model.training:
             inputs = move_kto_rows(inputs, self._train_batch_size)
         host = self._host_masks(inputs)
+        if self._reference_graph_mode == "captured" and self._reference_forwards is None:
+            self.warm_reference_graphs(len(inputs[_LABEL]))
         with self._keeping_layers(model, host or inputs), self._flat_forwards(inputs, host) as answers:
             if host is None:
                 return super()._compute_loss(model, answers, return_outputs)
@@ -338,6 +381,42 @@ class FlatKTOMixin:
             if read["num_chosen"] > 0 and read["num_rejected"] > 0:
                 metrics["rewards/margins"].append(metrics["rewards/chosen"][-1] - metrics["rewards/rejected"][-1])
 
+    def warm_reference_graphs(self, rows: int) -> None:
+        """Capture the reference decoder at every bucket of ``rows`` documents up to the graphed tokens, on synthetic
+        rows, before the first step runs any. A step's rows then select a graph and capture nothing; rows of another
+        bucket run eagerly."""
+        module = base_transformers_model(self.ref_model).get_decoder()
+        forwards = CapturedForwards(module.forward)
+        module.forward = forwards
+        self._reference_forwards = forwards
+        granularity, device = resolve_bucket_granularity(), self.accelerator.device
+        largest = resolve_row_bucket(resolve_graphed_tokens(), rows, granularity).tokens
+        markers = dataclasses.replace(
+            self._segment_markers, chunk_indices=has_gated_delta_net_layers(self.model.config)
+        )
+        forwards.capturing = True
+        try:
+            with torch.no_grad():
+                for tokens in range(granularity, largest + 1, granularity):
+                    real = tokens - resolve_tail_reserve(rows)
+                    if real < rows:
+                        continue
+                    bucket = resolve_row_bucket(real, rows, granularity)
+                    lengths = [real - rows + 1] + [1] * (rows - 1)
+                    position_ids = torch.cat([torch.arange(length) for length in lengths]).unsqueeze(0)
+                    host_markers = segment_marker_kwargs(position_ids, markers)
+                    row = send_marker_kwargs(host_markers, device) | {
+                        "input_ids": torch.zeros(1, real, dtype=torch.long, device=device),
+                        "position_ids": position_ids.to(device),
+                        "logits_to_keep": torch.zeros(1, dtype=torch.long, device=device),
+                    }
+                    padded = pad_flat_row(row, host_markers["cu_seq_lens_q"], bucket)
+                    self.ref_model(**padded, use_cache=False)
+        finally:
+            forwards.capturing = False
+        if is_global_main_process():
+            logger.info("KTO captured %d reference graphs of %d rows.", forwards.graph_count, rows)
+
     def _host_masks(self, inputs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor] | None:
         """The masks of each set of rows and the labels, in one device-to-host read; ``None`` under the kill switch."""
         if not env_flag(HOST_LAYOUT_ENV, default=True):
@@ -411,9 +490,12 @@ class FlatKTOMixin:
                 )
             running.append(cut)
             kept = {name: value for name, value in kwargs.items() if name not in ("input_ids", "attention_mask")}
+            row = cut.row.forward_kwargs
+            if model is self.ref_model and self._reference_graph_mode != "off":
+                row = self._reference_row(cut)
             # With a cache, transformers builds a dense kernel's mask without the document borders, and TRL's reference
             # scoring leaves use_cache to the config.
-            return (), kept | cut.row.forward_kwargs | {"use_cache": False}
+            return (), kept | row | {"use_cache": False}
 
         def restore(model, args, outputs):
             cut, logits = running.pop(), outputs.logits
@@ -443,6 +525,17 @@ class FlatKTOMixin:
         finally:
             for hook in hooks:
                 hook.remove()
+
+    def _reference_row(self, cut: _CutRows) -> dict:
+        """The reference's flattened row, padded to its bucket; unpadded beyond the graphed tokens."""
+        lengths = cut.host_cu_seq_lens
+        if lengths is None:
+            raise RuntimeError(f"{REFERENCE_GRAPHS_ENV} needs the row's layout read on the host.")
+        tokens = int(lengths[-1])
+        if tokens > resolve_graphed_tokens():
+            return cut.row.forward_kwargs
+        bucket = resolve_row_bucket(tokens, len(lengths) - 1, resolve_bucket_granularity())
+        return pad_flat_row(cut.row.forward_kwargs, lengths, bucket)
 
     def _cut_rows(
         self,
@@ -474,6 +567,9 @@ class FlatKTOMixin:
         columns = starts.unsqueeze(1) + torch.arange(width + (width == other_than), device=starts.device)
         inside, columns = columns < input_ids.size(1), columns.clamp(max=input_ids.size(1) - 1)
         cut_completion_mask = completion_mask.gather(1, columns) * inside
+        host_cu_seq_lens = layout.markers.get("cu_seq_lens_q")
+        if host_cu_seq_lens is not None and host_cu_seq_lens.device.type != "cpu":
+            host_cu_seq_lens = None
         scored = layout.tokens[layout.scoring]
         sequence = scored // input_ids.size(1)
         column = scored % input_ids.size(1) - starts[sequence]
@@ -484,6 +580,7 @@ class FlatKTOMixin:
             (sequence.to(device, non_blocking=True), column.to(device, non_blocking=True)),
             int(column.max()) if column.numel() else -1,
             cut_completion_mask,
+            host_cu_seq_lens,
         )
 
 
