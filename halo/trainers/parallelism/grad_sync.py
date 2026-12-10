@@ -212,7 +212,22 @@ class GradientSyncMixin:
                 f"_run_deferred_grad_sweep ran twice at global_step={self.state.global_step}: the expert "
                 f"SUM/world_size leg is not idempotent — a second pass halves every expert gradient."
             )
-        expert_params, world_params, replica_params = self._classify_deferred_params(ep_cfg)
+        # Which parameters train and how each is sharded is fixed once the model is wrapped. The key holds the identity
+        # and requires_grad of every parameter the optimizer steps, so a replaced parameter (a reshard, a load with
+        # assign, which also rebuilds the optimizer) or a change of what trains classifies again. It reads the
+        # optimizer's flat lists, not the model: a walk of the model's modules costs as much as the classification.
+        optimizer = getattr(self, "optimizer", None)
+        params = (
+            [p for group in optimizer.param_groups for p in group["params"]]
+            if optimizer is not None
+            else list(self._top_level_model().parameters())
+        )
+        key = (id(self._top_level_model()), tuple((id(p), p.requires_grad) for p in params))
+        cached = getattr(self, "_deferred_classes_cache", None)
+        if cached is None or cached[0] != key:
+            cached = (key, self._classify_deferred_params(ep_cfg))
+            self._deferred_classes_cache = cached
+        expert_params, world_params, replica_params = cached[1]
         replica_group = ep_cfg.expert_replica_group  # None ⇔ one EP group per rank block (R==1)
         # ETP partners slice one expert and share a batch, so the DP divisor drops the ETP factor.
         expert_divisor = ep_cfg.stage_world_size // ep_cfg.expert_tp_size
