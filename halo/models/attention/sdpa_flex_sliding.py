@@ -478,8 +478,8 @@ def wide_tree_flex_enabled() -> bool:
 
 
 def _wide_tree_runs(call: AttentionCall) -> bool:
-    """A global call on 512-wide heads that a tree row runs on FlexAttention: SM90 only (Blackwell measured it slower than
-    SDPA), equal widths, no window or softcap."""
+    """A global call on 512-wide heads that a tree row runs on FlexAttention: SM90 only (the tiles are untested on other
+    GPUs), equal widths, no window or softcap."""
     return (
         wide_tree_flex_enabled()
         and torch.cuda.is_available()
