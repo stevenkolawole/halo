@@ -50,7 +50,17 @@ def dual_batch_enabled(model: torch.nn.Module | None = None) -> bool:
 def _dual_layers(model: torch.nn.Module) -> list:
     backbone = backbone_with_layers(base_transformers_model(model))
     layers = (decoder_layers(backbone) if backbone is not None else None) or []
-    return [layer for layer in layers if hasattr(getattr(layer, "mlp", None), "dual_stages")]
+    return [layer for layer in layers if _staged_moe(layer) is not None]
+
+
+def _staged_moe(layer: torch.nn.Module):
+    """The layer's expert-parallel MoE that runs in stages: ``mlp`` (gpt-oss), or ``experts`` beside a dense ``mlp``
+    (Gemma 4, whose router sits in the decoder layer)."""
+    for name in ("mlp", "experts"):
+        module = getattr(layer, name, None)
+        if hasattr(module, "dual_stages"):
+            return module
+    return None
 
 
 # Decoder layers that took a DualBatch in the current forward: the trainer checks every layer did, so a patch that
@@ -104,7 +114,9 @@ def install_dual_batch(model: torch.nn.Module) -> None:
     dual = _dual_layers(model)
     if not dual:
         backbone = backbone_with_layers(base_transformers_model(model))
-        kinds = sorted({type(getattr(layer, "mlp", None)).__name__ for layer in (decoder_layers(backbone) or [])})
+        kinds = sorted(
+            {type(getattr(layer, name, None)).__name__ for layer in (decoder_layers(backbone) or []) for name in ("mlp", "experts")}
+        )
         raise RuntimeError(f"{SWITCH}: no decoder layer's MoE runs in stages (dual_stages); MoE classes: {kinds}")
     # FSDP2 gives a sharded layer a subclass, and transformers' GradientCheckpointingLayer.__init_subclass__ gives that
     # subclass its own forward, which holds the model class's forward of that moment. Patching only the model class
@@ -133,6 +145,8 @@ def _taking_dual_batch(forward):
             return chunked_layer_forward(self, hidden_states, dual, **kwargs)
         if os.environ.get(PROBE) == "plain_halves":
             return _plain_halves(forward, self, hidden_states, dual, **kwargs)
+        if hasattr(getattr(self, "experts", None), "dual_stages"):
+            return gemma4_dual_layer_forward(self, hidden_states, dual, **kwargs)
         return dual_layer_forward(self, hidden_states, dual, **kwargs)
 
     taking.takes_dual_batch = True
@@ -304,6 +318,95 @@ def dual_layer_forward(
         out = torch.cat([a_res + a_out, b_res + b_out], dim=1)
     streams.close()
     streams.hand_over((out, a_res, b_res, a_out, b_out), "caller")
+    return out
+
+
+def gemma4_dual_layer_forward(
+    layer,
+    hidden_states,
+    dual: DualBatch,
+    *,
+    per_layer_input=None,
+    attention_mask=None,
+    position_ids=None,
+    position_embeddings=None,
+    **kwargs,
+):
+    """Gemma 4's decoder layer over both halves, in :func:`dual_layer_forward`'s order. Per half the compute stage is
+    the input norm, attention, the post-attention norm and residual, the dense MLP and its norm, the router and the
+    experts' input norm; then the experts' dispatch, products and combine; then the two output norms summed, the
+    post-feedforward norm, the residual and the layer scalar. Each half's maths is the layer's own forward
+    (:func:`halo.models.families.gemma4._layer_forward`); only the expert products see half the rows.
+    ``attention_mask`` is not read: each half carries its own tree plan, which tree attention reads instead."""
+    from halo.models.attention.tree_plan import TREE_ATTENTION_KEY  # noqa: PLC0415
+    from halo.models.families.gemma4 import _compiled_norm_add, _compiled_norm_sum  # noqa: PLC0415
+
+    if per_layer_input is not None or getattr(layer, "hidden_size_per_layer_input", 0):
+        raise ValueError(f"{SWITCH}: Gemma 4's per-layer inputs are not split into halves (the 26B-A4B has none).")
+    if not (dual.first.get(TREE_ATTENTION_KEY) and dual.second.get(TREE_ATTENTION_KEY)):
+        raise ValueError(f"{SWITCH}: each Gemma 4 half needs its own tree plan; the row's mask would join the halves.")
+    n, total = dual.split, hidden_states.shape[1]
+    weights = current_expert_load_token_weights()
+    streams = _Streams(hidden_states.device)
+    experts = layer.experts
+    experts.reserve_dual_capacity(max(n, total - n) * hidden_states.shape[0])
+    kwargs = {k: v for k, v in kwargs.items() if k != "cache"}
+
+    def attend_and_route(part, own, second):
+        residual = hidden_states[:, part]
+        attended, _ = layer.self_attn(
+            hidden_states=layer.input_layernorm(residual),
+            position_embeddings=tuple(t[:, part] for t in position_embeddings),
+            attention_mask=None,
+            position_ids=position_ids[:, part],
+            cache=None,
+            **(kwargs | own),
+        )
+        residual = _compiled_norm_add(layer.post_attention_layernorm, attended, residual)
+        dense = layer.mlp(layer.pre_feedforward_layernorm(residual))
+        flat = residual.reshape(-1, residual.shape[-1])
+        _, top_k_weights, top_k_index = layer.router(flat)
+        stages = experts.dual_stages(layer.pre_feedforward_layernorm_2(flat), top_k_index, top_k_weights, second=second)
+        with expert_load_token_weights(None if weights is None else weights.reshape(-1)[_flat(part, n, total)]):
+            routed = next(stages)
+        streams.hand_over(routed, "comm")
+        return residual, dense, stages
+
+    streams.hand_over((hidden_states, *position_embeddings), "compute")
+    with streams.on("compute", None):
+        a_res, a_dense, a = attend_and_route(slice(None, n), dual.first, False)
+    a_ready = streams.mark("compute")
+    with streams.on("compute", None):
+        b_res, b_dense, b = attend_and_route(slice(n, None), dual.second, True)
+    b_ready = streams.mark("compute")
+
+    with streams.on("comm", a_ready):  # beside B's attention
+        streams.hand_over(next(a), "compute")
+    a_ready = streams.mark("comm")
+    with streams.on("compute", a_ready):
+        streams.hand_over(next(a), "comm")
+    a_ready = streams.mark("compute")
+    with streams.on("comm", b_ready):  # beside A's experts
+        streams.hand_over(next(b), "compute")
+    b_ready = streams.mark("comm")
+    with streams.on("compute", b_ready):
+        streams.hand_over(next(b), "comm")
+    b_ready = streams.mark("compute")
+    with streams.on("comm", a_ready):  # beside B's experts
+        a_out = _finish(a)
+    with streams.on("comm", b_ready):
+        b_out = _finish(b)
+    streams.hand_over((a_out, b_out), "compute")
+    with streams.on("compute", streams.mark("comm")):
+        halves = []
+        for residual, dense, routed in ((a_res, a_dense, a_out), (b_res, b_dense, b_out)):
+            mixed = _compiled_norm_sum(
+                layer.post_feedforward_layernorm_1, dense, layer.post_feedforward_layernorm_2, routed.reshape(residual.shape)
+            )
+            halves.append(_compiled_norm_add(layer.post_feedforward_layernorm, mixed, residual))
+        out = torch.cat(halves, dim=1) * layer.layer_scalar
+    streams.close()
+    streams.hand_over((out, a_res, b_res, a_out, b_out, a_dense, b_dense), "caller")
     return out
 
 

@@ -10,6 +10,7 @@ import pytest
 from halo.distributed.expert_parallel import dual_batch
 from halo.trainers.parallelism import mode_setup
 from tests.common.ep_gloo import use_gloo_dispatch
+from tests.common.flex_sliding import flex_sliding_kernels_on_cpu
 from tests.common.gloo import run_gloo_ranks
 from tests.cpu.trainers import test_smpo_expert_parallel_layouts as expert_parallel
 from tests.cpu.trainers import test_smpo_row_layouts as layouts
@@ -127,6 +128,38 @@ def _chunks_train_one_row(rank: int, tmp_path: str, chunks: int = 2) -> None:
 def test_chunks_train_the_step_of_one_row(tmp_path):
     pytest.importorskip("flash_attn.cute")
     run_gloo_ranks(_chunks_train_one_row, RANKS, str(tmp_path))
+
+
+def _gemma4_halves_train_one_row(rank: int, tmp_path: str) -> None:
+    """Gemma 4's halves: the experts sit beside a dense MLP and take their routing from the decoder layer's router."""
+    from halo.models.attention.sdpa_flex_sliding import SDPA_FLEX_SLIDING  # noqa: PLC0415
+
+    use_gloo_dispatch()
+    rows = range(4 * rank, 4 * rank + 4)
+    with (
+        flex_sliding_kernels_on_cpu(),
+        mock.patch.object(mode_setup, "apply_fsdp2_for_dp", lambda *args, **kwargs: False),
+    ):
+        model = layouts._gemma4("narrow")
+        one_row, halves = (
+            layouts._trainer(model, f"{tmp_path}/{rank}{name}", SDPA_FLEX_SLIDING, padding_free=True)
+            for name in ("one", "two")
+        )
+        for trainer in (one_row, halves):
+            expert_parallel.split_experts(trainer)
+        assert dual_batch.dual_batch_enabled(halves.model), "Gemma 4's staged experts split the row by default"
+        with mock.patch.dict(os.environ, {dual_batch.SWITCH: "0"}):
+            expected = layouts._step(one_row, rows)
+        with mock.patch.object(
+            dual_batch, "gemma4_dual_layer_forward", wraps=dual_batch.gemma4_dual_layer_forward
+        ) as layer_forward:
+            actual = layouts._step(halves, rows)
+        assert layer_forward.call_count == len(halves.model.model.layers)
+        layouts._assert_same_step(actual, expected)
+
+
+def test_gemma4_two_halves_train_the_step_of_one_row(tmp_path):
+    run_gloo_ranks(_gemma4_halves_train_one_row, RANKS, str(tmp_path))
 
 
 if __name__ == "__main__":
