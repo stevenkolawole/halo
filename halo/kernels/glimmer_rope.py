@@ -113,8 +113,8 @@ def scaled_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, scale: fl
     ``cos`` and ``sin`` are [batch, tokens, head_dim]. Returns the same layout as ``x``."""
     batch, tokens, heads, width = x.shape
     flat = x.contiguous().view(batch * tokens, heads, width)
-    cos = cos.to(x.dtype).contiguous().view(batch * tokens, width)
-    sin = sin.to(x.dtype).contiguous().view(batch * tokens, width)
+    cos = cos.to(x.dtype).expand(batch, tokens, width).contiguous().view(batch * tokens, width)
+    sin = sin.to(x.dtype).expand(batch, tokens, width).contiguous().view(batch * tokens, width)
     return _ScaledRope.apply(flat, cos, sin, float(scale)).view(batch, tokens, heads, width)
 
 
