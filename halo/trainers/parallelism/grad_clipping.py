@@ -60,6 +60,12 @@ def clip_coefficient(max_norm: float | torch.Tensor, total_norm: torch.Tensor) -
     return torch.nan_to_num(max_norm / (total_norm + 1e-6), nan=1.0).clamp(max=1.0)
 
 
+def torch_clip_coefficient(max_norm: float, total_norm: torch.Tensor) -> torch.Tensor:
+    """``torch.nn.utils.clip_grads_with_norm_``'s clamped coefficient, in the norm's dtype. Unlike
+    :func:`clip_coefficient`, a NaN norm gives a NaN coefficient, as torch's clip does."""
+    return torch.clamp(float(max_norm) / (total_norm + 1e-6), max=1.0)
+
+
 def scale_shards_to_max_norm_(
     shards: list[torch.Tensor], max_norm: float | torch.Tensor, total_norm: torch.Tensor
 ) -> None:
@@ -121,6 +127,33 @@ class GradientClippingMixin:
             return base_clip(parameters, max_norm, norm_type)
 
         self.accelerator.clip_grad_norm_ = qlora_clip_grad_norm_
+
+    def _install_single_device_clip(self) -> None:
+        """accelerate's clip, except that torch's coefficient goes to :meth:`_grad_scale_deferring_optimizer` in place
+        of the ``_foreach_mul_`` over every gradient. Norm and coefficient are torch's own, so the step equals
+        clip-then-step bit for bit; where that is not shown (several grad dtypes, DTensor grads, a loss scaler) the
+        clip stays accelerate's."""
+        base_clip = self.accelerator.clip_grad_norm_
+
+        def clip_grad_norm_(parameters, max_norm, norm_type=2):
+            params = list(parameters)
+            grads = [p.grad for p in params if p.grad is not None]
+            exact = (
+                is_clipping_enabled(max_norm)
+                and self.accelerator.scaler is None
+                # One dtype: the coefficient then shares it, so every grad rounds its product as the in-place
+                # multiply would.
+                and len({g.dtype for g in grads}) == 1
+                and not any(isinstance(g, DTensor) for g in grads)
+            )
+            deferred = self._grad_scale_deferring_optimizer(params) if exact else None
+            if deferred is None:
+                return base_clip(params, max_norm, norm_type)
+            total_norm = torch.nn.utils.get_total_norm(grads, norm_type)
+            deferred.defer_grad_scale(torch_clip_coefficient(max_norm, total_norm))
+            return total_norm
+
+        self.accelerator.clip_grad_norm_ = clip_grad_norm_
 
     def _global_norm_clip(self, path: str, sync: Callable[[list], None], *, defer_to_optimizer: bool):
         """A ``clip_grad_norm_`` that runs ``sync``, then clips to the global L2 norm; with ``defer_to_optimizer`` the
