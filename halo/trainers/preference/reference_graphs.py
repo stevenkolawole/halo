@@ -5,6 +5,7 @@ fix every kernel's grid."""
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Callable
 from typing import Any, Literal, NamedTuple, cast, get_args
@@ -15,6 +16,8 @@ from fla.ops.utils import prepare_chunk_indices
 
 from halo.env import env_positive_int, env_str
 from halo.models.segment_markers import GATED_DELTA_CHUNK_SIZE, send_marker_kwargs
+
+logger = logging.getLogger(__name__)
 
 REFERENCE_GRAPHS_ENV = "HALO_KTO_REFERENCE_GRAPHS"
 REFERENCE_GRAPH_BUCKET_ENV = "HALO_KTO_REFERENCE_GRAPH_BUCKET"
@@ -95,7 +98,7 @@ def pad_flat_row(forward_kwargs: dict, cu_seq_lens: torch.Tensor, bucket: RowBuc
     device, real = input_ids.device, len(lengths)
     positions = torch.cat([torch.arange(length) for length in tail]).unsqueeze(0)
     bounds = cu_seq_lens.new_tensor(tail).cumsum(0) + cu_seq_lens[-1]
-    markers = {"cu_seq_lens_q": torch.cat([cu_seq_lens, bounds])}
+    markers = {"cu_seq_lens_q": torch.cat([cu_seq_lens, bounds]).to(cu_seq_lens.dtype)}
     markers["cu_seq_lens_k"] = markers["cu_seq_lens_q"]
     if "chunk_indices" in forward_kwargs:
         markers["chunk_indices"] = prepare_chunk_indices(markers["cu_seq_lens_q"], GATED_DELTA_CHUNK_SIZE)
@@ -161,6 +164,7 @@ class CapturedForwards:
     def __init__(self, forward: Callable):
         self._forward = forward
         self._graphs: dict[tuple, _Graph] = {}
+        self._missed: set[tuple | None] = set()
         self._pool = torch.cuda.graph_pool_handle()
         self._stream = torch.cuda.Stream()
         self.capturing = False
@@ -174,6 +178,9 @@ class CapturedForwards:
             entry.graph.replay()
             return entry.outputs
         if key is None or not self.capturing:
+            if key not in self._missed:
+                self._missed.add(key)
+                logger.warning("A reference pass ran eagerly: no CUDA graph was captured for its call signature.")
             return self._forward(*args, **kwargs)
         return self._capture(key, args, kwargs)
 

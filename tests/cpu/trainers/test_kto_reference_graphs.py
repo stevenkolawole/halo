@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from halo.models.segment_markers import GATED_DELTA_CHUNK_SIZE, SegmentMarkers, segment_marker_kwargs
+from halo.trainers.preference import flat_kto
 from halo.trainers.preference.reference_graphs import (
     REFERENCE_GRAPHS_ENV,
     _signature,
@@ -64,6 +65,7 @@ def test_rows_of_one_bucket_share_a_signature_and_keep_their_tokens():
             assert torch.equal(out[name][:, :real], row[name])
         assert torch.equal(out["cu_seq_lens_q"][: len(cu_seq_lens)], cu_seq_lens)
         assert torch.equal(out["logits_to_keep"], row["logits_to_keep"])
+        assert all(out[name].dtype == row[name].dtype for name in row if isinstance(row[name], torch.Tensor))
         assert len(out["chunk_indices"]) == bucket.chunks
         # Each tail document restarts its positions and takes a document index of its own.
         tail = out["position_ids"][0, real:]
@@ -116,6 +118,38 @@ def test_an_unknown_mode_is_refused(tmp_path, monkeypatch):
     monkeypatch.setenv(REFERENCE_GRAPHS_ENV, "on")
     with pytest.raises(ValueError, match="none of"):
         _trainer(tmp_path)
+
+
+class _SignatureRecorder:
+    """Stands in for ``CapturedForwards`` on CPU: counts the calls whose signature the warm-up recorded."""
+
+    def __init__(self, forward):
+        self._forward, self.signatures, self.capturing, self.hits, self.misses = forward, set(), False, 0, 0
+
+    def __call__(self, *args, **kwargs):
+        key = _signature(args, kwargs)
+        if self.capturing:
+            self.signatures.add(key)
+        elif key in self.signatures:
+            self.hits += 1
+        else:
+            self.misses += 1
+        return self._forward(*args, **kwargs)
+
+    @property
+    def graph_count(self) -> int:
+        return len(self.signatures)
+
+
+@pytest.mark.parametrize("family", ["qwen3_5", "qwen3_5_composite"])
+def test_a_steps_reference_passes_select_warmed_signatures(tmp_path, monkeypatch, family):
+    monkeypatch.setenv(REFERENCE_GRAPHS_ENV, "padded")
+    monkeypatch.setattr(flat_kto, "CapturedForwards", _SignatureRecorder)
+    trainer = _trainer(tmp_path, family)
+    trainer._reference_graph_mode = "captured"
+    _step(trainer, _batch(trainer, [0, 1]))
+    recorder = trainer._reference_forwards
+    assert recorder.graph_count > 0 and (recorder.hits, recorder.misses) == (2, 0)
 
 
 if __name__ == "__main__":
