@@ -12,10 +12,12 @@ from fla.modules import FusedRMSNormGated
 from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
+from halo.kernels.fla_launch import warm_fla_gated_norm
 from halo.kernels.fused_glu import resolve_fused_glu_mul
 from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
 from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.kernel_warmups import register_kernel_warmup
 
 # Marks a class a role swap produced, so a second application (TRL re-applies after the load) is a no-op
 # instead of stacking subclasses.
@@ -146,6 +148,18 @@ def fused_gated_rms_norm_forward(self, hidden_states: torch.Tensor, gate: torch.
     return FusedRMSNormGated.forward(self, hidden_states, gate)
 
 
+def _runs_fused_gated_rms_norm(module: nn.Module) -> bool:
+    bound = module.__dict__.get("forward")
+    if isinstance(bound, functools.partial):
+        return bound.func is fused_gated_rms_norm_forward
+    return getattr(type(module), _PATCHED_MARKER, None) == "gated_rms_norm"
+
+
+def warm_fused_gated_rms_norms(model: nn.Module) -> None:
+    """Rank-local: tune fla's gated norm at the layouts of ``model``'s fused gated norms, under its fixed-NB knob."""
+    warm_fla_gated_norm(module for module in model.modules() if _runs_fused_gated_rms_norm(module))
+
+
 def _fused_gated_rms_norm_class(original: type) -> type:
     """``original`` with ``fla``'s fused gated forward, which keeps the weight multiply in fp32 where the eager modules
     round first: a deliberate deviation from the bit-for-bit rule, on the more accurate side."""
@@ -199,6 +213,8 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
             original = _named_class(module, name, spec)
             if getattr(original, _PATCHED_MARKER, None) != "gated_rms_norm":
                 setattr(module, name, _fused_gated_rms_norm_class(original))
+        if spec.gated_rms_norm:
+            register_kernel_warmup(warm_fused_gated_rms_norms)
         patched.append(f"RMSNorm({', '.join(spec.rms_norm + spec.gated_rms_norm)})")
 
     if _glu_flag_on(flags) and spec.glu_mlp:
@@ -246,6 +262,7 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
             elif name in spec.gated_rms_norm and getattr(type(module), _PATCHED_MARKER, None) != "gated_rms_norm":
                 _bridge_gated_norm(module)
                 _bind_forward(module, fused_gated_rms_norm_forward)
+                register_kernel_warmup(warm_fused_gated_rms_norms)
     if _glu_flag_on(flags):
         for module in model.modules():
             if type(module).__name__ not in spec.glu_mlp:
