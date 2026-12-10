@@ -16,11 +16,17 @@ from halo.kernels.logprobs import LABEL_IGNORE_INDEX, next_token_targets
 from halo.model_loading.dtype import resolve_training_dtype
 from halo.model_loading.parallel.whole_model import warm_tree_attention_kernels
 from halo.models.attention.gpt_oss_sinks import is_sink_key
+from halo.models.attention.layout import has_gated_delta_net_layers
 from halo.models.attention.selection import effective_attn_implementation, is_flash_attn_implementation
 from halo.models.attention.tree import install_tree_attention, resolve_tree_plan_options
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.models.introspection.unwrapping import base_transformers_model
-from halo.models.segment_markers import SegmentMarkers, segment_marker_kwargs, segment_markers_for
+from halo.models.segment_markers import (
+    SegmentMarkers,
+    segment_marker_kwargs,
+    segment_markers_for,
+    send_marker_kwargs,
+)
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -64,12 +70,45 @@ def takes_logits_to_keep(model: nn.Module) -> bool:
 def flat_row_markers(config) -> SegmentMarkers:
     """``position_ids`` alone keep the flattened row's documents apart in attention; these are the segment markers this
     family's conv / linear-attention mixers read on top. A flash backend takes the varlen set too, which every attention
-    layer would otherwise derive from ``position_ids``, each a host read."""
+    layer would otherwise derive from ``position_ids``, each a host read, and a gated delta rule fla's chunk table."""
     markers = segment_markers_for(config)
     return SegmentMarkers(
         seq_idx=markers.seq_idx,
         cu_seq_lens=markers.cu_seq_lens or is_flash_attn_implementation(effective_attn_implementation(config)),
+        chunk_indices=has_gated_delta_net_layers(config),
     )
+
+
+class RowLayout(NamedTuple):
+    """Where padded rows' tokens go in their flattened row, read off the masks alone: ``tokens`` (flat indices into the
+    padded rows), their ``position_ids``, the segment ``markers``, and ``scoring``, the positions whose next token holds
+    a label."""
+
+    tokens: torch.Tensor
+    position_ids: torch.Tensor
+    markers: dict
+    scoring: torch.Tensor
+
+    def to(self, device: torch.device) -> RowLayout:
+        """Non-blocking copies, so a layout built on the host reaches the device without a sync."""
+        return RowLayout(
+            self.tokens.to(device, non_blocking=True),
+            self.position_ids.to(device, non_blocking=True),
+            send_marker_kwargs(self.markers, device),
+            self.scoring.to(device, non_blocking=True),
+        )
+
+
+def mask_layout(attention_mask: torch.Tensor, labelled: torch.Tensor, markers: SegmentMarkers) -> RowLayout:
+    """``labelled`` is True where a row's label holds a token. Built where the masks are: host masks need no device
+    read."""
+    tokens = attention_mask.flatten().nonzero().squeeze(1)
+    # Counted off the mask: a caller's collator may leave pads between a prompt and its answer.
+    position_ids = (attention_mask.cumsum(dim=1) - 1).flatten()[tokens].unsqueeze(0)
+    # A document's first token is not predicted from inside its document.
+    labelled = labelled.flatten()[tokens] & (position_ids[0] != 0)
+    scoring = labelled[1:].nonzero().squeeze(1)
+    return RowLayout(tokens, position_ids, segment_marker_kwargs(position_ids, markers), scoring)
 
 
 class FlatRow(NamedTuple):
@@ -92,17 +131,17 @@ def flatten_pairs(
     config,
     markers: SegmentMarkers,
     scored_only: bool,
+    layout: RowLayout | None = None,
 ) -> FlatRow:
     """The ``[chosen ⧺ rejected]`` rows as one row: each becomes one document whose ``position_ids`` restart at 0, with
     the family's segment markers for mixers that read them. ``lengths``, each pair's prompt, chosen row and rejected row,
     share the prompts of rows flushed left: a rejected document starts at its last prompt token and reads the rest in the
-    chosen one. ``scored_only`` asks the model for logits at the positions that predict a label."""
+    chosen one. ``scored_only`` asks the model for logits at the positions that predict a label. Without ``lengths``,
+    ``layout`` (:func:`mask_layout` of these masks and labels, on ``input_ids``' device) replaces the one read off them."""
     width = input_ids.size(1)
     if lengths is None:
-        tokens, plan = attention_mask.flatten().nonzero().squeeze(1), None
-        # Counted off the mask: a caller's collator may leave pads between a prompt and its answer.
-        position_ids = (attention_mask.cumsum(dim=1) - 1).flatten()[tokens].unsqueeze(0)
-        forward_kwargs = segment_marker_kwargs(position_ids, markers)
+        layout = layout or mask_layout(attention_mask, labels != LABEL_IGNORE_INDEX, markers)
+        tokens, position_ids, forward_kwargs, plan = layout.tokens, layout.position_ids, dict(layout.markers), None
     else:
         window = resolve_tree_plan_options(config)["sliding_window"]
         tokens, plan = send_to_device(share_pair_prompts(lengths, width, sliding_window=window), input_ids.device)
@@ -116,7 +155,7 @@ def flatten_pairs(
     forward_kwargs |= {"input_ids": input_ids.flatten()[tokens].unsqueeze(0), "position_ids": position_ids}
     if scored_only:
         # The output layer is a vocabulary wide per position, and only an answer token's prediction is read.
-        scoring = (targets != LABEL_IGNORE_INDEX).nonzero().squeeze(1)
+        scoring = (targets != LABEL_IGNORE_INDEX).nonzero().squeeze(1) if layout is None else layout.scoring
         targets, tokens = targets[scoring], tokens[scoring]
         forward_kwargs["logits_to_keep"] = scoring
     return FlatRow(forward_kwargs, targets, tokens // width, tokens % width, plan and plan["leaf_count"])

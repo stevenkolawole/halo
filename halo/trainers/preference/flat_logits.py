@@ -26,6 +26,7 @@ class _FlatLogits(NamedTuple):
     logits: torch.Tensor  # [N, V], the forward's own output (with its graph)
     sequence: torch.Tensor  # [N] row of each position in TRL's padded plane
     column: torch.Tensor  # [N] column of each position
+    last_column: int  # the largest of ``column``, read on the host; -1 with no position
     stand_in: torch.Tensor  # kept alive so its address is not reused while registered
 
 
@@ -41,15 +42,18 @@ def scoring_flat_logits() -> Iterator[None]:
             _BEHIND.clear()
 
 
-def stand_in(logits: torch.Tensor, place: tuple[torch.Tensor, torch.Tensor], shape: tuple[int, int]) -> torch.Tensor:
-    """``[rows, width, 1]`` holding each scored position's mean logit (detached), zero elsewhere."""
+def stand_in(
+    logits: torch.Tensor, place: tuple[torch.Tensor, torch.Tensor], shape: tuple[int, int], last_column: int
+) -> torch.Tensor:
+    """``[rows, width, 1]`` holding each scored position's mean logit (detached), zero elsewhere. ``last_column`` is the
+    largest column of ``place`` (-1 when it is empty), as the host knows it."""
     if not _ACTIVE[0]:
         raise RuntimeError("stand_in outside scoring_flat_logits: nothing would resolve or forget it.")
     sequence, column = place
     with torch.no_grad():
         means = logits.detach().mean(-1, keepdim=True)
         plane = means.new_zeros(*shape, 1).index_put_((sequence, column), means)
-    _BEHIND[plane.data_ptr()] = _FlatLogits(logits, sequence, column, plane)
+    _BEHIND[plane.data_ptr()] = _FlatLogits(logits, sequence, column, last_column, plane)
     return plane
 
 
@@ -64,9 +68,9 @@ def behind(logits: torch.Tensor) -> _FlatLogits | None:
 def _scored(flat: _FlatLogits, width: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Logits, rows and columns of the positions inside TRL's ``width`` columns. The flattened row scores only positions
     followed by an answer token, so in practice all of them are inside, and no copy is made."""
-    inside = flat.column < width
-    if bool(inside.all()):
+    if flat.last_column < width:
         return flat.logits, flat.sequence, flat.column
+    inside = flat.column < width
     return flat.logits[inside], flat.sequence[inside], flat.column[inside]
 
 

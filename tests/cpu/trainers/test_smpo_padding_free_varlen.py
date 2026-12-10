@@ -62,11 +62,13 @@ def _step(trainer: SMPOTrainer, model, markers: SegmentMarkers):
     return logps.detach(), grads, dict(counts)
 
 
-@pytest.mark.parametrize(("family", "seq_idx"), [("qwen3", False), ("lfm2", True), ("qwen3_next", True)])
-def test_the_policy_load_hands_a_flash_backend_the_varlen_set(tmp_path, family, seq_idx):
-    """Every flash run takes ``cu_seq_lens``; the family's own ``seq_idx`` stays as it reads it."""
+@pytest.mark.parametrize(("family", "gated_delta"), [("qwen3", False), ("lfm2", False), ("qwen3_next", True)])
+def test_the_policy_load_hands_a_flash_backend_the_varlen_set(tmp_path, family, gated_delta):
+    """Every flash run takes ``cu_seq_lens``; the family's own ``seq_idx`` stays as it reads it, and a gated delta rule
+    takes fla's chunk table."""
     markers = _trainer(tiny_model(family, FA2), tmp_path)._segment_markers
-    assert markers == SegmentMarkers(seq_idx=seq_idx, cu_seq_lens=True)
+    seq_idx = family != "qwen3"
+    assert markers == SegmentMarkers(seq_idx=seq_idx, cu_seq_lens=True, chunk_indices=gated_delta)
 
 
 def test_no_attention_layer_derives_the_set_and_the_step_is_unchanged(tmp_path):

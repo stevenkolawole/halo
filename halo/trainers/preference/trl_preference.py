@@ -40,7 +40,7 @@ from halo.trainers.reference_logps import (
 logger = logging.getLogger(__name__)
 
 
-def _fp32_selective_logprobs(logits, index, row_mask=None):
+def fp32_selective_logprobs(logits, index, row_mask=None):
     """TRL's ``selective_log_softmax`` from :func:`selective_logprobs`, on the flattened logits behind a stand-in."""
     flat = behind(logits)
     if flat is not None:
@@ -48,7 +48,7 @@ def _fp32_selective_logprobs(logits, index, row_mask=None):
     return selective_logprobs(logits, index, row_mask=row_mask)
 
 
-def _fp32_logprobs_and_entropy(logits, index, entropy_requires_grad=True, temperature=1.0, row_mask=None):
+def fp32_logprobs_and_entropy(logits, index, entropy_requires_grad=True, temperature=1.0, row_mask=None):
     """TRL's ``selective_log_softmax_and_entropy`` with its log-probs from :func:`selective_logprobs`."""
     flat = behind(logits)
     if flat is not None:
@@ -70,13 +70,13 @@ def _fp32_logprobs_and_entropy(logits, index, entropy_requires_grad=True, temper
 
 # (the name TRL's trainer modules import a log-prob function under, TRL's function, its fp32 stand-in).
 _FP32_REBINDS = (
-    (selective_log_softmax.__name__, selective_log_softmax, _fp32_selective_logprobs),
-    (selective_log_softmax_and_entropy.__name__, selective_log_softmax_and_entropy, _fp32_logprobs_and_entropy),
+    (selective_log_softmax.__name__, selective_log_softmax, fp32_selective_logprobs),
+    (selective_log_softmax_and_entropy.__name__, selective_log_softmax_and_entropy, fp32_logprobs_and_entropy),
 )
 
 
 @contextmanager
-def _fp32_logprobs(trl_method: Callable) -> Iterator[None]:
+def fp32_trl_logprobs(trl_method: Callable) -> Iterator[None]:
     """Rebind TRL's log-prob functions to their fp32 stand-ins in the globals ``trl_method`` resolves
     them from, while the block runs."""
     namespace = trl_method.__func__.__globals__
@@ -150,7 +150,7 @@ class TRLPreferenceMixin(ReferenceLogpsMixin):
 
     def compute_ref_log_probs(self, model, inputs):
         trl_compute_ref_log_probs = super().compute_ref_log_probs
-        with _fp32_logprobs(trl_compute_ref_log_probs):
+        with fp32_trl_logprobs(trl_compute_ref_log_probs):
             return trl_compute_ref_log_probs(model, inputs)
 
     def _init_reference_resume(self, kwargs: dict) -> None:
@@ -326,5 +326,5 @@ class TRLPreferenceMixin(ReferenceLogpsMixin):
 
     def _compute_loss(self, model, inputs, return_outputs):
         trl_compute_loss = super()._compute_loss
-        with _fp32_logprobs(trl_compute_loss):
+        with fp32_trl_logprobs(trl_compute_loss):
             return trl_compute_loss(model, inputs, return_outputs)

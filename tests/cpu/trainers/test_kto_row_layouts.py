@@ -4,11 +4,14 @@ loss, every metric and every gradient. GatedDeltaNet's segment-aware kernels nee
 markers runs each document on its own."""
 
 import copy
+import itertools
 
 import pytest
 import torch
 import torch.distributed as dist
+import transformers
 from datasets import Dataset
+from fla.ops.utils import prepare_chunk_indices
 from transformers import Qwen3_5Config, Qwen3_5ForConditionalGeneration
 from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet
@@ -23,6 +26,7 @@ from halo.trainers.preference.flat_kto import move_kto_rows
 from halo.trainers.preference.kto import DistributedKTOTrainer
 from halo.trainers.preference.moved_pairs import plan_pairs
 from tests.common.gloo import run_gloo_ranks
+from tests.common.host_reads import HostCopy, HostReads
 from tests.common.packed_flash_varlen import install_reference_flash, set_attn_implementation
 from tests.common.tiny_models import (
     TINY_DENSE_FAMILIES,
@@ -63,7 +67,11 @@ def _install_segment_kernels(patch) -> None:
         if cu_seq_lens_q is None:
             return forward(self, hidden_states, cache, attention_mask, **kwargs)
         assert seq_idx.shape == hidden_states.shape[:2]
-        documents = hidden_states.split(cu_seq_lens_q.diff().tolist(), dim=1)
+        lengths = cu_seq_lens_q.diff().tolist()
+        bounds = torch.tensor([0, *itertools.accumulate(lengths)], dtype=cu_seq_lens_q.dtype).as_subclass(HostCopy)
+        expected = prepare_chunk_indices(bounds, segment_markers.GATED_DELTA_CHUNK_SIZE)
+        assert torch.equal(kwargs["chunk_indices"], expected), "fla would read another chunk table than its own"
+        documents = hidden_states.split(lengths, dim=1)
         return torch.cat([forward(self, document) for document in documents], dim=1)
 
     patch.setattr(Qwen3_5GatedDeltaNet, "forward", per_document)
@@ -130,6 +138,7 @@ def _step(trainer, batch):
     trainer._total_train_tokens = 0
     loss = trainer.compute_loss(trainer.model, batch)
     loss.backward()
+    trainer._record_pending_metrics()
     metrics = {name: values[-1] for name, values in trainer._metrics["train"].items()}
     return {"loss": loss.detach(), **metrics}, _gradients(trainer.model)
 
@@ -300,10 +309,6 @@ def test_joined_rows_run_varlen_where_the_config_asks_for_sdpa(tmp_path, monkeyp
         _assert_same_step(_step(varlen, batch), _step(plain, batch), VALUE_TOL)
 
 
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))
-
-
 @pytest.mark.parametrize("loss_type", ["kto", "apo_zero_unpaired"])
 @pytest.mark.parametrize(("family", "attn"), [("qwen3_5", "sdpa"), ("qwen3", FA2)])
 def test_flat_logprobs_equal_the_padded_plane_bitwise(tmp_path, monkeypatch, family, attn, loss_type):
@@ -328,3 +333,77 @@ def test_flat_logprobs_equal_the_padded_plane_bitwise(tmp_path, monkeypatch, fam
         assert flat_grads.keys() == padded_grads.keys()
         for name, grad in padded_grads.items():
             assert torch.equal(flat_grads[name], grad), name
+
+
+@pytest.mark.parametrize("loss_type", ["kto", "apo_zero_unpaired"])
+@pytest.mark.parametrize(
+    ("family", "attn", "stored"), [("qwen3_5", FA2, False), ("qwen3_5", "sdpa", True), ("qwen3", FA2, False)]
+)
+def test_the_host_layout_trains_the_device_layouts_step_bitwise(
+    tmp_path, monkeypatch, family, attn, stored, loss_type
+):
+    """Read off one host copy of the masks, with TRL's metric reads held until logging, the step's loss, every metric
+    and every gradient equal those of the layout read off the device masks under TRL's own loss."""
+    trainer = _trainer(tmp_path, family, attn, loss_type=loss_type, precompute_ref_log_probs=stored)
+    for rows in (range(BATCH), range(BATCH, 2 * BATCH)):
+        batch = _batch(trainer, rows)
+        monkeypatch.setenv(flat_kto.HOST_LAYOUT_ENV, "0")
+        device, device_grads = _step(trainer, batch)
+        monkeypatch.setenv(flat_kto.HOST_LAYOUT_ENV, "1")
+        host, host_grads = _step(trainer, batch)
+        assert list(host) == list(device) and "rewards/margins" in host and "logits/rejected" in host
+        for name, value in device.items():
+            assert torch.equal(torch.as_tensor(host[name]), torch.as_tensor(value)), name
+        assert host_grads.keys() == device_grads.keys()
+        for name, grad in device_grads.items():
+            assert torch.equal(host_grads[name], grad), name
+
+
+def test_logged_metrics_are_the_deferred_steps_in_order(tmp_path, monkeypatch):
+    """Two steps logged together average as TRL's per-step reads would, and the token count accumulates."""
+    logged = {}
+    for on in ("0", "1"):
+        monkeypatch.setenv(flat_kto.HOST_LAYOUT_ENV, on)
+        trainer = _trainer(tmp_path / on)
+        trainer.model.train()
+        for rows in (range(BATCH), range(BATCH, 2 * BATCH)):
+            trainer.compute_loss(trainer.model, _batch(trainer, rows))
+        seen = {}
+        monkeypatch.setattr(transformers.Trainer, "log", lambda self, logs, *args: seen.update(logs))
+        trainer.log({})
+        logged[on] = seen
+    assert logged["1"] == logged["0"] and logged["1"]["num_attended_tokens_seen"] > 0
+
+
+@pytest.mark.parametrize("loss_type", ["kto", "apo_zero_unpaired"])
+def test_a_training_step_reads_the_device_once(tmp_path, monkeypatch, loss_type):
+    """Qwen3.5's joined rows with kept layers, as the entry trains them: one copy of the masks to the host, and no other
+    read of a device value by Halo, TRL or fla (transformers' test of the row for packing aside)."""
+    monkeypatch.setenv(flat_kto.HOST_LAYOUT_ENV, "1")
+    read_masks = flat_kto.FlatKTOMixin._host_masks
+    monkeypatch.setattr(
+        flat_kto.FlatKTOMixin,
+        "_host_masks",
+        lambda self, inputs: {name: value.as_subclass(HostCopy) for name, value in read_masks(self, inputs).items()},
+    )
+    trainer = _trainer(
+        tmp_path, "qwen3_5", FA2, loss_type=loss_type, gradient_checkpointing=True, kept_layers_per_step=True
+    )
+    trainer.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    trainer._kept_layers_memory = DeviceMemory(lambda: 0, lambda: 0, lambda: None, lambda: 10**15, lambda: 1)
+    batch = _batch(trainer, range(BATCH))
+    trainer.model.train()
+    with HostReads() as reads:
+        trainer.compute_loss(trainer.model, batch).backward()
+    # The test's kernel stand-ins, and transformers' packing test, which runs ahead of any Halo code in each forward.
+    outside = {"packed_flash_varlen.py", "test_kto_row_layouts.py", "masking_utils.py"}
+    sites = {}
+    for site, count in reads.sites.items():
+        read, place = site.rsplit(":", 1)[0].split(" @ ")
+        if place not in outside:
+            sites[f"{read} @ {place}"] = sites.get(f"{read} @ {place}", 0) + count
+    assert sites == {"cpu @ flat_kto.py": 1}
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -1,5 +1,6 @@
-"""KTO's policy and reference forwards over rows without padding, in training each on the rank with room. TRL's loss stays
-as it is: it gets rows cut to their answers, and the model it calls runs the flattened row in their place."""
+"""KTO's policy and reference forwards over rows without padding, in training each on the rank with room. TRL's loss gets
+rows cut to their answers, and the model it calls runs the flattened row in their place. The step's layout is read off one
+host copy of its masks, and its loss is TRL's op for op with the metrics held on the device until they are logged."""
 
 from __future__ import annotations
 
@@ -12,8 +13,11 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
+from accelerate.utils import is_peft_model
 from transformers.utils import is_flash_attn_2_available
+from trl.models.utils import disable_gradient_checkpointing
 from trl.trainer.kto_trainer import DataCollatorForUnpairedPreference
+from trl.trainer.utils import use_adapter
 
 from halo.data.completion_spans import completion_labels
 from halo.env import env_flag
@@ -36,9 +40,15 @@ from halo.trainers.preference.pair_rows import (
     flat_row_markers,
     flatten_pairs,
     log_flattening,
+    mask_layout,
     takes_logits_to_keep,
 )
 from halo.trainers.preference.preference_rules import find_flattening_refusal
+from halo.trainers.preference.trl_preference import (
+    fp32_logprobs_and_entropy,
+    fp32_selective_logprobs,
+    fp32_trl_logprobs,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +58,24 @@ _ANSWERS, _KL = "", "KL_"
 _MAX_DENSE_ROW = 2**15
 # Kill switch: off, TRL's log-probs run over a padded [rows, width, vocabulary] plane of the flattened logits.
 FLAT_LOGPROBS_ENV = "HALO_KTO_FLAT_LOGPROBS"
+# Kill switch: off, the layout is read off the device masks and TRL's own loss reads each metric as it goes.
+HOST_LAYOUT_ENV = "HALO_KTO_HOST_LAYOUT"
+# The batch columns the step's layout and row sets are read off, besides the masks of each set of rows.
+_LABEL = "label"
+# TRL's batch columns its KTO loss does not hand the model (``_non_model_keys`` in its ``_compute_loss``).
+_NON_MODEL_KEYS = frozenset(
+    {
+        "completion_mask",
+        "KL_input_ids",
+        "KL_attention_mask",
+        "KL_completion_mask",
+        "KL_token_type_ids",
+        "KL_mm_token_type_ids",
+        "label",
+        "ref_logps",
+        "ref_KL_logps",
+    }
+)
 
 
 class _CutRows(NamedTuple):
@@ -57,6 +85,8 @@ class _CutRows(NamedTuple):
     completion_mask: torch.Tensor
     row: FlatRow
     place: tuple[torch.Tensor, torch.Tensor]
+    last_column: int
+    masks_completion_mask: torch.Tensor  # ``completion_mask`` where the masks were read (the host, with a host copy)
 
 
 class FlatKTOMixin:
@@ -69,6 +99,8 @@ class FlatKTOMixin:
     _kept_layers_memory: DeviceMemory = CUDA_MEMORY
     _kept_count: int | None = None
     _logged_flat_scores = False
+    # Per step of the deferred loss, its mode and its metric tensors, until ``log`` reads them.
+    _pending_metrics: list[tuple[str, dict[str, torch.Tensor]]] | None = None
 
     def __init__(self, *args, kept_layers_per_step: bool | None = None, **kwargs):
         self.kept_layers_per_step = kept_layers_per_step
@@ -156,7 +188,7 @@ class FlatKTOMixin:
     def compute_ref_log_probs(self, model, inputs):
         if not self._flattens_rows:
             return super().compute_ref_log_probs(model, inputs)
-        with self._flat_forwards(inputs) as answers:
+        with self._flat_forwards(inputs, self._host_masks(inputs)) as answers:
             return super().compute_ref_log_probs(model, answers)
 
     def _compute_loss(self, model, inputs, return_outputs):
@@ -165,26 +197,180 @@ class FlatKTOMixin:
             return super()._compute_loss(model, inputs, return_outputs)
         if self._moves_rows and self.model.training:
             inputs = move_kto_rows(inputs, self._train_batch_size)
-        with self._flat_forwards(inputs) as answers, self._keeping_layers(model, inputs):
-            return super()._compute_loss(model, answers, return_outputs)
+        host = self._host_masks(inputs)
+        with self._keeping_layers(model, host or inputs), self._flat_forwards(inputs, host) as answers:
+            if host is None:
+                return super()._compute_loss(model, answers, return_outputs)
+            return self._deferred_metrics_loss(model, answers, host)
 
-    def _keeping_layers(self, model, inputs: dict[str, torch.Tensor]):
+    def log(self, logs: dict[str, float], start_time: float | None = None) -> None:
+        self._record_pending_metrics()
+        super().log(logs, start_time)
+
+    def _deferred_metrics_loss(self, model, batch: dict[str, torch.Tensor], host: dict[str, torch.Tensor]):
+        """TRL's KTO loss (its ``_compute_loss`` without the chunked path, which Halo turns off), op for op, so the loss
+        and its gradients are TRL's bit for bit. The chosen and rejected rows and the answer positions of each come from
+        the host copy of the batch; the metrics stay on the device until :meth:`log` reads them."""
+        mode = "train" if self.model.training else "eval"
+        device, gather = self.accelerator.device, self.accelerator.gather_for_metrics
+        labels = batch[_LABEL]
+        num_chosen = labels.sum().to(device)
+        num_rejected = (len(labels) - num_chosen).to(device)
+        with fp32_trl_logprobs(self._compute_kl_logps):
+            KL_logps = self._compute_kl_logps(model, batch)
+            model_kwargs = {name: value for name, value in batch.items() if name not in _NON_MODEL_KEYS}
+            model_kwargs["use_cache"] = False
+            outputs = model(**model_kwargs)
+            shift_logits = outputs.logits[:, :-1, :]
+            per_token_logps, per_token_entropies = fp32_logprobs_and_entropy(
+                shift_logits,
+                batch["input_ids"][:, 1:],
+                entropy_requires_grad=False,
+                row_mask=batch["completion_mask"][:, 1:],
+            )
+            completion_logps = per_token_logps.sum(-1)
+            chosen_rows = host[_LABEL].bool()
+            chosen_idx, rejected_idx = (
+                rows.nonzero().view(-1).to(per_token_logps.device, non_blocking=True)
+                for rows in (chosen_rows, ~chosen_rows)
+            )
+            chosen_logps = completion_logps.index_select(0, chosen_idx)
+            rejected_logps = completion_logps.index_select(0, rejected_idx)
+            if self.precompute_ref_logps:
+                ref_chosen_logps = batch["ref_logps"].index_select(0, chosen_idx)
+                ref_rejected_logps = batch["ref_logps"].index_select(0, rejected_idx)
+                ref_KL_logps = batch["ref_KL_logps"] if self.calculate_KL else None
+            else:
+                with (
+                    torch.no_grad(),
+                    disable_gradient_checkpointing(self.model, self.args.gradient_checkpointing_kwargs),
+                ):
+                    if is_peft_model(self.model) and self.ref_model is None:
+                        unwrapped = self.accelerator.unwrap_model(self.model)
+                        adapter = "ref" if "ref" in unwrapped.peft_config else None
+                        with use_adapter(unwrapped, adapter_name=adapter):
+                            ref_KL_logps = self._compute_kl_logps(self.model, batch)
+                            ref_outputs = self.model(**model_kwargs)
+                    else:
+                        ref_KL_logps = self._compute_kl_logps(self.ref_model, batch)
+                        ref_outputs = self.ref_model(**model_kwargs)
+                ref_per_token_logps = fp32_selective_logprobs(
+                    ref_outputs.logits[:, :-1, :], batch["input_ids"][:, 1:], row_mask=batch["completion_mask"][:, 1:]
+                )
+                ref_completion_logps = ref_per_token_logps.sum(-1)
+                ref_chosen_logps = ref_completion_logps.index_select(0, chosen_idx)
+                ref_rejected_logps = ref_completion_logps.index_select(0, rejected_idx)
+
+        if self.calculate_KL:
+            kl = gather((KL_logps - ref_KL_logps).mean().detach()).mean().clamp(min=0)
+        else:
+            kl = torch.zeros(1, device=chosen_logps.device)
+        chosen_losses = chosen_rewards = rejected_losses = rejected_rewards = torch.zeros(0, device=device)
+        if chosen_logps.shape[0] != 0 or ref_chosen_logps.shape[0] != 0:
+            chosen_logratios = chosen_logps - ref_chosen_logps
+            if self.loss_type == "kto":
+                chosen_losses = 1 - F.sigmoid(self.beta * (chosen_logratios - kl))
+            elif self.loss_type == "apo_zero_unpaired":
+                chosen_losses = 1 - F.sigmoid(self.beta * chosen_logratios)
+            chosen_rewards = self.beta * chosen_logratios.detach()
+        if rejected_logps.shape[0] != 0 or ref_rejected_logps.shape[0] != 0:
+            rejected_logratios = rejected_logps - ref_rejected_logps
+            if self.loss_type == "kto":
+                rejected_losses = 1 - F.sigmoid(self.beta * (kl - rejected_logratios))
+            elif self.loss_type == "apo_zero_unpaired":
+                rejected_losses = F.sigmoid(self.beta * rejected_logratios)
+            rejected_rewards = self.beta * rejected_logratios.detach()
+        losses = torch.cat((self.desirable_weight * chosen_losses, self.undesirable_weight * rejected_losses), 0)
+
+        mask = batch["completion_mask"][:, 1:]
+        entropy_tokens = gather(mask.sum()).sum()
+        step = {
+            "kl": kl,
+            "entropy": gather((per_token_entropies * mask).sum()).sum() / entropy_tokens,
+            "entropy_tokens": entropy_tokens,
+        }
+        if mode == "train":
+            step["num_tokens"] = gather(batch["attention_mask"].sum()).sum()
+        # TRL reads each set's mean logit at its answer positions; the positions come from the host mask.
+        host_mask = host["completion_mask"][:, 1:]
+        for name, rows, idx in (("chosen", chosen_rows, chosen_idx), ("rejected", ~chosen_rows, rejected_idx)):
+            answer_positions = host_mask[rows].flatten().nonzero().view(-1).to(device, non_blocking=True)
+            set_logits = shift_logits.detach().index_select(0, idx).flatten(0, 1).index_select(0, answer_positions)
+            step[f"{name}_logits"] = gather(set_logits.mean(-1).sum()).sum()
+            step[f"{name}_tokens"] = gather(mask.index_select(0, idx).sum()).sum()
+        step["num_chosen"], step["num_rejected"] = gather(num_chosen).sum(), gather(num_rejected).sum()
+        for name, rewards, logps in (
+            ("chosen", chosen_rewards, chosen_logps),
+            ("rejected", rejected_rewards, rejected_logps),
+        ):
+            step[f"{name}_rewards"] = gather(rewards.nansum()).nansum()
+            step[f"{name}_logps"] = gather(logps.detach().nansum()).nansum()
+        self._pending_metrics = [*(self._pending_metrics or []), (mode, step)]
+        return losses.nanmean()
+
+    def _record_pending_metrics(self) -> None:
+        """The deferred steps' metrics into ``_metrics`` in one host read, by TRL's own host arithmetic."""
+        pending, self._pending_metrics = self._pending_metrics or [], None
+        if not pending:
+            return
+        values = iter(
+            torch.stack([value.reshape(()).double() for _, step in pending for value in step.values()]).tolist()
+        )
+        for mode, step in pending:
+            read = {name: next(values) for name in step}
+            metrics = self._metrics[mode]
+            metrics["kl"].append(read["kl"])
+            metrics["entropy"].append(read["entropy"] if read["entropy_tokens"] > 0 else 0.0)
+            if "num_tokens" in read:
+                self._total_train_tokens += int(read["num_tokens"]) // self._tp_size
+            metrics["num_tokens"] = [self._total_train_tokens]
+            for name in ("chosen", "rejected"):
+                if read[f"{name}_tokens"] > 0:
+                    metrics[f"logits/{name}"].append(read[f"{name}_logits"] / int(read[f"{name}_tokens"]))
+            for name in ("chosen", "rejected"):
+                if read[f"num_{name}"] > 0:
+                    count = int(read[f"num_{name}"])
+                    metrics[f"rewards/{name}"].append(read[f"{name}_rewards"] / count)
+                    metrics[f"logps/{name}"].append(read[f"{name}_logps"] / count)
+            if read["num_chosen"] > 0 and read["num_rejected"] > 0:
+                metrics["rewards/margins"].append(metrics["rewards/chosen"][-1] - metrics["rewards/rejected"][-1])
+
+    def _host_masks(self, inputs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor] | None:
+        """The masks of each set of rows and the labels, in one device-to-host read; ``None`` under the kill switch."""
+        if not env_flag(HOST_LAYOUT_ENV, default=True):
+            return None
+        names = [
+            f"{prefix}{name}"
+            for prefix in (_ANSWERS, _KL)
+            if f"{prefix}input_ids" in inputs
+            for name in ("attention_mask", "completion_mask")
+        ]
+        tensors = [*(inputs[name] for name in names), torch.as_tensor(inputs[_LABEL], device=inputs[names[0]].device)]
+        joined = torch.cat([tensor.reshape(-1).long() for tensor in tensors]).cpu()
+        pieces = joined.split([tensor.numel() for tensor in tensors])
+        return {
+            name: piece.view(tensor.shape).to(tensor.dtype)
+            for name, piece, tensor in zip([*names, _LABEL], pieces, tensors, strict=True)
+        }
+
+    def _keeping_layers(self, model, masks: dict[str, torch.Tensor]):
         """COLLECTIVE on a training step with kept_layers_per_step: every rank keeps the count the poorest one can afford.
-        The step's sizes are the tokens of both sets of rows and the logit positions TRL reads in each."""
+        The step's sizes are the tokens of both sets of rows and the logit positions TRL reads in each, from ``masks``
+        (the batch, or its host copy)."""
         if not (self.kept_layers_per_step and model.training and torch.is_grad_enabled()):
             return nullcontext()
         if self._kept_layers is None:
             self._kept_layers = KeptLayers(model, self._kept_layers_memory)
         sizes = []
         for prefix in (_ANSWERS, _KL):
-            if f"{prefix}attention_mask" in inputs:
-                answers = inputs[f"{prefix}completion_mask"]
+            if f"{prefix}attention_mask" in masks:
+                answers = masks[f"{prefix}completion_mask"]
                 sizes += [
-                    int(inputs[f"{prefix}attention_mask"].sum()),
+                    int(masks[f"{prefix}attention_mask"].sum()),
                     (int(answers.sum(dim=1).max()) + 1) * len(answers),
                 ]
         sizes = tuple(sizes)
-        device = inputs["attention_mask"].device
+        device = self.accelerator.device
         count = self._kept_layers.agree(self._kept_layers.forecast(sizes).kept, device)
         if count != self._kept_count and is_global_main_process():
             logger.info("KTO keeps the activations of %d of %d decoder layers.", count, len(self._kept_layers.layers))
@@ -192,16 +378,22 @@ class FlatKTOMixin:
         return self._kept_layers.keeping(count, sizes)
 
     @contextmanager
-    def _flat_forwards(self, inputs: dict[str, torch.Tensor]) -> Iterator[dict[str, torch.Tensor]]:
+    def _flat_forwards(
+        self, inputs: dict[str, torch.Tensor], host: dict[str, torch.Tensor] | None = None
+    ) -> Iterator[dict[str, torch.Tensor]]:
         """TRL's batch with each row cut to its answer and the token before it. While the block runs, the policy and the
         reference take either set of rows and return its logits from the flattened row. The attention masks stay whole,
-        as TRL counts the trained tokens on them."""
+        as TRL counts the trained tokens on them. Given ``host``, the host copy of the batch's masks, the layout is read
+        off it, and its completion masks are cut as the yielded ones are."""
         prefixes = [prefix for prefix in (_ANSWERS, _KL) if f"{prefix}input_ids" in inputs]
         cuts, answers, running = [], dict(inputs), []
         for prefix in prefixes:
-            cuts.append(self._cut_rows(inputs, prefix, other_than=cuts[0].input_ids.size(1) if cuts else None))
+            other_than = cuts[0].input_ids.size(1) if cuts else None
+            cuts.append(self._cut_rows(inputs, host or inputs, prefix, other_than))
         for prefix, cut in zip(prefixes, cuts, strict=True):
             answers |= {f"{prefix}input_ids": cut.input_ids, f"{prefix}completion_mask": cut.completion_mask}
+            if host is not None:
+                host[f"{prefix}completion_mask"] = cut.masks_completion_mask
 
         def flatten(model, args, kwargs):
             given = args[0] if args else kwargs["input_ids"]
@@ -220,7 +412,7 @@ class FlatKTOMixin:
         def restore(model, args, outputs):
             cut, logits = running.pop(), outputs.logits
             if flat_scores:
-                outputs.logits = stand_in(logits[0], cut.place, tuple(cut.input_ids.shape))
+                outputs.logits = stand_in(logits[0], cut.place, tuple(cut.input_ids.shape), cut.last_column)
             else:
                 outputs.logits = logits.new_zeros(*cut.input_ids.shape, logits.size(-1)).index_put(
                     cut.place, logits[0]
@@ -246,30 +438,41 @@ class FlatKTOMixin:
             for hook in hooks:
                 hook.remove()
 
-    def _cut_rows(self, inputs: dict[str, torch.Tensor], prefix: str, other_than: int | None) -> _CutRows:
-        """``other_than`` is a width these rows must not have; they get one unscored column more instead."""
-        input_ids, attention_mask, completion_mask = (
-            inputs[f"{prefix}{name}"] for name in ("input_ids", "attention_mask", "completion_mask")
-        )
+    def _cut_rows(
+        self, inputs: dict[str, torch.Tensor], masks: dict[str, torch.Tensor], prefix: str, other_than: int | None
+    ) -> _CutRows:
+        """The layout is read off ``masks``, the batch or its host copy; a host one costs no device read. ``other_than``
+        is a width these rows must not have; they get one unscored column more instead."""
+        input_ids, device = inputs[f"{prefix}input_ids"], inputs[f"{prefix}input_ids"].device
+        attention_mask, completion_mask = (masks[f"{prefix}{name}"] for name in ("attention_mask", "completion_mask"))
         lengths = attention_mask.sum(dim=1)
         starts = (lengths - completion_mask.sum(dim=1) - 1).clamp(min=0)
+        # completion_labels holds a label exactly where completion_mask is set.
+        layout = mask_layout(attention_mask, completion_mask.bool(), self._segment_markers)
         row = flatten_pairs(
             input_ids,
-            attention_mask,
-            completion_labels(input_ids, completion_mask),
+            inputs[f"{prefix}attention_mask"],
+            completion_labels(input_ids, inputs[f"{prefix}completion_mask"]),
             None,
             config=self.model.config,
             markers=self._segment_markers,
             scored_only=True,
+            layout=layout.to(device),
         )
         width = int((lengths - starts).max())
         columns = starts.unsqueeze(1) + torch.arange(width + (width == other_than), device=starts.device)
         inside, columns = columns < input_ids.size(1), columns.clamp(max=input_ids.size(1) - 1)
+        cut_completion_mask = completion_mask.gather(1, columns) * inside
+        scored = layout.tokens[layout.scoring]
+        sequence = scored // input_ids.size(1)
+        column = scored % input_ids.size(1) - starts[sequence]
         return _CutRows(
-            input_ids.gather(1, columns),
-            completion_mask.gather(1, columns) * inside,
+            input_ids.gather(1, columns.to(device, non_blocking=True)),
+            cut_completion_mask.to(device, non_blocking=True),
             row,
-            (row.sequence, row.column - starts[row.sequence]),
+            (sequence.to(device, non_blocking=True), column.to(device, non_blocking=True)),
+            int(column.max()) if column.numel() else -1,
+            cut_completion_mask,
         )
 
 
