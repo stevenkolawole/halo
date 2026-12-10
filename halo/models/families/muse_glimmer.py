@@ -3,6 +3,8 @@ norm in one launch, the weightless query/key norm in one launch, the SiLU gate p
 the rotary embedding in one per projection, and the attention's sigmoid output gate in one, forward and backward,
 norm weights trained or frozen. Anything off CUDA or off float32/bfloat16 runs the upstream code."""
 
+import os
+
 import torch
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
@@ -131,4 +133,5 @@ def apply_muse_glimmer_patches() -> None:
     patch_layer_forward(_NORM, _norm_forward)
     patch_layer_forward(_MLP, _mlp_forward)
     patch_layer_forward(_LAYER, _layer_forward)
-    patch_layer_forward(_ATTENTION, _attention_forward)
+    if os.environ.get("HALO_GLIMMER_FUSED_GLUE", "1") != "0":  # 0 keeps upstream's attention glue, for A/B timings
+        patch_layer_forward(_ATTENTION, _attention_forward)
