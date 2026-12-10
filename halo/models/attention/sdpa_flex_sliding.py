@@ -66,6 +66,19 @@ _COMPACT_SLIDING_KERNEL_OPTIONS = {
     "bwd_num_stages": 2,
 }
 _TUNED_HEAD_DIM = 256
+# Gemma 4's 512-wide global heads on a tree row on SM90: the fastest of four tilings that fit 227 KiB per block, 1.71
+# times the matmul path and 1.48 times mem-efficient SDPA per layer on one H200 (docs: Gemma 4 page).
+_WIDE_HEAD_DIM = 512
+_SM90_WIDE_KERNEL_OPTIONS = {
+    "BLOCK_M": 64,
+    "BLOCK_N": 64,
+    "BLOCK_M1": 32,
+    "BLOCK_N1": 32,
+    "BLOCK_M2": 32,
+    "BLOCK_N2": 32,
+    "num_warps": 8,
+    "num_stages": 1,
+}
 
 # FlexAttention's block-sparsity tile.
 _TILE = 128
@@ -200,12 +213,13 @@ def _padded_rows(tensor: torch.Tensor) -> list[torch.Tensor]:
 
 def _resolve_sliding_kernel_options(query: torch.Tensor) -> dict | None:
     """The tiles of a 16-bit head_dim-256 call on this process's GPU, ``None`` for FlexAttention's defaults, which fit
-    above 99 KiB of shared memory per block (SM80, SM90). Raises ``RuntimeError`` on a GPU with less than 99 KiB."""
-    if (
-        query.dtype not in (torch.bfloat16, torch.float16)
-        or query.shape[-1] != _TUNED_HEAD_DIM
-        or not torch.cuda.is_available()
-    ):
+    above 99 KiB of shared memory per block (SM80, SM90); a head_dim-512 call (only :func:`_wide_tree_call` makes one,
+    on SM90) takes its own. Raises ``RuntimeError`` on a GPU with less than 99 KiB."""
+    if query.dtype not in (torch.bfloat16, torch.float16) or not torch.cuda.is_available():
+        return None
+    if query.shape[-1] == _WIDE_HEAD_DIM:
+        return _SM90_WIDE_KERNEL_OPTIONS
+    if query.shape[-1] != _TUNED_HEAD_DIM:
         return None
     if torch.cuda.get_device_capability()[0] == 10:
         return _SM100_SLIDING_KERNEL_OPTIONS
@@ -459,6 +473,37 @@ def _is_warmed_call(
     return False
 
 
+def wide_tree_flex_enabled() -> bool:
+    return env_flag("HALO_FLEX_WIDE_TREE", True)
+
+
+def _wide_tree_runs(call: AttentionCall) -> bool:
+    """A global call on 512-wide heads that a tree row runs on FlexAttention: SM90 only (Blackwell measured it slower than
+    SDPA), equal widths, no window or softcap."""
+    return (
+        wide_tree_flex_enabled()
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability()[0] == 9
+        and call.head_dim == call.v_head_dim == _WIDE_HEAD_DIM
+        and call.window is None
+        and call.softcap is None
+    )
+
+
+def _wide_tree_call(
+    module: torch.nn.Module, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, scaling: float | None
+) -> bool:
+    """Whether a tree call is the 512-wide global call the tree warm-up compiled for ``module``."""
+    call = attention_call(module)
+    if call is None or not query.is_cuda or not _wide_tree_runs(call):
+        return False
+    made = (query.shape[1], key.shape[1], query.shape[-1], value.shape[-1], scaling)
+    return (
+        made == (call.heads, call.kv_heads, call.head_dim, call.v_head_dim, call.scaling)
+        and min(query.shape[-2], key.shape[-2]) > _TILE
+    )
+
+
 def _is_mem_efficient_only_call(query: torch.Tensor, value: torch.Tensor, sliding_window: int | None) -> bool:
     """A global call SDPA would run on its mem-efficient kernel alone."""
     return (
@@ -633,7 +678,8 @@ def _tree_attention(
     **kwargs,
 ) -> torch.Tensor:
     """A tree row's call on the keys its plan gathers per sequence: windowed calls on FlashAttention's varlen kernel on
-    Hopper (:func:`_flash_sliding_kernel`), mem-efficient-only heads past the matmul budget on mem-efficient attention
+    Hopper and Blackwell (:func:`_flash_sliding_kernel`), 512-wide global calls on FlexAttention on Hopper
+    (:func:`_wide_tree_call`), mem-efficient-only heads past the matmul budget on mem-efficient attention
     per sequence, FlexAttention where :func:`_flex_serves` would take the call, and every other
     call under the dense mask of :func:`tree_key_bounds`. Raises ``ValueError`` on a plan it cannot read."""
     if "full" not in plan or "q_index" in plan["full"] or "sparse" in plan:
@@ -649,6 +695,11 @@ def _tree_attention(
     flash = _flash_sliding_kernel(query, value, sliding_window)
     if flash is not None:
         return _flash_sliding_attention(flash, query, key, value, plan, part, sliding_window, scale)
+    if sliding_window is None and _wide_tree_call(module, query, key, value, scaling):
+        masks = _tree_masks(plan, part, None, q_len)
+        if "block" not in masks:
+            masks["block"] = interval_block_mask(masks["first"], masks["last"], key.shape[-2])
+        return _block_sparse_attention(query, key, value, [masks["block"]], scaling)
     mem_efficient_only = query.is_cuda and _is_mem_efficient_only_call(query, value, sliding_window)
     if mem_efficient_only and not _fits_matmul_budget(query, key):
         sequences = (plan["cu_seqlens_q"], part["cu_seqlens_k"], plan["max_seqlen_q"], part["max_seqlen_k"])
@@ -766,7 +817,7 @@ def warm_flex_tree_kernels(model: torch.nn.Module, *, dtype: torch.dtype, device
     global _warmed_deterministic
     if effective_attn_implementation(model.config) != SDPA_FLEX_SLIDING:
         return
-    calls = flex_attention_calls(model)
+    calls = flex_attention_calls(model) | {call for call in attention_calls(model) if _wide_tree_runs(call)}
     if not calls:
         return
     if device is None:

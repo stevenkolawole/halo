@@ -461,6 +461,7 @@ def test_gemma4_tree_calls_match_fp64_no_worse_than_sdpa():
         with (
             patch.object(sdpa_flex_sliding, "MATMUL_GLOBAL_BUDGET_BYTES", 0),
             patch.object(sdpa_flex_sliding, "_flash_sliding_kernel", lambda *_: None),  # FlexAttention under test
+            patch.object(sdpa_flex_sliding, "wide_tree_flex_enabled", lambda: False),  # the per-sequence kernel
             patch.object(sdpa_flex_sliding, "_compiled_flex", _counting(flex_attention, flex_calls)),
             patch.object(
                 sdpa_flex_sliding._VarlenCausalAttention,
@@ -557,6 +558,66 @@ def test_gemma4_sliding_tree_call_on_flash_matches_fp64_no_worse_than_flex():
                 assert got <= 1.5 * floor + 1e-4, f"{name}, {seq} tokens {label}: {got:.2e} against flex {floor:.2e}"
 
 
+def _mem_efficient_tree_call(q, k, v, plan, mask, grad):
+    """The global call of a shared row on mem-efficient SDPA over the gathered keys, with its gradients."""
+    part = plan["full"]
+    group = q.shape[1] // k.shape[1]
+    q, k, v = (t.detach().clone().requires_grad_() for t in (q, k, v))
+    with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION]):
+        out = torch.nn.functional.scaled_dot_product_attention(
+            q,
+            k.index_select(2, part["k_index"]).repeat_interleave(group, 1),
+            v.index_select(2, part["k_index"]).repeat_interleave(group, 1),
+            attn_mask=mask,
+            scale=1.0,
+        ).transpose(1, 2)
+    out.backward(grad)
+    return out, (q.grad, k.grad, v.grad)
+
+
+def test_gemma4_wide_tree_call_on_flex_matches_fp64_no_worse_than_mem_efficient():
+    """A shared-prompt row's global call at Gemma 4's shapes (16 query and 2 KV heads of 512) on FlexAttention with its
+    SM90 tiles, within 1.5x mem-efficient SDPA's error against fp64 under the same gathered keys, under the matmul
+    budget and past it."""
+    if torch.cuda.get_device_capability()[0] != 9:
+        return  # the route is SM90's; elsewhere global calls keep the matmul and mem-efficient paths
+    patch_sdpa_for_wide_heads()
+    for pairs in FLASH_ROWS:
+        _, plan = _shared_row(pairs, None)
+        seq = int(plan["cu_seqlens_q"][-1])
+        generator = torch.Generator(device="cuda").manual_seed(seq + 512)
+        q = _rms_normed(1, 16, seq, 512, generator=generator)
+        k = _rms_normed(1, 2, seq, 512, generator=generator)
+        v = _rms_normed(1, 2, seq, 512, generator=generator)
+        grad = torch.randn(1, seq, 16, 512, device="cuda", generator=generator).bfloat16()
+        q64, k64, v64 = (t.double().requires_grad_() for t in (q, k, v))
+        expected, mask = _tree_reference(q64, k64, v64, plan, None, 1.0)
+        expected.backward(grad.double())
+        expected_grads = (q64.grad, k64.grad, v64.grad)
+        floor = _errors(*_mem_efficient_tree_call(q, k, v, plan, mask, grad), expected, expected_grads)
+        for budget in (sdpa_flex_sliding.MATMUL_GLOBAL_BUDGET_BYTES, 0):
+            flex_calls = []
+            q2, k2, v2 = (t.detach().clone().requires_grad_() for t in (q, k, v))
+            module = causal_attention(16, 2, 512, 1.0)
+            with (
+                patch.object(sdpa_flex_sliding, "MATMUL_GLOBAL_BUDGET_BYTES", budget),
+                # The compiled kernel itself, so its SM90 tiles are what is checked.
+                patch.object(
+                    sdpa_flex_sliding, "_compiled_flex", _counting(sdpa_flex_sliding._compiled_flex, flex_calls)
+                ),
+            ):
+                out, _ = sdpa_flex_sliding.flex_sliding_attention(
+                    module, q2, k2, v2, None, scaling=1.0, **{TREE_ATTENTION_KEY: plan}
+                )
+            assert len(flex_calls) == 1, "FlexAttention took the global call"
+            out.backward(grad)
+            got = _errors(out, (q2.grad, k2.grad, v2.grad), expected, expected_grads)
+            for label, error, bound in zip(("output", "dq", "dk", "dv"), got, floor, strict=True):
+                assert error <= 1.5 * bound + 1e-4, (
+                    f"{seq} tokens, budget {budget} {label}: {error:.2e} against {bound:.2e}"
+                )
+
+
 def test_gemma4_sliding_flash_matches_whole_documents_in_fp64():
     """Independent of the plan's bounds: each pair's chosen and rejected documents forwarded whole, fp64 eager attention
     with a causal window of 1,024, against the shared row's sliding call on FA3, FA2 and FlexAttention. The rejected
@@ -570,7 +631,8 @@ def test_gemma4_sliding_flash_matches_whole_documents_in_fp64():
         flat_index = share_pair_prompts(rows, width, sliding_window=window)[0].cuda()
         generator = torch.Generator(device="cuda").manual_seed(width)
         padded = [
-            _rms_normed(2 * len(pairs), count, width, dim, generator=generator) for count in (heads, kv_heads, kv_heads)
+            _rms_normed(2 * len(pairs), count, width, dim, generator=generator)
+            for count in (heads, kv_heads, kv_heads)
         ]
         # Fp64 eager attention per whole document, each row to its own length.
         expected = torch.zeros(2 * len(pairs), width, heads, dim, dtype=torch.float64, device="cuda")
@@ -695,6 +757,11 @@ def run(ctx) -> dict:
         checks,
         "gemma4_sliding_flash_matches_whole_documents_in_fp64",
         test_gemma4_sliding_flash_matches_whole_documents_in_fp64,
+    )
+    record_check(
+        checks,
+        "gemma4_wide_tree_call_on_flex_matches_fp64_no_worse_than_mem_efficient",
+        test_gemma4_wide_tree_call_on_flex_matches_fp64_no_worse_than_mem_efficient,
     )
     record_check(
         checks,
