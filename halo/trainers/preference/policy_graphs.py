@@ -22,6 +22,9 @@ logger = logging.getLogger(__name__)
 
 POLICY_GRAPHS_ENV = "HALO_KTO_FSDP_GRAPH_BUFFERS"
 SMPO_POLICY_GRAPHS_ENV = "HALO_SMPO_POLICY_GRAPHS"
+# On: a captured backward keeps each gradient it makes in the graph pool and hands that tensor to the parameter after a
+# replay, in place of adding it into a zeroed buffer.
+SMPO_GRAD_INTO_BUFFERS_ENV = "HALO_SMPO_GRAD_INTO_BUFFERS"
 PolicyGraphMode = Literal["off", "padded", "captured"]
 
 
@@ -44,16 +47,18 @@ class GradientBuffers:
         self.parameters = parameters
         self.buffers = [torch.zeros_like(parameter) for parameter in parameters]
 
-    def attach(self) -> None:
-        if all(parameter.grad is buffer for parameter, buffer in zip(self.parameters, self.buffers, strict=True)):
+    def attach(self, owned: frozenset[int] = frozenset()) -> None:
+        """``owned``: ids of the parameters whose gradients the captured graphs hand over; they keep no buffer."""
+        attached = [(p, b) for p, b in zip(self.parameters, self.buffers, strict=True) if id(p) not in owned]
+        if all(parameter.grad is buffer for parameter, buffer in attached):
             return
         if any(parameter.grad is not None for parameter in self.parameters):
             raise RuntimeError(
                 f"{POLICY_GRAPHS_ENV} adds the policy's gradients into its own buffers, but a step began with "
                 "gradients of another origin. Clear them (zero_grad) between steps."
             )
-        torch._foreach_zero_(self.buffers)
-        for parameter, buffer in zip(self.parameters, self.buffers, strict=True):
+        torch._foreach_zero_([buffer for _, buffer in attached])
+        for parameter, buffer in attached:
             parameter.grad = buffer
 
 
@@ -66,6 +71,8 @@ class _Pair:
     hidden: torch.Tensor  # the forward graph's output
     grad: torch.Tensor  # the backward graph's incoming gradient
     output_type: type
+    # Under HALO_SMPO_GRAD_INTO_BUFFERS: each parameter with the pool tensor the backward graph writes its gradient to.
+    gradients: tuple[tuple[nn.Parameter, torch.Tensor], ...] = ()
     pending: bool = False  # a replayed forward whose backward has not run: its activations live in the static pool
 
 
@@ -92,6 +99,15 @@ class _Replay(torch.autograd.Function):
         pair.grad.copy_(grad)
         pair.backward_graph.replay()
         pair.pending = False
+        for parameter, gradient in pair.gradients:
+            if parameter.grad is gradient:
+                raise RuntimeError(
+                    f"{SMPO_GRAD_INTO_BUFFERS_ENV} hands each replay's gradients over whole, but a parameter still "
+                    "holds the last replay's: accumulating gradients across replays needs the switch off."
+                )
+            if parameter.grad is not None:  # a gradient that reached it outside the graph first
+                gradient.add_(parameter.grad)
+            parameter.grad = gradient
         return None, pair.embeddings.grad
 
 
@@ -125,6 +141,9 @@ class CapturedTrainingForwards:
         # layers its pair was captured with, so the context's per-step work (SMPO's kept-layer forecast) is skipped there.
         self.unreplayed_context: Callable[[], Any] = nullcontext
         self.max_pairs = 64
+        # HALO_SMPO_GRAD_INTO_BUFFERS, and the ids of the parameters whose gradients the pairs then hand over.
+        self.pool_gradients = False
+        self.owned: frozenset[int] = frozenset()
         self.replays = 0
         self.eager_calls = 0
 
@@ -257,11 +276,28 @@ class CapturedTrainingForwards:
         if extra:
             raise RuntimeError(f"The policy decoder returns {extra} beside its last hidden state; it cannot replay.")
         grad = torch.zeros_like(hidden)
+        trained = [parameter for parameter in self._decoder.parameters() if parameter.requires_grad]
+        held = [parameter.grad for parameter in trained] if self.pool_gradients else []
+        if self.pool_gradients:
+            # Each gradient the capture makes then lands in a pool tensor of its own, which a replay rewrites whole.
+            for parameter in trained:
+                parameter.grad = None
         with torch.cuda.graph(backward_graph, pool=self._pool, stream=self._stream, capture_error_mode="thread_local"):
             torch.autograd.backward(hidden, grad)
         if embeddings.grad is None:
             raise RuntimeError("The captured policy backward gave its input embeddings no gradient.")
-        pair = _Pair(forward_graph, backward_graph, inputs, embeddings, hidden, grad, type(outputs))
+        gradients = ()
+        if self.pool_gradients:
+            gradients = tuple((p, p.grad) for p in trained if p.grad is not None)
+            for parameter, before in zip(trained, held, strict=True):
+                parameter.grad = None if parameter.grad is not None else before
+            owned = frozenset(id(parameter) for parameter, _ in gradients)
+            if self.owned and owned != self.owned:
+                raise RuntimeError(
+                    "A captured policy backward wrote gradients to other parameters than earlier pairs."
+                )
+            self.owned = owned
+        pair = _Pair(forward_graph, backward_graph, inputs, embeddings, hidden, grad, type(outputs), gradients)
         self._pairs[key] = pair
         return pair
 

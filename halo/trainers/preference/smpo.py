@@ -42,6 +42,7 @@ from halo.data.pipeline.preferences import VLM_SMPO_FEATURES, tokenize_preferenc
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, next_token_logprobs, selective_logprobs
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
@@ -73,6 +74,7 @@ from halo.trainers.preference.pair_rows import (
     varlen_in_place_of_sdpa,
 )
 from halo.trainers.preference.policy_graphs import (
+    SMPO_GRAD_INTO_BUFFERS_ENV,
     SMPO_POLICY_GRAPHS_ENV,
     CapturedTrainingForwards,
     GradientBuffers,
@@ -666,6 +668,8 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         else:
             # SMPO has no reference pass, so none can replay the policy's graphs.
             why = policy_graph_refusal(self.model, self.parallelism_config, args, multi_rank=False, has_reference=True)
+        if why is None and env_flag(SMPO_GRAD_INTO_BUFFERS_ENV) and args.gradient_accumulation_steps > 1:
+            why = f"{SMPO_GRAD_INTO_BUFFERS_ENV} hands each replay's gradients over whole, so none accumulate"
         if why is not None:
             raise ValueError(f"{SMPO_POLICY_GRAPHS_ENV}={mode}: {why}.")
         if is_global_main_process():
@@ -684,12 +688,13 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
             self._gradient_buffers = GradientBuffers(
                 [parameter for parameter in decoder.parameters() if parameter.requires_grad]
             )
-        self._gradient_buffers.attach()
+        forwards = self._policy_forwards
+        self._gradient_buffers.attach(forwards.owned if forwards is not None else frozenset())
         if self._policy_graph_mode != "captured":
             return
-        forwards = self._policy_forwards
         if forwards is None:
             self._policy_forwards = forwards = install_policy_graphs(decoder, plan_layers(self.model))
+            forwards.pool_gradients = env_flag(SMPO_GRAD_INTO_BUFFERS_ENV)
             forwards.ready = False  # the first step runs eagerly, so the gate measures it
             return
         if forwards.ready:
