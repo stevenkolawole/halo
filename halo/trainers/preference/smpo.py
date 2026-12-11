@@ -569,7 +569,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
                 lengths = lengths.tolist()
             if moved is not None:
                 input_ids, labels, lengths = moved.input_ids, moved.labels, moved.lengths
-        config = base_transformers_model(model).config
+        config = self._base_model(model).config
         graphed = self._policy_graph_mode != "off" and model.training and torch.is_grad_enabled()
         markers, layout, host_bounds = self._segment_markers, None, None
         if graphed:
@@ -669,7 +669,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
     def _prepare_policy_graphs(self, model: nn.Module, rows: int) -> None:
         """Each training step: the gradient buffers attached; under ``captured``, the decoder's graphs installed at the
         first step and every bucket's pair captured at the second, once the kept layers' gate has measured a step."""
-        decoder = base_transformers_model(self.model).get_decoder()
+        decoder = self._base_model(self.model).get_decoder()
         if self._gradient_buffers is None:
             self._gradient_buffers = GradientBuffers(
                 [parameter for parameter in decoder.parameters() if parameter.requires_grad]
@@ -711,9 +711,17 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         if is_global_main_process():
             logger.info("SMPO captured %d trained decoder pairs of %d rows.", forwards.trained_graph_count, rows)
 
+    def _base_model(self, model: nn.Module) -> nn.Module:
+        """``base_transformers_model``, unwrapped once per wrapper: unwrapping walks every module (about 13 ms of host time
+        per call on Qwen3.5-0.8B), which a step should not pay three times."""
+        cache = self.__dict__.setdefault("_base_models", {})
+        if id(model) not in cache:
+            cache[id(model)] = (model, base_transformers_model(model))
+        return cache[id(model)][1]
+
     def _row_markers(self) -> SegmentMarkers:
         return dataclasses.replace(
-            self._segment_markers, chunk_indices=has_gated_delta_net_layers(base_transformers_model(self.model).config)
+            self._segment_markers, chunk_indices=has_gated_delta_net_layers(self._base_model(self.model).config)
         )
 
     def _keeping_layers(self, model: nn.Module, sizes: tuple[int, int]):
