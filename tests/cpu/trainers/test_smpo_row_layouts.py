@@ -18,13 +18,14 @@ from transformers import PreTrainedTokenizerFast, TrainerCallback
 from transformers import modeling_flash_attention_utils as flash_utils
 
 from halo.callbacks.moe_metrics import MoEMetricsCallback
-from halo.models import segment_markers
 from halo.configs.preference import SMPOConfig
 from halo.data.collators.smpo import DataCollatorForSMPO
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.models import segment_markers
 from halo.models.attention.gpt_oss_sinks import neutralized_sink_value
 from halo.models.attention.selection import effective_attn_implementation
 from halo.models.introspection.config_access import text_config
+from halo.models.introspection.unwrapping import base_transformers_model
 from halo.trainers.preference import smpo as smpo_module
 from halo.trainers.preference.moved_pairs import plan_pairs
 from halo.trainers.preference.preference_rules import find_flattening_refusal
@@ -772,3 +773,43 @@ def test_mamba_hybrids_flatten_where_their_segment_conv_is_installed(tmp_path, m
     _assert_same_step(_step(flat), _step(padded))
     monkeypatch.setattr(segment_markers, "SEQ_IDX_CONV_BACKEND", ("stand-in", lambda: False))
     assert not _trainer(model, f"{tmp_path}/no_conv", attn)._flattens_rows
+
+
+def test_rows_padded_to_a_graph_bucket_train_the_flattened_step(tmp_path, monkeypatch):
+    """HALO_SMPO_POLICY_GRAPHS=padded: the row read off one host copy of the masks, padded with tail documents to its
+    bucket and its gradients added into fixed buffers, trains what the plain flattened row trains, twice in a row."""
+    install_segment_kernel_stand_in(monkeypatch)
+    monkeypatch.setenv("HALO_KTO_REFERENCE_GRAPH_BUCKET", "64")
+    torch.manual_seed(1234)
+    model = tiny_family_model(TINY_DENSE_FAMILIES["qwen3_5"]).double()
+    flat = _trainer(model, f"{tmp_path}/flat", "sdpa")
+    monkeypatch.setenv("HALO_SMPO_POLICY_GRAPHS", "padded")
+    padded = _trainer(model, f"{tmp_path}/padded", "sdpa")
+    assert padded._policy_graph_mode == "padded" and flat._policy_graph_mode == "off"
+    seen = []
+    decoder = base_transformers_model(padded.model).get_decoder()
+    decoder.register_forward_pre_hook(
+        lambda _m, _a, kwargs: seen.append(kwargs["position_ids"].size(-1)), with_kwargs=True
+    )
+    for trainer in (flat, padded):
+        trainer.model.train()
+    for rows in (range(4), range(4, 8)):
+        expected = _step(flat, rows)
+        _assert_same_step(_step(padded, rows), expected)
+        assert all(
+            parameter.grad is buffer
+            for parameter, buffer in zip(
+                padded._gradient_buffers.parameters, padded._gradient_buffers.buffers, strict=False
+            )
+        )
+        flat.model.zero_grad(set_to_none=True)
+        padded.model.zero_grad(set_to_none=True)
+    assert seen and all(tokens % 64 == 0 for tokens in seen)
+
+
+def test_policy_graphs_refuse_a_model_that_routes_to_experts(tmp_path, monkeypatch):
+    monkeypatch.setattr(segment_markers, "SEQ_IDX_CONV_BACKEND", ("stand-in", lambda: True))
+    monkeypatch.setenv("HALO_SMPO_POLICY_GRAPHS", "padded")
+    model = tiny_family_model(TINY_MOE_FAMILIES["nemotron_h"], overrides={"vocab_size": VOCAB})
+    with pytest.raises(ValueError, match="routes tokens to experts"):
+        _trainer(model, tmp_path, "sdpa")

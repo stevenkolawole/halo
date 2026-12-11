@@ -156,7 +156,12 @@ class EPGptOssMoELayer(EPMoELayerBase):
             gated = BiasedGluCombine.apply(gate, up, biases[0], biases[1], eids, self._gptoss_glu)
             down = self._expert_proj(gated.to(output_dtype), "down_proj", offs, output_dtype)
         return BiasedWeightedUnpermute.apply(
-            down.to(output_dtype).contiguous(), biases[2], eids, sorted_weights.to(output_dtype), sorted_token_idx, inv_map
+            down.to(output_dtype).contiguous(),
+            biases[2],
+            eids,
+            sorted_weights.to(output_dtype),
+            sorted_token_idx,
+            inv_map,
         )
 
     def _grouped_expert_ffn(

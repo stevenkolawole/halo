@@ -69,8 +69,8 @@ from halo.trainers.preference.pair_rows import (
     flatten_pairs,
     log_flattening,
     log_varlen,
-    set_attention,
     mask_layout,
+    set_attention,
     takes_logits_to_keep,
     varlen_in_place_of_sdpa,
 )
@@ -95,6 +95,7 @@ from halo.trainers.preference.reference_graphs import (
     resolve_reference_graph_mode,
     resolve_row_bucket,
     resolve_tail_reserve,
+    synthetic_bucket_rows,
 )
 from halo.trainers.preference.trl_preference import (
     fp32_logprobs_and_entropy,
@@ -694,28 +695,10 @@ class FlatKTOMixin:
             )
 
     def _synthetic_bucket_rows(self, rows: int) -> list[tuple[RowBucket, dict]]:
-        """One synthetic flattened row of ``rows`` documents per bucket up to the graphed tokens, padded to its bucket."""
-        granularity, device = resolve_bucket_granularity(), self.accelerator.device
-        largest = resolve_row_bucket(resolve_graphed_tokens(), rows, granularity).tokens
         markers = dataclasses.replace(
             self._segment_markers, chunk_indices=has_gated_delta_net_layers(self.model.config)
         )
-        built = []
-        for tokens in range(granularity, largest + 1, granularity):
-            real = tokens - resolve_tail_reserve(rows)
-            if real < rows:
-                continue
-            bucket = resolve_row_bucket(real, rows, granularity)
-            lengths = [real - rows + 1] + [1] * (rows - 1)
-            position_ids = torch.cat([torch.arange(length) for length in lengths]).unsqueeze(0)
-            host_markers = segment_marker_kwargs(position_ids, markers)
-            row = send_marker_kwargs(host_markers, device) | {
-                "input_ids": torch.zeros(1, real, dtype=torch.long, device=device),
-                "position_ids": position_ids.to(device),
-                "logits_to_keep": torch.zeros(1, dtype=torch.long, device=device),
-            }
-            built.append((bucket, pad_flat_row(row, host_markers["cu_seq_lens_q"], bucket)))
-        return built
+        return synthetic_bucket_rows(markers, rows, self.accelerator.device)
 
     def _host_masks(self, inputs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor] | None:
         """The masks of each set of rows and the labels, in one device-to-host read; ``None`` under the kill switch."""

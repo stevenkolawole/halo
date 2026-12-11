@@ -15,7 +15,12 @@ import torch.nn.functional as F
 from fla.ops.utils import prepare_chunk_indices
 
 from halo.env import env_positive_int, env_str
-from halo.models.segment_markers import GATED_DELTA_CHUNK_SIZE, send_marker_kwargs
+from halo.models.segment_markers import (
+    GATED_DELTA_CHUNK_SIZE,
+    SegmentMarkers,
+    segment_marker_kwargs,
+    send_marker_kwargs,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -122,6 +127,29 @@ def pad_flat_row(forward_kwargs: dict, cu_seq_lens: torch.Tensor, bucket: RowBuc
         )
     padded["max_length_q"] = padded["max_length_k"] = bucket.tokens
     return padded
+
+
+def synthetic_bucket_rows(markers: SegmentMarkers, rows: int, device: torch.device) -> list[tuple[RowBucket, dict]]:
+    """One synthetic flattened row of ``rows`` documents per bucket up to the graphed tokens, padded to its bucket, for
+    capturing every bucket before the timed steps."""
+    granularity = resolve_bucket_granularity()
+    largest = resolve_row_bucket(resolve_graphed_tokens(), rows, granularity).tokens
+    built = []
+    for tokens in range(granularity, largest + 1, granularity):
+        real = tokens - resolve_tail_reserve(rows)
+        if real < rows:
+            continue
+        bucket = resolve_row_bucket(real, rows, granularity)
+        lengths = [real - rows + 1] + [1] * (rows - 1)
+        position_ids = torch.cat([torch.arange(length) for length in lengths]).unsqueeze(0)
+        host_markers = segment_marker_kwargs(position_ids, markers)
+        row = send_marker_kwargs(host_markers, device) | {
+            "input_ids": torch.zeros(1, real, dtype=torch.long, device=device),
+            "position_ids": position_ids.to(device),
+            "logits_to_keep": torch.zeros(1, dtype=torch.long, device=device),
+        }
+        built.append((bucket, pad_flat_row(row, host_markers["cu_seq_lens_q"], bucket)))
+    return built
 
 
 def call_signature(args: tuple, kwargs: dict) -> tuple | None:

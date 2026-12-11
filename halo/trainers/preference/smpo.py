@@ -12,6 +12,7 @@
 """SMPO: reference-free margin loss plus an optional SFT term. EP/CP/TP and PP (:class:`SMPOPipelineLoss`). ``is_vlm``
 takes raw message rows plus ``images``, processed in the collator, and excludes ``padding_free``, CP and PP."""
 
+import dataclasses
 import logging
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -44,10 +45,13 @@ from halo.kernels.logprobs import LABEL_IGNORE_INDEX, next_token_logprobs, selec
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
+from halo.models.attention.layout import has_gated_delta_net_layers
 from halo.models.attention.selection import effective_attn_implementation
+from halo.models.gradient_checkpointing_plan import plan_layers
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.kept_layers import CUDA_MEMORY, DeviceMemory, KeptLayers
 from halo.models.moe.balancing import expert_load_token_weights
+from halo.models.segment_markers import SegmentMarkers
 from halo.runtime.consensus import rank_min
 from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator
@@ -61,16 +65,33 @@ from halo.trainers.preference.pair_rows import (
     flatten_pairs,
     log_flattening,
     log_varlen,
+    mask_layout,
     resolve_prompt_sharing,
     set_attention,
     takes_logits_to_keep,
     varlen_in_place_of_sdpa,
+)
+from halo.trainers.preference.policy_graphs import (
+    SMPO_POLICY_GRAPHS_ENV,
+    CapturedTrainingForwards,
+    GradientBuffers,
+    PolicyGraphMode,
+    install_policy_graphs,
+    policy_graph_refusal,
+    resolve_policy_graph_mode,
 )
 from halo.trainers.preference.preference_rules import (
     find_flattening_refusal,
     reject_smpo_options,
     reject_smpo_pp_options,
     reject_smpo_vlm_options,
+)
+from halo.trainers.preference.reference_graphs import (
+    pad_flat_row,
+    resolve_bucket_granularity,
+    resolve_graphed_tokens,
+    resolve_row_bucket,
+    synthetic_bucket_rows,
 )
 from halo.trainers.preference.smpo_objective import (
     SMPOObjective,
@@ -156,6 +177,11 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
     _kept_layers_memory: DeviceMemory = CUDA_MEMORY
     _kept_count: int | None = None
     _keeps_layers = False
+    # HALO_SMPO_POLICY_GRAPHS: the flattened row padded to a bucket, the decoder replayed from CUDA graphs under
+    # ``captured``, the gradients added into fixed buffers.
+    _policy_graph_mode: PolicyGraphMode = "off"
+    _policy_forwards: CapturedTrainingForwards | None = None
+    _gradient_buffers: GradientBuffers | None = None
 
     def __init__(
         self,
@@ -258,6 +284,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         self.model.add_model_tags(self._tag_names)
         self._configure_distributed_modes()
         self._keeps_layers = self._resolve_kept_layers(model, args)
+        self._policy_graph_mode = self._resolve_policy_graphs(args)
 
     def compute_loss(
         self,
@@ -542,19 +569,33 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
                 lengths = lengths.tolist()
             if moved is not None:
                 input_ids, labels, lengths = moved.input_ids, moved.labels, moved.lengths
+        config = base_transformers_model(model).config
+        graphed = self._policy_graph_mode != "off" and model.training and torch.is_grad_enabled()
+        markers, layout, host_bounds = self._segment_markers, None, None
+        if graphed:
+            # The layout read off one host copy of the masks: padding needs the row's bounds on the host.
+            markers = self._row_markers()
+            masks = torch.stack([attention_mask.bool(), labels != LABEL_IGNORE_INDEX]).cpu()
+            host_layout = mask_layout(masks[0], masks[1], markers)
+            host_bounds, layout = host_layout.markers["cu_seq_lens_q"], host_layout.to(input_ids.device)
+            self._prepare_policy_graphs(model, input_ids.size(0))
         row = flatten_pairs(
             input_ids,
             attention_mask,
             labels,
             lengths,
-            config=base_transformers_model(model).config,
-            markers=self._segment_markers,
+            config=config,
+            markers=markers,
             scored_only=self._keeps_answer_logits,
+            layout=layout,
         )
-        targets, sequence = row.targets, row.sequence
-        sizes = (int(row.forward_kwargs["input_ids"].numel()), int(targets.numel()))
+        targets, sequence, forward_kwargs = row.targets, row.sequence, row.forward_kwargs
+        if host_bounds is not None and int(host_bounds[-1]) <= resolve_graphed_tokens():
+            bucket = resolve_row_bucket(int(host_bounds[-1]), len(host_bounds) - 1, resolve_bucket_granularity())
+            forward_kwargs = pad_flat_row(forward_kwargs, host_bounds, bucket)
+        sizes = (int(forward_kwargs["input_ids"].numel()), int(targets.numel()))
         with expert_load_token_weights(row.prompt_weights), self._keeping_layers(model, sizes):
-            flat_logits = model(**row.forward_kwargs, use_cache=False).logits
+            flat_logits = model(**forward_kwargs, use_cache=False).logits
 
         flat_mask = targets != LABEL_IGNORE_INDEX
         flat_logps = selective_logprobs(flat_logits, targets.masked_fill(~flat_mask, 0).unsqueeze(0))[0]
@@ -601,6 +642,77 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
                 "set gradient_checkpointing: true, and let SMPO flatten its pairs."
             )
         return bool(wanted)
+
+    def _resolve_policy_graphs(self, args: SMPOConfig) -> PolicyGraphMode:
+        """``HALO_SMPO_POLICY_GRAPHS``: off unless set; set where it cannot run, it refuses."""
+        mode = resolve_policy_graph_mode(SMPO_POLICY_GRAPHS_ENV)
+        if mode == "off":
+            return mode
+        why = None
+        if not (self._flattens_rows and self._keeps_answer_logits) or self._shares_prompts:
+            why = "SMPO pads only flattened rows that keep answer logits alone and share no prompt"
+        elif is_multi_rank_run():
+            why = "several ranks: SMPO keeps no gathered weights at fixed addresses"
+        else:
+            # SMPO has no reference pass, so none can replay the policy's graphs.
+            why = policy_graph_refusal(self.model, self.parallelism_config, args, multi_rank=False, has_reference=True)
+        if why is not None:
+            raise ValueError(f"{SMPO_POLICY_GRAPHS_ENV}={mode}: {why}.")
+        if is_global_main_process():
+            logger.info(
+                "SMPO pads its rows to %d-token buckets%s.",
+                resolve_bucket_granularity(),
+                " and replays its decoder from CUDA graphs" if mode == "captured" else "",
+            )
+        return mode
+
+    def _prepare_policy_graphs(self, model: nn.Module, rows: int) -> None:
+        """Each training step: the gradient buffers attached; under ``captured``, the decoder's graphs installed at the
+        first step and every bucket's pair captured at the second, once the kept layers' gate has measured a step."""
+        decoder = base_transformers_model(self.model).get_decoder()
+        if self._gradient_buffers is None:
+            self._gradient_buffers = GradientBuffers(
+                [parameter for parameter in decoder.parameters() if parameter.requires_grad]
+            )
+        self._gradient_buffers.attach()
+        if self._policy_graph_mode != "captured":
+            return
+        forwards = self._policy_forwards
+        if forwards is None:
+            self._policy_forwards = forwards = install_policy_graphs(decoder, plan_layers(self.model))
+            forwards.ready = False  # the first step runs eagerly, so the gate measures it
+            return
+        if forwards.ready:
+            if is_global_main_process() and self.state.global_step % 10 == 0:
+                logger.info(
+                    "SMPO policy graphs so far: %d replays, %d eager passes, %d pairs.",
+                    forwards.replays,
+                    forwards.eager_calls,
+                    forwards.trained_graph_count,
+                )
+            return
+        measured = self._kept_layers is not None and self._kept_layers.has_measured_step
+        if self._keeps_layers and not measured and self.state.global_step < 2:
+            return
+        forwards.ready = forwards.capturing = True
+        try:
+            # Largest first, each bucket keeping the layers the gate affords at its tokens. A row past the graphed
+            # tokens, or a bucket whose capture failed, runs eagerly.
+            buckets = synthetic_bucket_rows(self._row_markers(), rows, self.accelerator.device)
+            for bucket, padded in sorted(buckets, key=lambda item: -item[0].tokens):
+                with self._keeping_layers(model, (bucket.tokens, bucket.tokens)):
+                    model(**padded, use_cache=False)
+                forwards.clear_pending()
+        finally:
+            forwards.capturing = False
+        forwards.replays = forwards.eager_calls = 0
+        if is_global_main_process():
+            logger.info("SMPO captured %d trained decoder pairs of %d rows.", forwards.trained_graph_count, rows)
+
+    def _row_markers(self) -> SegmentMarkers:
+        return dataclasses.replace(
+            self._segment_markers, chunk_indices=has_gated_delta_net_layers(base_transformers_model(self.model).config)
+        )
 
     def _keeping_layers(self, model: nn.Module, sizes: tuple[int, int]):
         """COLLECTIVE on a training step with kept layers: every rank keeps the count the poorest one can afford. The

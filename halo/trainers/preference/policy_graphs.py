@@ -21,16 +21,17 @@ from halo.trainers.preference.reference_graphs import CapturedForwards, call_sig
 logger = logging.getLogger(__name__)
 
 POLICY_GRAPHS_ENV = "HALO_KTO_FSDP_GRAPH_BUFFERS"
+SMPO_POLICY_GRAPHS_ENV = "HALO_SMPO_POLICY_GRAPHS"
 PolicyGraphMode = Literal["off", "padded", "captured"]
 
 
-def resolve_policy_graph_mode() -> PolicyGraphMode:
+def resolve_policy_graph_mode(env: str = POLICY_GRAPHS_ENV) -> PolicyGraphMode:
     """Unset or ``0`` means ``off``; ``1`` means ``captured``. ``padded`` pads the policy rows and keeps the gradient
     buffers without capturing, so a run can tell what the padding changes from what the graphs do."""
-    given = env_str(POLICY_GRAPHS_ENV)
+    given = env_str(env)
     mode = {None: "off", "": "off", "0": "off", "1": "captured"}.get(given, given)
     if mode not in get_args(PolicyGraphMode):
-        raise ValueError(f"{POLICY_GRAPHS_ENV}={mode!r} is none of {(*get_args(PolicyGraphMode), '0', '1')}.")
+        raise ValueError(f"{env}={mode!r} is none of {(*get_args(PolicyGraphMode), '0', '1')}.")
     return cast(PolicyGraphMode, mode)
 
 
