@@ -186,7 +186,7 @@ class _NormResidual(torch.autograd.Function):
             s,
             t,
             grad_sum,
-            grad_normalized.contiguous() if pre else None,
+            grad_normalized.contiguous() if pre and grad_normalized is not None else None,
             dx,
             dr,
             dw,

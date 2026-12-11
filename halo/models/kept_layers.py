@@ -133,6 +133,7 @@ class KeptLayers:
             trained = [parameter for parameter in self.model.parameters() if parameter.requires_grad]
             local = [p.to_local() if hasattr(p, "to_local") else p for p in trained]
             self.gradient_bytes = sum(parameter.numel() * parameter.element_size() for parameter in local)
+        self._gradient_bytes: int = self.gradient_bytes
 
     def forecast(self, sizes: tuple[int, ...]) -> StepForecast:
         """Call between steps, with the last step's graph freed."""
@@ -141,7 +142,7 @@ class KeptLayers:
             first = next(n for n in range(1, count + 1) if set(self._kinds[-n:]) == set(self._kinds))
             return StepForecast(first, 0)
         grow = 1 + self.margin_share
-        peak = self.memory.allocated() + self.gradient_bytes + math.ceil(grow * _bound_with_fixed(self._rest, sizes))
+        peak = self.memory.allocated() + self._gradient_bytes + math.ceil(grow * _bound_with_fixed(self._rest, sizes))
         limit = self.memory.usable() - int(self.reserved_share * self.memory.total())
         kept = 0
         for kind in reversed(self._kinds):
@@ -213,6 +214,12 @@ def _matmul_policy(ctx, op, *args, **kwargs) -> CheckpointPolicy:
     return CheckpointPolicy.MUST_SAVE if op in SAVED_MATMUL_OPS else CheckpointPolicy.PREFER_RECOMPUTE
 
 
+class _SavingMatmuls(partial):
+    """A layer's checkpoint function that keeps its matrix products' outputs; the mark tells a second call it is done."""
+
+    _saves_matmuls = True
+
+
 def apply_saved_matmuls(model: torch.nn.Module) -> int:
     """Every checkpointed decoder layer of ``model`` keeps its matrix products' outputs and recomputes the rest; returns
     the layers changed. Idempotent. Raises on a reentrant checkpoint, which takes no selective policy."""
@@ -229,8 +236,7 @@ def apply_saved_matmuls(model: torch.nn.Module) -> int:
                 "Saved matmuls choose what a non-reentrant checkpoint keeps; set gradient_checkpointing_kwargs: "
                 "{use_reentrant: false}."
             )
-        saving = partial(function, context_fn=partial(create_selective_checkpoint_contexts, _matmul_policy))
-        saving._saves_matmuls = True
+        saving = _SavingMatmuls(function, context_fn=partial(create_selective_checkpoint_contexts, _matmul_policy))
         layer._gradient_checkpointing_func = saving
         changed += 1
     return changed

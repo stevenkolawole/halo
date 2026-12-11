@@ -78,4 +78,4 @@ def move_pairs(
     start = dist.get_rank() * batch_size
     costs = [chosen + rejected - max(prompt - 1, 0) for prompt, chosen, rejected in everyone]
     plan = plan_pairs(costs, ranks)
-    return everyone[start : start + pairs], plan and MovedPairs(input_ids, labels, everyone, plan)
+    return everyone[start : start + pairs], MovedPairs(input_ids, labels, everyone, plan) if plan else None
