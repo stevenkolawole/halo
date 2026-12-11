@@ -7,8 +7,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.distributed as dist
+from torch.utils._python_dispatch import TorchDispatchMode
 
-from halo.trainers.preference.smpo_objective import SMPOObjective, cp_quantile
+from halo.trainers.preference.smpo_objective import SMPOObjective, cp_quantile, selected_quantile
 from tests.common.gloo import run_gloo_ranks
 
 CP_WORLD_SIZE = 2
@@ -152,6 +153,34 @@ def test_the_clip_reproduces_both_selector_spellings(dtype):
         "rule, is supposed to be the only difference"
     )
     assert torch.equal(clipped[~loss_mask], logps[~loss_mask]), "a masked (padding) position was clipped"
+
+
+class _NoHostRead(TorchDispatchMode):
+    """Fails on an operator whose output size or value the host has to wait for."""
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        name = func._schema.name
+        assert name not in ("aten::nonzero", "aten::_local_scalar_dense", "aten::masked_select"), name
+        assert name != "aten::index" or all(i is None or i.dtype != torch.bool for i in args[1]), "index by a mask"
+        return func(*args, **(kwargs or {}))
+
+
+@pytest.mark.parametrize("q", [0.01, 0.02, 0.05, 0.5, 0.98])
+def test_the_quantile_under_a_mask_has_the_bits_of_the_quantile_of_the_selection(q):
+    generator = torch.Generator().manual_seed(3)
+    for count in [1, 2, 3, 49, 50, 51, 777, 4096, 30000]:
+        values = _rejected_logps(rows=1, seq=32768, seed=count)[0]
+        selected = torch.randperm(values.numel(), generator=generator) < count
+        with _NoHostRead():
+            found = selected_quantile(values, selected, q, None)
+        assert torch.equal(found, cp_quantile(values[selected], q, None)), count
+
+
+def test_nothing_selected_clips_nothing():
+    logps = _rejected_logps()
+    nothing = torch.zeros_like(logps, dtype=torch.bool)
+    clipped = _clipper(lower=0.02, upper=0.98).clip_log_probs(logps, nothing, torch.zeros(1, 1, dtype=torch.bool))
+    assert torch.equal(clipped, logps)
 
 
 def _cp_clip_worker(rank: int, out_path: str) -> None:

@@ -42,6 +42,16 @@ class EPGradSyncMixin:
         construction hooks never saw; returns how many."""
         return self._hook_dp_averaged_params()
 
+    def take_dp_averaged_params(self) -> list[torch.nn.Parameter]:
+        """Remove the in-backward hooks and return the parameters they averaged, for a caller that averages the
+        parameters of every layer in one collective."""
+        if not self._grad_sync_hooks:
+            return []
+        for hook in self._grad_sync_hooks:
+            hook.remove()
+        self._grad_sync_hooks.clear()
+        return [param for _, param in self._dp_averaged_named_params() if param.requires_grad]
+
     def synced_trainable_param_ids(self) -> set:
         """Ids of the trainable params this layer keeps DP/EP-consistent: all under the FSDP-sharded or deferred sweep,
         else the experts and adapters (the sweep's divide), router and replicated submodules (the router hook)."""

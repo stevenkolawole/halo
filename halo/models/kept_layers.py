@@ -134,6 +134,10 @@ class KeptLayers:
             local = [p.to_local() if hasattr(p, "to_local") else p for p in trained]
             self.gradient_bytes = sum(parameter.numel() * parameter.element_size() for parameter in local)
 
+    @property
+    def has_measured_step(self) -> bool:
+        return self._rest is not None
+
     def forecast(self, sizes: tuple[int, ...]) -> StepForecast:
         """Call between steps, with the last step's graph freed."""
         count = len(self.layers)

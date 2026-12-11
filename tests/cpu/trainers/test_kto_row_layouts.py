@@ -4,12 +4,15 @@ loss, every metric and every gradient. GatedDeltaNet's segment-aware kernels nee
 markers runs each document on its own."""
 
 import copy
+import itertools
 
 import pytest
 import torch
 import torch.distributed as dist
+import transformers
 from datasets import Dataset
-from transformers import Qwen3_5Config, Qwen3_5ForConditionalGeneration
+from fla.ops.utils import prepare_chunk_indices
+from transformers import Qwen3_5Config, Qwen3_5ForConditionalGeneration, masking_utils
 from transformers import modeling_flash_attention_utils as flash_utils
 from trl import KTOConfig
 
@@ -17,6 +20,7 @@ from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models import segment_markers
 from halo.models.attention.selection import effective_attn_implementation
 from halo.models.kept_layers import DeviceMemory
+from halo.trainers.preference import flat_kto
 from halo.trainers.preference.flat_kto import move_kto_rows
 from halo.trainers.preference.kto import DistributedKTOTrainer
 from halo.trainers.preference.moved_pairs import plan_pairs
@@ -114,6 +118,7 @@ def _step(trainer, batch):
     trainer._total_train_tokens = 0
     loss = trainer.compute_loss(trainer.model, batch)
     loss.backward()
+    trainer._record_pending_metrics()
     metrics = {name: values[-1] for name, values in trainer._metrics["train"].items()}
     return {"loss": loss.detach(), **metrics}, _gradients(trainer.model)
 
