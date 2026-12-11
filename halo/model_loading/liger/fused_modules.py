@@ -120,7 +120,34 @@ def _liger_rms_norm_class(original: type, *, offset: float, casting_mode: str) -
     return _rebrand(_LigerRMSNorm, original, "rms_norm")
 
 
+def quack_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    """``(offset + w) * x * rsqrt(mean(x²) + eps)`` in fp32, cast back to the activations' dtype (Liger's gemma mode),
+    forward and backward in quack's fused kernels."""
+    from quack.rmsnorm import rmsnorm  # CUDA only: imported where a norm runs
+
+    shape = hidden_states.shape
+    rows = hidden_states.reshape(-1, shape[-1])
+    out = rmsnorm(rows if rows.is_contiguous() else rows.contiguous(), self.weight, eps=self.variance_epsilon,
+                  weight_offset=self.offset)
+    return out.view(shape)
+
+
+def _quack_rms_norm_class(original: type, *, offset: float) -> type:
+    class _QuackRMSNorm(original):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.variance_epsilon, self.offset = _norm_epsilon(self), offset
+
+        forward = quack_rms_norm_forward
+
+    return _rebrand(_QuackRMSNorm, original, "rms_norm")
+
+
 def _rms_norm_class(original: type, spec: LigerFamilySpec) -> type:
+    if spec.rms_norm_kernel == "quack":
+        if spec.rms_norm_casting_mode != "gemma":
+            raise ValueError(f"LigerFamilySpec for {spec.model_types}: quack's RMSNorm runs in gemma mode only.")
+        return _quack_rms_norm_class(original, offset=spec.rms_norm_offset)
     if spec.rms_norm_kernel == "native":
         return _native_rms_norm_class(original, casting_mode=spec.rms_norm_casting_mode)
     return _liger_rms_norm_class(original, offset=spec.rms_norm_offset, casting_mode=spec.rms_norm_casting_mode)
@@ -254,6 +281,9 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
                 if spec.rms_norm_kernel == "native":
                     module.native_rms_casting_mode = spec.rms_norm_casting_mode
                     _bind_forward(module, native_rms_norm_forward)
+                elif spec.rms_norm_kernel == "quack":
+                    module.variance_epsilon, module.offset = _norm_epsilon(module), spec.rms_norm_offset
+                    _bind_forward(module, quack_rms_norm_forward)
                 else:
                     _configure_liger_rms_norm(
                         module, offset=spec.rms_norm_offset, casting_mode=spec.rms_norm_casting_mode

@@ -4,6 +4,7 @@ model."""
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Literal, get_args
 
@@ -12,8 +13,21 @@ _WITHHOLDABLE_UPSTREAM_ROLES = {"rms_norm": "rms_norm", "swiglu": "glu_mlp", "ge
 
 _RMS_NORM_CASTING_MODES = ("llama", "gemma")
 
-_RmsNormKernel = Literal["liger", "native"]
+_RmsNormKernel = Literal["liger", "native", "quack"]
 _RMS_NORM_KERNELS = get_args(_RmsNormKernel)
+QUACK_RMS_NORM_ENV = "HALO_QUACK_RMS_NORM"
+# Qwen3.5's plain norm on quack's fused RMSNorm (forward and backward) where the switch is set; Liger's otherwise.
+QWEN3_5_QUACK_RMS_NORM = (
+    {
+        "rms_norm": ("Qwen3_5RMSNorm",),
+        "rms_norm_offset": 1.0,
+        "rms_norm_casting_mode": "gemma",
+        "rms_norm_kernel": "quack",
+        "upstream_off": ("rms_norm",),
+    }
+    if os.environ.get(QUACK_RMS_NORM_ENV, "0") == "1"
+    else {}
+)
 
 
 @dataclass(frozen=True)
@@ -201,6 +215,8 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         model_types=("qwen3_5", "qwen3_5_text"),
         modeling_module="transformers.models.qwen3_5.modeling_qwen3_5",
         gated_rms_norm=("Qwen3_5RMSNormGated",),
+        # Under HALO_QUACK_RMS_NORM the toolkit takes the plain norm from upstream: `(1 + w)` in fp32, on quack.
+        **QWEN3_5_QUACK_RMS_NORM,
         delegates_to_upstream=True,
     ),
     # Upstream's `swiglu` would also put `LigerExperts` in place of the routed experts, which the EP layer or the
