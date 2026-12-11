@@ -89,14 +89,15 @@ def padding_tokenizer() -> MagicMock:
 
 
 def _attend(q, k, v, *, softmax_scale, causal, window_size, softcap):
-    seq, heads = q.shape[0], q.shape[1]
+    """With more keys than queries, the causal mask and the window align bottom-right, as the flash kernels do."""
+    seq, keys, heads = q.shape[0], k.shape[0], q.shape[1]
     k = k.repeat_interleave(heads // k.shape[1], dim=1)
     v = v.repeat_interleave(heads // v.shape[1], dim=1)
     scores = torch.einsum("qhd,khd->hqk", q.float(), k.float()) * (softmax_scale or q.shape[-1] ** -0.5)
     if softcap:
         scores = softcap * torch.tanh(scores / softcap)
-    offset = torch.arange(seq)[:, None] - torch.arange(seq)[None, :]
-    allowed = offset >= 0 if causal else torch.ones(seq, seq, dtype=torch.bool)
+    offset = torch.arange(keys - seq, keys)[:, None] - torch.arange(keys)[None, :]
+    allowed = offset >= 0 if causal else torch.ones(seq, keys, dtype=torch.bool)
     if window_size[0] >= 0:
         allowed = allowed & (offset <= window_size[0])
     scores = scores.masked_fill(~allowed, float("-inf"))
@@ -132,10 +133,13 @@ class ReferenceFlash:
         self.calls.append(
             ("varlen", cu_seqlens_q.tolist(), cu_seqlens_k.tolist(), max_seqlen_q, max_seqlen_k, window_size, softcap)
         )
-        bounds = cu_seqlens_q.tolist()
+        queries, keys = cu_seqlens_q.tolist(), cu_seqlens_k.tolist()
         options = {"softmax_scale": softmax_scale, "causal": causal, "window_size": window_size, "softcap": softcap}
         return torch.cat(
-            [_attend(q[a:b], k[a:b], v[a:b], **options) for a, b in zip(bounds[:-1], bounds[1:], strict=True)]
+            [
+                _attend(q[a:b], k[c:d], v[c:d], **options)
+                for a, b, c, d in zip(queries[:-1], queries[1:], keys[:-1], keys[1:], strict=True)
+            ]
         )
 
     def dense(

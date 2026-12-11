@@ -31,7 +31,9 @@ from halo.distributed.kept_gathers import (
 )
 from halo.env import env_flag
 from halo.hardware import supports_flash_attention
+from halo.model_loading.dtype import resolve_training_dtype
 from halo.model_loading.model_preparation import apply_family_patches
+from halo.model_loading.parallel.whole_model import warm_tree_attention_kernels
 from halo.models.attention.layout import has_gated_delta_net_layers
 from halo.models.attention.selection import (
     effective_attn_implementation,
@@ -39,13 +41,26 @@ from halo.models.attention.selection import (
     has_head_dim_beyond_flash,
     is_flash_attn_implementation,
 )
+from halo.models.attention.tree import install_tree_attention, resolve_tree_plan_options
+from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.models.gradient_checkpointing_plan import plan_layers
+from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.kept_layers import CUDA_MEMORY, DeviceMemory, KeptLayers
 from halo.models.segment_markers import SegmentMarkers, segment_marker_kwargs, send_marker_kwargs
 from halo.runtime.collectives import all_gather_cat
 from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 from halo.trainers.preference.flat_logits import scoring_flat_logits, stand_in
+from halo.trainers.preference.kto_prompt_fork import (
+    PROMPT_FORK_ENV,
+    PromptForkMode,
+    RowSet,
+    build_forked_reference_row,
+    build_kl_resume_row,
+    build_prompt_states,
+    resolve_kl_prompts,
+    resolve_prompt_fork_mode,
+)
 from halo.trainers.preference.moved_pairs import plan_pairs
 from halo.trainers.preference.pair_rows import (
     FlatRow,
@@ -95,6 +110,8 @@ FLAT_LOGPROBS_ENV = "HALO_KTO_FLAT_LOGPROBS"
 HOST_LAYOUT_ENV = "HALO_KTO_HOST_LAYOUT"
 # The batch columns the step's layout and row sets are read off, besides the masks of each set of rows.
 _LABEL = "label"
+# The host copy's per-pair verdict that answer row j and KL row j hold the same prompt, read under the prompt fork.
+_SAME_PROMPT = "KL_same_prompt"
 # TRL's batch columns its KTO loss does not hand the model (``_non_model_keys`` in its ``_compute_loss``).
 _NON_MODEL_KEYS = frozenset(
     {
@@ -121,6 +138,20 @@ class _CutRows(NamedTuple):
     last_column: int
     masks_completion_mask: torch.Tensor  # ``completion_mask`` where the masks were read (the host, with a host copy)
     host_cu_seq_lens: torch.Tensor | None  # the row's varlen set on the host, when the layout was read there
+    host_rows: RowSet | None  # the rows as the prompt fork reads them, when the layout was read on the host
+
+
+class _ForkStep:
+    """A step's prompt fork: its rows, the policy's recorded prompt states, and the reference's KL logits from the
+    joined forward until the loss reads them."""
+
+    def __init__(self, answers: _CutRows, kl: _CutRows, prompts: list[int]):
+        self.answers, self.kl, self.prompts = answers, kl, prompts
+        self.rows = (answers.host_rows, kl.host_rows)
+        self.states = None
+        self.reference_joined = False
+        self.joined_answers = 0
+        self.reference_kl_logits: torch.Tensor | None = None
 
 
 class FlatKTOMixin:
@@ -147,6 +178,10 @@ class FlatKTOMixin:
     # The policy's FSDP2 groups, kept gathered under ``captured`` on several ranks, and where their weights sit.
     _kept_groups: list | None = None
     _kept_addresses: tuple[int, ...] | None = None
+    _reference_graphs_explicit = False
+    _prompt_fork: PromptForkMode = "off"
+    # Under the prompt fork, the step's rows and states while its loss runs.
+    _fork_step: _ForkStep | None = None
 
     def __init__(self, *args, kept_layers_per_step: bool | None = None, **kwargs):
         self.kept_layers_per_step = kept_layers_per_step
@@ -178,10 +213,12 @@ class FlatKTOMixin:
                 logger.info("KTO evens out rows across ranks: a row may train away from the rank that drew it.")
         self._configure_reference_graphs(refusal)
         self._configure_policy_graphs(refusal)
+        self._configure_prompt_fork(refusal)
         super()._configure_distributed_modes()
 
     def _configure_reference_graphs(self, refusal: str | None) -> None:
         mode, explicit = resolve_reference_graph_mode()
+        self._reference_graphs_explicit = explicit
         if mode == "off":
             return
         why = None
@@ -235,6 +272,49 @@ class FlatKTOMixin:
                 "KTO pads its policy rows to %d-token buckets and keeps its gradients in fixed buffers%s.",
                 resolve_bucket_granularity(),
                 " and replays the policy's passes from CUDA graphs" if mode == "captured" else "",
+            )
+
+    def _configure_prompt_fork(self, refusal: str | None) -> None:
+        """COLLECTIVE when on (the tree kernels' warm-up)."""
+        mode = resolve_prompt_fork_mode()
+        if mode == "off":
+            return
+        why = refusal and f"the rows stay padded ({refusal})"
+        if why is None and not env_flag(HOST_LAYOUT_ENV, default=True):
+            why = f"{HOST_LAYOUT_ENV}=0 leaves the rows' layout on the device, and the fork plans them on the host"
+        if why is None and (self.ref_model is None or self.precompute_ref_logps):
+            why = "no reference model of its own runs a forward"
+        if why is None and not getattr(self, "calculate_KL", False):
+            why = f"the {self.loss_type} loss has no KL rows"
+        if why is None and mode == "both" and self._policy_graph_mode == "captured":
+            why = (
+                f"{POLICY_GRAPHS_ENV}=captured replays the policy's answer forward from a CUDA graph, where no wrapper "
+                f"records its prompt states; set {POLICY_GRAPHS_ENV}=padded or {PROMPT_FORK_ENV}=reference"
+            )
+        if why is None and self._reference_graphs_explicit and self._reference_graph_mode != "off":
+            why = f"{REFERENCE_GRAPHS_ENV}={self._reference_graph_mode} pads the reference rows the fork joins into a tree"
+        if why is None:
+            try:
+                for model in self._scored_models():
+                    install_tree_attention(base_transformers_model(model), "gather")
+            except ValueError as exc:
+                why = str(exc)
+        if why is not None:
+            raise ValueError(f"{PROMPT_FORK_ENV}={mode} forks KTO's prompts, but {why}. Unset it.")
+        self._reference_graph_mode = "off"
+        warm_tree_attention_kernels(self.ref_model, dtype=resolve_training_dtype(self.args), full_form="gather")
+        layers = decoder_layers(backbone_with_layers(base_transformers_model(self.model)))
+        self._fork_layer_counts = (
+            sum(hasattr(layer, "self_attn") for layer in layers),
+            sum(hasattr(layer, "linear_attn") for layer in layers),
+        )
+        self._prompt_fork = mode
+        if is_global_main_process():
+            logger.info(
+                "KTO forks each prompt: the reference runs answer row j and KL row j from one copy of it%s.",
+                ", and the policy's KL rows resume from the prompt states its answer forward records"
+                if mode == "both"
+                else "",
             )
 
     def _varlen_in_place_of_sdpa(self) -> bool:
@@ -301,7 +381,7 @@ class FlatKTOMixin:
         if not self._flattens_rows or return_outputs:
             return super()._compute_loss(model, inputs, return_outputs)
         if self._moves_rows and self.model.training:
-            inputs = move_kto_rows(inputs, self._train_batch_size)
+            inputs = move_kto_rows(inputs, self._train_batch_size, joined=self._prompt_fork != "off")
         host = self._host_masks(inputs)
         if self._reference_graph_mode == "captured" and self._reference_forwards is None:
             self.warm_reference_graphs(len(inputs[_LABEL]))
@@ -347,11 +427,17 @@ class FlatKTOMixin:
         labels = batch[_LABEL]
         num_chosen = labels.sum().to(device)
         num_rejected = (len(labels) - num_chosen).to(device)
+        fork = self._fork_step
         with fp32_trl_logprobs(self._compute_kl_logps):
-            KL_logps = self._compute_kl_logps(model, batch)
             model_kwargs = {name: value for name, value in batch.items() if name not in _NON_MODEL_KEYS}
             model_kwargs["use_cache"] = False
-            outputs = model(**model_kwargs)
+            if fork is not None and self._prompt_fork == "both":
+                # The KL rows resume from the prompt states the answer forward records; neither takes the other's input.
+                outputs = model(**model_kwargs)
+                KL_logps = self._compute_kl_logps(model, batch)
+            else:
+                KL_logps = self._compute_kl_logps(model, batch)
+                outputs = model(**model_kwargs)
             shift_logits = outputs.logits[:, :-1, :]
             per_token_logps, per_token_entropies = fp32_logprobs_and_entropy(
                 shift_logits,
@@ -382,6 +468,15 @@ class FlatKTOMixin:
                         with use_adapter(unwrapped, adapter_name=adapter):
                             ref_KL_logps = self._compute_kl_logps(self.model, batch)
                             ref_outputs = self.model(**model_kwargs)
+                    elif fork is not None:
+                        fork.reference_joined = True
+                        ref_outputs = self.ref_model(**model_kwargs)
+                        # TRL's _compute_kl_logps on the KL rows' logits of the joined forward.
+                        ref_KL_logps = fp32_selective_logprobs(
+                            fork.reference_kl_logits[:, :-1, :],
+                            batch[f"{_KL}input_ids"][:, 1:],
+                            row_mask=batch[f"{_KL}completion_mask"][:, 1:],
+                        ).sum(-1)
                     else:
                         ref_KL_logps = self._compute_kl_logps(self.ref_model, batch)
                         ref_outputs = self.ref_model(**model_kwargs)
@@ -629,11 +724,15 @@ class FlatKTOMixin:
             for name in ("attention_mask", "completion_mask")
         ]
         tensors = [*(inputs[name] for name in names), torch.as_tensor(inputs[_LABEL], device=inputs[names[0]].device)]
+        names.append(_LABEL)
+        if self._prompt_fork != "off" and f"{_KL}input_ids" in inputs:
+            tensors.append(_same_prompts(inputs))
+            names.append(_SAME_PROMPT)
         joined = torch.cat([tensor.reshape(-1).long() for tensor in tensors]).cpu()
         pieces = joined.split([tensor.numel() for tensor in tensors])
         return {
             name: piece.view(tensor.shape).to(tensor.dtype)
-            for name, piece, tensor in zip([*names, _LABEL], pieces, tensors, strict=True)
+            for name, piece, tensor in zip(names, pieces, tensors, strict=True)
         }
 
     def _keeping_layers(self, model, masks: dict[str, torch.Tensor]):
@@ -680,6 +779,11 @@ class FlatKTOMixin:
             answers |= {f"{prefix}input_ids": cut.input_ids, f"{prefix}completion_mask": cut.completion_mask}
             if host is not None:
                 host[f"{prefix}completion_mask"] = cut.masks_completion_mask
+        step = None
+        if self._prompt_fork != "off" and host is not None and len(cuts) == 2:
+            same = host[_SAME_PROMPT].bool().tolist()
+            step = _ForkStep(*cuts, resolve_kl_prompts(cuts[0].host_rows, cuts[1].host_rows, same))
+        plan_options = resolve_tree_plan_options(self.model.config) if step is not None else None
 
         def flatten(model, args, kwargs):
             given = args[0] if args else kwargs["input_ids"]
@@ -689,24 +793,53 @@ class FlatKTOMixin:
                 raise RuntimeError(
                     "TRL's KTO loss forwards rows other than its batch's. Re-audit FlatKTOMixin against it."
                 )
-            running.append(cut)
             kept = {name: value for name, value in kwargs.items() if name not in ("input_ids", "attention_mask")}
-            row = cut.row.forward_kwargs
-            padded = self._reference_graph_mode if model is self.ref_model else self._policy_graph_mode
-            if padded != "off":
-                row = self._padded_row(cut)
+            kind = None
+            if step is not None and model is self.ref_model and step.reference_joined:
+                ids = (inputs["input_ids"], inputs[f"{_KL}input_ids"])
+                row, step.joined_answers = build_forked_reference_row(
+                    *step.rows, step.prompts, ids, plan_options=plan_options
+                )
+                kind = "joined"
+            elif step is not None and self._prompt_fork == "both" and model is not self.ref_model and cut is step.kl:
+                if step.states is None:
+                    raise RuntimeError(
+                        "KTO's policy KL rows ran before its answer rows recorded their prompts. Re-audit "
+                        "FlatKTOMixin._deferred_metrics_loss."
+                    )
+                window = plan_options["sliding_window"]
+                row = build_kl_resume_row(
+                    step.states, step.rows[1], step.prompts, inputs[f"{_KL}input_ids"], sliding_window=window
+                )
+            else:
+                padded = self._reference_graph_mode if model is self.ref_model else self._policy_graph_mode
+                row = cut.row.forward_kwargs if padded == "off" else self._padded_row(cut)
+                if step is not None and self._prompt_fork == "both" and model is not self.ref_model:
+                    device = cut.input_ids.device
+                    step.states = build_prompt_states(
+                        step.rows[0], conv_kernel=plan_options["conv_kernel"], device=device
+                    )
+                    step.states.recording = True
+                    row, kind = {**row, TREE_ATTENTION_KEY: step.states.capture_plan()}, "record"
+            running.append((cut, kind))
             # With a cache, transformers builds a dense kernel's mask without the document borders, and TRL's reference
             # scoring leaves use_cache to the config.
             return (), kept | row | {"use_cache": False}
 
-        def restore(model, args, outputs):
-            cut, logits = running.pop(), outputs.logits
+        def scored(cut: _CutRows, logits: torch.Tensor) -> torch.Tensor:
             if flat_scores:
-                outputs.logits = stand_in(logits[0], cut.place, tuple(cut.input_ids.shape), cut.last_column)
-            else:
-                outputs.logits = logits.new_zeros(*cut.input_ids.shape, logits.size(-1)).index_put(
-                    cut.place, logits[0]
-                )
+                return stand_in(logits, cut.place, tuple(cut.input_ids.shape), cut.last_column)
+            return logits.new_zeros(*cut.input_ids.shape, logits.size(-1)).index_put(cut.place, logits)
+
+        def restore(model, args, outputs):
+            (cut, kind), logits = running.pop(), outputs.logits[0]
+            if kind == "record":
+                step.states.recording = False
+                step.states.verify_recorded(*self._fork_layer_counts)
+            if kind == "joined":  # the answers' logits, then the KL rows'
+                step.reference_kl_logits = scored(step.kl, logits[step.joined_answers :])
+                logits = logits[: step.joined_answers]
+            outputs.logits = scored(cut, logits)
             return outputs
 
         # TRL's log-prob functions score the flattened logits behind a stand-in, so no padded logits plane is built.
@@ -721,10 +854,12 @@ class FlatKTOMixin:
                 model.register_forward_pre_hook(flatten, with_kwargs=True),
                 model.register_forward_hook(restore),
             ]
+        self._fork_step = step
         try:
             with scoring_flat_logits() if flat_scores else nullcontext():
                 yield answers
         finally:
+            self._fork_step = None
             for hook in hooks:
                 hook.remove()
 
@@ -777,6 +912,9 @@ class FlatKTOMixin:
         scored = layout.tokens[layout.scoring]
         sequence = scored // input_ids.size(1)
         column = scored % input_ids.size(1) - starts[sequence]
+        host_rows = None
+        if scored.device.type == "cpu":
+            host_rows = RowSet(lengths.tolist(), starts.tolist(), scored.numpy(), input_ids.size(1))
         return _CutRows(
             input_ids.gather(1, columns.to(device, non_blocking=True)),
             cut_completion_mask.to(device, non_blocking=True),
@@ -785,29 +923,46 @@ class FlatKTOMixin:
             int(column.max()) if column.numel() else -1,
             cut_completion_mask,
             host_cu_seq_lens,
+            host_rows,
         )
 
 
-def move_kto_rows(batch: dict[str, torch.Tensor], batch_size: int) -> dict[str, torch.Tensor]:
+def _same_prompts(inputs: dict[str, torch.Tensor]) -> torch.Tensor:
+    """Per pair, on the device: answer row j and KL row j hold the same prompt but its last token."""
+    cores = [
+        (inputs[f"{prefix}attention_mask"].sum(dim=1) - inputs[f"{prefix}completion_mask"].sum(dim=1) - 1).clamp(min=0)
+        for prefix in (_ANSWERS, _KL)
+    ]
+    answers, kl = inputs["input_ids"], inputs[f"{_KL}input_ids"]
+    width = min(answers.size(1), kl.size(1))
+    inside = torch.arange(width, device=answers.device) < cores[0].unsqueeze(1)
+    return ((answers[:, :width] == kl[:, :width]) | ~inside).all(dim=1) & (cores[0] == cores[1])
+
+
+def move_kto_rows(batch: dict[str, torch.Tensor], batch_size: int, *, joined: bool = False) -> dict[str, torch.Tensor]:
     """COLLECTIVE over the default group. ``batch`` with the rows this rank trains in place of its own. Every rank keeps
     its number of rows, so TRL's mean over a rank's rows, averaged over ranks, stays the mean over the step's rows. The
-    KL rows enter the loss through one mean over the step, so they are dealt apart from the answers. One host read."""
+    KL rows enter the loss through one mean over the step, so they are dealt apart from the answers, unless ``joined``:
+    then KL row j goes with answer row j, whose prompt it shares, at their summed cost. One host read."""
     ranks, rows = dist.get_world_size(), batch["input_ids"].size(0)
     prefixes = [prefix for prefix in (_ANSWERS, _KL) if f"{prefix}input_ids" in batch]
     lengths = torch.stack([batch[f"{prefix}attention_mask"].sum(dim=1) for prefix in prefixes], dim=1)
     everyone = all_gather_cat(F.pad(lengths, (0, 0, 0, batch_size - rows)), 0, None, ranks).tolist()
     moved = dict(batch)
-    for prefix, costs in zip(prefixes, map(list, zip(*everyone, strict=True)), strict=True):
+    own = dict(zip(prefixes, map(list, zip(*everyone, strict=True)), strict=True))
+    deals = [(None, [sum(row) for row in everyone])] if joined else list(own.items())
+    for prefix, costs in deals:
         plan = plan_pairs(costs, ranks, equal_counts=True)
         if plan is None:
             continue
-        mine, width = plan[dist.get_rank()], max(costs)
+        mine = plan[dist.get_rank()]
         index = torch.tensor(mine, device=lengths.device)
         for name, value in batch.items():
-            if ("KL_" in name) != (prefix == _KL):
+            if prefix is not None and ("KL_" in name) != (prefix == _KL):
                 continue
+            widths = own[_KL if "KL_" in name else _ANSWERS]
             if value.dim() == 2:
-                value = F.pad(value, (0, width - value.size(1)))
+                value = F.pad(value, (0, max(widths) - value.size(1)))
             value = all_gather_cat(value.contiguous(), 0, None, ranks)[index]
-            moved[name] = value[:, : max(costs[row] for row in mine)] if value.dim() == 2 else value
+            moved[name] = value[:, : max(widths[row] for row in mine)] if value.dim() == 2 else value
     return moved
