@@ -190,6 +190,10 @@ class CapturedForwards:
     def graph_count(self) -> int:
         return len(self._graphs)
 
+    def clear(self) -> None:
+        """Forget every graph, for weights that moved; later calls capture again while :attr:`capturing` is set."""
+        self._graphs.clear()
+
     def _capture(self, key: tuple, args: tuple, kwargs: dict):
         current = torch.cuda.current_stream()
         self._stream.wait_stream(current)

@@ -21,6 +21,14 @@ from trl.trainer.kto_trainer import DataCollatorForUnpairedPreference
 from trl.trainer.utils import use_adapter
 
 from halo.data.completion_spans import completion_labels
+from halo.distributed.fsdp import fsdp2_param_groups
+from halo.distributed.kept_gathers import (
+    gathered_addresses,
+    gathered_trainable_parameters,
+    keep_gathered,
+    reductions_held,
+    regather_in_place,
+)
 from halo.env import env_flag
 from halo.hardware import supports_flash_attention
 from halo.model_loading.model_preparation import apply_family_patches
@@ -31,8 +39,8 @@ from halo.models.attention.selection import (
     has_head_dim_beyond_flash,
     is_flash_attn_implementation,
 )
-from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.gradient_checkpointing_plan import plan_layers
+from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.kept_layers import CUDA_MEMORY, DeviceMemory, KeptLayers
 from halo.models.segment_markers import SegmentMarkers, segment_marker_kwargs, send_marker_kwargs
 from halo.runtime.collectives import all_gather_cat
@@ -133,6 +141,9 @@ class FlatKTOMixin:
     # The policy decoder's forward under ``captured``, and the policy's kept gradients, built at the first training step.
     _policy_forwards: CapturedTrainingForwards | None = None
     _gradient_buffers: GradientBuffers | None = None
+    # The policy's FSDP2 groups, kept gathered under ``captured`` on several ranks, and where their weights sit.
+    _kept_groups: list | None = None
+    _kept_addresses: tuple[int, ...] | None = None
 
     def __init__(self, *args, kept_layers_per_step: bool | None = None, **kwargs):
         self.kept_layers_per_step = kept_layers_per_step
@@ -292,9 +303,13 @@ class FlatKTOMixin:
         if self._reference_graph_mode == "captured" and self._reference_forwards is None:
             self.warm_reference_graphs(len(inputs[_LABEL]))
         if self._policy_graph_mode != "off" and model.training and torch.is_grad_enabled():
-            self._attach_gradient_buffers()
+            if self._policy_graph_mode == "captured" and self._kept_groups is None and fsdp2_param_groups(self.model):
+                self._keep_policy_gathered()
+            attached = self._attach_gradient_buffers()
             if self._policy_graph_mode == "captured" and self._policy_forwards is None:
                 self.warm_policy_graphs(len(inputs[_LABEL]))
+            if self._policy_forwards is not None:
+                self._policy_forwards.ready = attached and self._kept_weights_in_place()
             if self._policy_forwards is not None and is_global_main_process():
                 forwards = self._policy_forwards
                 logger.info(
@@ -476,13 +491,46 @@ class FlatKTOMixin:
         if is_global_main_process():
             logger.info("KTO captured %d reference graphs of %d rows.", forwards.graph_count, rows)
 
-    def _attach_gradient_buffers(self) -> None:
-        if self._gradient_buffers is None:
+    def _keep_policy_gathered(self) -> None:
+        """COLLECTIVE (from the first optimizer step on): FSDP2 keeps the policy's weights gathered, and each optimizer
+        step gathers the new shards into the same storage, so the captured graphs read the current weights."""
+        self._kept_groups = keep_gathered(self.model)
+        groups = self._kept_groups
+        self.optimizer.register_step_post_hook(lambda *_: regather_in_place(groups))
+        if is_global_main_process():
+            logger.info("KTO keeps the policy's %d FSDP2 groups gathered at fixed addresses.", len(groups))
+
+    def _kept_weights_in_place(self) -> bool:
+        """Whether the gathered weights sit where the trained graphs were captured; drops the graphs when they moved."""
+        if self._kept_groups is None:
+            return True
+        addresses = gathered_addresses(self._kept_groups)
+        if addresses is None:
+            return False
+        if self._kept_addresses is not None and addresses != self._kept_addresses:
+            self._policy_forwards.drop_graphs()
+        self._kept_addresses = addresses
+        return True
+
+    def _attach_gradient_buffers(self) -> bool:
+        """Attach the kept gradient buffers; ``False`` while FSDP2 has not gathered the policy yet (its first step)."""
+        if self._kept_groups is not None:
+            # Every gathered weight that trains, the root's too: the decoder's final norm sits in the root's group.
+            trained = gathered_trainable_parameters(self._kept_groups)
+            if trained is None:
+                return False
+            if self._gradient_buffers is not None and any(
+                kept is not now for kept, now in zip(self._gradient_buffers.parameters, trained, strict=True)
+            ):
+                self._gradient_buffers = None
+        else:
             # The decoder's only: a vision tower a text step never reaches keeps no gradient, as eagerly.
             decoder = base_transformers_model(self.model).get_decoder()
             trained = [parameter for parameter in decoder.parameters() if parameter.requires_grad]
+        if self._gradient_buffers is None:
             self._gradient_buffers = GradientBuffers(trained)
         self._gradient_buffers.attach()
+        return True
 
     def warm_policy_graphs(self, rows: int) -> None:
         """Capture the policy decoder's no-grad forward at every bucket of ``rows`` documents up to the graphed tokens, on
@@ -492,6 +540,9 @@ class FlatKTOMixin:
         layers = plan_layers(self.model)
         forwards = install_policy_graphs(module, layers)
         self._policy_forwards = forwards
+        if self._kept_groups is not None:
+            groups = self._kept_groups
+            forwards.capture_context = lambda: reductions_held(groups)
         granularity, device = resolve_bucket_granularity(), self.accelerator.device
         largest = resolve_row_bucket(resolve_graphed_tokens(), rows, granularity).tokens
         markers = dataclasses.replace(
@@ -522,7 +573,6 @@ class FlatKTOMixin:
         # pair in place, so the step replays from its first occurrence.
         forwards.lazy = True
         forwards.replays = forwards.eager_calls = 0
-        torch._foreach_zero_(self._gradient_buffers.buffers)
         if is_global_main_process():
             logger.info(
                 "KTO captured %d policy graphs of %d rows, %d of them trained pairs.",
@@ -645,7 +695,9 @@ class FlatKTOMixin:
         """The flattened row, padded to its bucket; unpadded beyond the graphed tokens."""
         lengths = cut.host_cu_seq_lens
         if lengths is None:
-            raise RuntimeError(f"{REFERENCE_GRAPHS_ENV} and {POLICY_GRAPHS_ENV} need the row's layout read on the host.")
+            raise RuntimeError(
+                f"{REFERENCE_GRAPHS_ENV} and {POLICY_GRAPHS_ENV} need the row's layout read on the host."
+            )
         tokens = int(lengths[-1])
         if tokens > resolve_graphed_tokens():
             return cut.row.forward_kwargs

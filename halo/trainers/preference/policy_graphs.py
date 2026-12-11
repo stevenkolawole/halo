@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Literal, cast, get_args
 
@@ -14,6 +15,7 @@ import torch
 import torch.nn as nn
 
 from halo.env import env_str
+from halo.runtime.ranks import get_local_world_size
 from halo.trainers.preference.reference_graphs import CapturedForwards, call_signature, distinct_tensors
 
 logger = logging.getLogger(__name__)
@@ -113,6 +115,11 @@ class CapturedTrainingForwards:
         # Under ``lazy``, a trained call whose signature (bucket and checkpoint pattern) has no pair yet is captured in
         # the step itself, then replayed for that step, up to ``max_pairs`` pairs.
         self.lazy = False
+        # Set by the trainer each step: the gradient buffers are attached and the gathered weights sit where the graphs
+        # were captured. Until then every call runs eagerly.
+        self.ready = True
+        # A context held around every capture; the trainer holds FSDP2's reductions there on several ranks.
+        self.capture_context: Callable[[], Any] = nullcontext
         self.max_pairs = 64
         self.replays = 0
         self.eager_calls = 0
@@ -135,6 +142,8 @@ class CapturedTrainingForwards:
         return len(self._pairs)
 
     def __call__(self, *args, **kwargs):
+        if not self.ready:
+            return self._forward(*args, **kwargs)
         if not torch.is_grad_enabled():
             return self.no_grad(*args, **kwargs)
         if args or kwargs.get("input_ids") is None and kwargs.get("inputs_embeds") is None:
@@ -147,15 +156,29 @@ class CapturedTrainingForwards:
         key = self._key(kwargs)
         pair = self._pairs.get(key) if key is not None else None
         if pair is None:
-            if key is not None and key not in self._failed and (self.capturing or self.lazy and len(self._pairs) < self.max_pairs):
+            if (
+                key is not None
+                and key not in self._failed
+                and (self.capturing or self.lazy and len(self._pairs) < self.max_pairs)
+            ):
                 try:
-                    return self._capture(key, kwargs)
+                    with self.capture_context():
+                        pair = self._capture(key, kwargs)
+                    return self._replay(pair, kwargs)
                 except Exception:  # noqa: BLE001 -- a signature that cannot be captured runs eagerly from then on
                     self._failed.add(key)
                     logger.exception("Capturing a trained policy pass failed; its call signature runs eagerly.")
                     torch.cuda.synchronize()
             return self._eager(key, args, kwargs)
         return self._replay(pair, kwargs)
+
+    def drop_graphs(self) -> None:
+        """Forget every graph, trained and no-grad: the weights they read moved (a save or an evaluation resharded
+        them). Both kinds are captured again in the steps that need them."""
+        logger.info("The policy's gathered weights moved; its %d graphs are captured again.", self.graph_count)
+        self._pairs.clear()
+        self.no_grad.clear()
+        self.no_grad.capturing = True
 
     def clear_pending(self) -> None:
         """Forget replayed forwards whose backward never ran (the warm-up's, which only capture)."""
@@ -186,7 +209,7 @@ class CapturedTrainingForwards:
     def _capture(self, key: tuple, kwargs: dict):
         """A local forward and backward on the capture stream first (loading and tuning the kernels of both; its
         gradients add zero, the incoming gradient being zero), then the forward and the backward captured on tensors of
-        their own. Then replays the new pair on the caller's tensors, so the call returns its real output and its
+        their own. The caller then replays the new pair on its own tensors, so the call returns its real output and its
         backward its real gradients."""
         if self._stream is None:
             self._pool, self._stream = torch.cuda.graph_pool_handle(), torch.cuda.Stream()
@@ -221,8 +244,7 @@ class CapturedTrainingForwards:
             raise RuntimeError("The captured policy backward gave its input embeddings no gradient.")
         pair = _Pair(forward_graph, backward_graph, inputs, embeddings, hidden, grad, type(outputs))
         self._pairs[key] = pair
-        del warm
-        return self._replay(pair, kwargs)
+        return pair
 
 
 def install_policy_graphs(module: nn.Module, layers: list[nn.Module]) -> CapturedTrainingForwards:
@@ -235,8 +257,8 @@ def install_policy_graphs(module: nn.Module, layers: list[nn.Module]) -> Capture
 def policy_graph_refusal(
     model: nn.Module, parallelism_config: Any, args: Any, *, multi_rank: bool, has_reference: bool
 ) -> str | None:
-    """Why the policy's passes cannot replay from graphs here, or ``None``. Dense models on one card only: on several
-    cards FSDP2 gathers the weights inside the forward, which a replay would skip."""
+    """Why the policy's passes cannot replay from graphs here, or ``None``. Dense models, on one card or on plain FSDP2
+    within one node, where the weights stay gathered at fixed addresses (``halo.distributed.kept_gathers``)."""
     config = model.config.get_text_config() if hasattr(model.config, "get_text_config") else model.config
     for name in ("num_experts", "num_local_experts", "n_routed_experts", "moe_num_experts"):
         if getattr(config, name, None):
@@ -245,8 +267,12 @@ def policy_graph_refusal(
         size = getattr(parallelism_config, name, 1) or 1
         if size > 1:
             return f"{name}={size}: only plain data parallelism keeps the policy's kernels fixed"
-    if multi_rank:
-        return "several ranks: FSDP2 gathers the policy's weights inside its forward (fixed buffers not yet built)"
+    if multi_rank and torch.distributed.get_world_size() != get_local_world_size():
+        return "several nodes: the gathered weights are kept only on plain FSDP2 within one node"
+    if multi_rank and getattr(args, "gradient_accumulation_steps", 1) > 1:
+        return (
+            "gradient accumulation: FSDP2 holds the unreduced gradients outside the fixed buffers between micro-steps"
+        )
     if getattr(args, "use_peft", False) or hasattr(model, "peft_config"):
         return "an adapter model switches adapters between passes"
     if not has_reference:

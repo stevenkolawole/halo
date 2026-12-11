@@ -36,7 +36,10 @@ def test_padded_policy_rows_train_the_unpadded_step(tmp_path, monkeypatch, famil
         padded = _step(trainer, batch)
         widths, seen[:] = list(seen), []
         buffers = trainer._gradient_buffers.buffers
-        assert all(parameter.grad is buffer for parameter, buffer in zip(trainer._gradient_buffers.parameters, buffers, strict=True))
+        assert all(
+            parameter.grad is buffer
+            for parameter, buffer in zip(trainer._gradient_buffers.parameters, buffers, strict=True)
+        )
         trainer._policy_graph_mode = "off"
         plain = _step(trainer, batch)
         trainer._policy_graph_mode = "padded"
@@ -95,8 +98,8 @@ class _TrainedRecorder(CapturedTrainingForwards):
     hits = misses = 0
 
     def _capture(self, key, kwargs):
-        self._pairs[key] = SimpleNamespace(pending=False)
-        return self._forward(**kwargs)
+        pair = self._pairs[key] = SimpleNamespace(pending=False)
+        return pair
 
     def _replay(self, pair, kwargs):
         self.hits += 1
@@ -121,12 +124,11 @@ def test_a_steps_policy_passes_select_warmed_signatures(tmp_path, monkeypatch, f
     batch = _batch(trainer, [0, 1])
     _step(trainer, batch)
     recorder = trainer._policy_forwards
-    # The KL rows' no-grad pass hits a warmed signature; the answers' trained pass is captured in the step itself.
+    # The KL rows' no-grad pass hits a warmed signature; the answers' trained pass is captured in the step itself and replayed there.
     assert recorder.no_grad.graph_count > 0 and (recorder.no_grad.hits, recorder.no_grad.misses) == (1, 0)
-    assert recorder.trained_graph_count == 1 and (recorder.hits, recorder.misses) == (0, 0)
-    trainer.model.zero_grad(set_to_none=True)
-    _step(trainer, batch)
     assert recorder.trained_graph_count == 1 and (recorder.hits, recorder.misses) == (1, 0)
+    _step(trainer, batch)
+    assert recorder.trained_graph_count == 1 and (recorder.hits, recorder.misses) == (2, 0)
 
 
 if __name__ == "__main__":
