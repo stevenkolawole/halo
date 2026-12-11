@@ -131,5 +131,6 @@ def apply_gemma4_compiled_glue() -> None:
     )
     verify_upstream_parameters(UPSTREAM_ROTARY, ("x", "cos", "sin", "unsqueeze_dim"), "_compiled_rotary")
     patch_layer_forward(_LAYER, _layer_forward)
-    apply_gemma4_router_tail()
+    if env_flag("HALO_GEMMA_ROUTER_TAIL", default=True):
+        apply_gemma4_router_tail()
     modeling_gemma4.apply_rotary_pos_emb = _compiled_rotary
