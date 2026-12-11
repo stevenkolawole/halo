@@ -35,6 +35,20 @@ def _gloo_work_loop_threads() -> int:
     return count
 
 
+@pytest.fixture(autouse=True)
+def _environment_put_back():
+    """Each test's environment put back on whatever object ``os.environ`` is by then. A ``datasets`` map with worker
+    processes rebinds ``os.environ`` to a copy, so ``monkeypatch.setenv``, which undoes on the object it first saw,
+    left every variable a test set for every later test (``HALO_SMPO_POLICY_GRAPHS`` among them)."""
+    before = dict(os.environ)
+    yield
+    for name in set(os.environ) - set(before):
+        del os.environ[name]
+    for name, value in before.items():
+        if os.environ.get(name) != value:
+            os.environ[name] = value
+
+
 @pytest.hookimpl(wrapper=True)
 def pytest_runtest_protocol(item, nextitem):
     """Collect garbage after a test that left more gloo work-loop threads than it started with, once pytest has dropped
