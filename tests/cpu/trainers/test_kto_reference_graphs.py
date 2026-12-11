@@ -12,7 +12,7 @@ from halo.models.segment_markers import GATED_DELTA_CHUNK_SIZE, SegmentMarkers, 
 from halo.trainers.preference import flat_kto
 from halo.trainers.preference.reference_graphs import (
     REFERENCE_GRAPHS_ENV,
-    _signature,
+    call_signature,
     pad_flat_row,
     resolve_row_bucket,
     resolve_tail_reserve,
@@ -56,7 +56,7 @@ def test_rows_of_one_bucket_share_a_signature_and_keep_their_tokens():
     bucket = resolve_row_bucket(839, 3, 512)
     assert resolve_row_bucket(902, 3, 512) == bucket
     padded = [pad_flat_row(row, cu_seq_lens, bucket) for row, cu_seq_lens in rows]
-    assert _signature((), padded[0]) == _signature((), padded[1]) is not None
+    assert call_signature((), padded[0]) == call_signature((), padded[1]) is not None
     assert padded[0]["cu_seq_lens_q"] is padded[0]["cu_seq_lens_k"]
     for (row, cu_seq_lens), out in zip(rows, padded, strict=True):
         real = row["input_ids"].size(1)
@@ -127,7 +127,7 @@ class _SignatureRecorder:
         self._forward, self.signatures, self.capturing, self.hits, self.misses = forward, set(), False, 0, 0
 
     def __call__(self, *args, **kwargs):
-        key = _signature(args, kwargs)
+        key = call_signature(args, kwargs)
         if self.capturing:
             self.signatures.add(key)
         elif key in self.signatures:

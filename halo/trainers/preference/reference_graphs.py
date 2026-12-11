@@ -124,7 +124,7 @@ def pad_flat_row(forward_kwargs: dict, cu_seq_lens: torch.Tensor, bucket: RowBuc
     return padded
 
 
-def _signature(args: tuple, kwargs: dict) -> tuple | None:
+def call_signature(args: tuple, kwargs: dict) -> tuple | None:
     """Shapes and dtypes of the tensors, which tensors are one, and every other argument by value; ``None`` when an
     argument cannot be keyed."""
     places: dict[int, int] = {}
@@ -148,7 +148,7 @@ class _Graph(NamedTuple):
     outputs: Any
 
 
-def _distinct_tensors(args: tuple, kwargs: dict) -> list[torch.Tensor]:
+def distinct_tensors(args: tuple, kwargs: dict) -> list[torch.Tensor]:
     seen: dict[int, torch.Tensor] = {}
     for _, value in [*enumerate(args), *sorted(kwargs.items())]:
         if isinstance(value, torch.Tensor):
@@ -172,10 +172,10 @@ class CapturedForwards:
         self.capturing = False
 
     def __call__(self, *args, **kwargs):
-        key = None if torch.is_grad_enabled() else _signature(args, kwargs)
+        key = None if torch.is_grad_enabled() else call_signature(args, kwargs)
         entry = self._graphs.get(key) if key is not None else None
         if entry is not None:
-            for static, given in zip(entry.inputs, _distinct_tensors(args, kwargs), strict=True):
+            for static, given in zip(entry.inputs, distinct_tensors(args, kwargs), strict=True):
                 static.copy_(given)
             entry.graph.replay()
             return entry.outputs
@@ -196,7 +196,7 @@ class CapturedForwards:
         with torch.cuda.stream(self._stream):
             result = self._forward(*args, **kwargs)
         current.wait_stream(self._stream)
-        given = _distinct_tensors(args, kwargs)
+        given = distinct_tensors(args, kwargs)
         # Tensors of their own: fla memoizes its chunk offsets by the identity of cu_seqlens, so a capture on the
         # caller's tensors would bake in the offsets the eager call computed, and record no kernel for them.
         inputs = [tensor.clone() for tensor in given]

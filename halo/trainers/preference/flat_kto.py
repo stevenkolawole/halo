@@ -32,6 +32,7 @@ from halo.models.attention.selection import (
     is_flash_attn_implementation,
 )
 from halo.models.introspection.unwrapping import base_transformers_model
+from halo.models.gradient_checkpointing_plan import plan_layers
 from halo.models.kept_layers import CUDA_MEMORY, DeviceMemory, KeptLayers
 from halo.models.segment_markers import SegmentMarkers, segment_marker_kwargs, send_marker_kwargs
 from halo.runtime.collectives import all_gather_cat
@@ -45,6 +46,15 @@ from halo.trainers.preference.pair_rows import (
     log_flattening,
     mask_layout,
     takes_logits_to_keep,
+)
+from halo.trainers.preference.policy_graphs import (
+    POLICY_GRAPHS_ENV,
+    CapturedTrainingForwards,
+    GradientBuffers,
+    PolicyGraphMode,
+    install_policy_graphs,
+    policy_graph_refusal,
+    resolve_policy_graph_mode,
 )
 from halo.trainers.preference.preference_rules import find_flattening_refusal
 from halo.trainers.preference.reference_graphs import (
@@ -119,6 +129,10 @@ class FlatKTOMixin:
     _reference_graph_mode: ReferenceGraphMode = "off"
     # The reference decoder's forward under ``captured``, installed at the first training step.
     _reference_forwards: CapturedForwards | None = None
+    _policy_graph_mode: PolicyGraphMode = "off"
+    # The policy decoder's forward under ``captured``, and the policy's kept gradients, built at the first training step.
+    _policy_forwards: CapturedTrainingForwards | None = None
+    _gradient_buffers: GradientBuffers | None = None
 
     def __init__(self, *args, kept_layers_per_step: bool | None = None, **kwargs):
         self.kept_layers_per_step = kept_layers_per_step
@@ -149,6 +163,7 @@ class FlatKTOMixin:
             if self._moves_rows and is_global_main_process():
                 logger.info("KTO evens out rows across ranks: a row may train away from the rank that drew it.")
         self._configure_reference_graphs(refusal)
+        self._configure_policy_graphs(refusal)
         super()._configure_distributed_modes()
 
     def _configure_reference_graphs(self, refusal: str | None) -> None:
@@ -176,6 +191,36 @@ class FlatKTOMixin:
                 "KTO pads its reference rows to %d-token buckets%s.",
                 resolve_bucket_granularity(),
                 " and replays them from CUDA graphs" if mode == "captured" else "",
+            )
+
+    def _configure_policy_graphs(self, refusal: str | None) -> None:
+        mode = resolve_policy_graph_mode()
+        if mode == "off":
+            return
+        why = refusal and f"the rows stay padded ({refusal})"
+        if why is None and not env_flag(HOST_LAYOUT_ENV, default=True):
+            why = f"{HOST_LAYOUT_ENV}=0 leaves the row's layout on the device, where padding it would read the device"
+        if why is None and not self._segment_markers.cu_seq_lens:
+            why = "the model takes no varlen set, so a tail of padding would not be a document of its own"
+        if why is None and mode == "captured":
+            if not torch.cuda.is_available():
+                why = "CUDA graphs need a GPU"
+            else:
+                why = policy_graph_refusal(
+                    self.model,
+                    self.parallelism_config,
+                    self.args,
+                    multi_rank=is_multi_rank_run(),
+                    has_reference=self.ref_model is not None,
+                )
+        if why is not None:
+            raise ValueError(f"{POLICY_GRAPHS_ENV}={mode} pads KTO's policy rows, but {why}. Unset it.")
+        self._policy_graph_mode = mode
+        if is_global_main_process():
+            logger.info(
+                "KTO pads its policy rows to %d-token buckets and keeps its gradients in fixed buffers%s.",
+                resolve_bucket_granularity(),
+                " and replays the policy's passes from CUDA graphs" if mode == "captured" else "",
             )
 
     def _varlen_in_place_of_sdpa(self) -> bool:
@@ -246,6 +291,10 @@ class FlatKTOMixin:
         host = self._host_masks(inputs)
         if self._reference_graph_mode == "captured" and self._reference_forwards is None:
             self.warm_reference_graphs(len(inputs[_LABEL]))
+        if self._policy_graph_mode != "off" and model.training and torch.is_grad_enabled():
+            self._attach_gradient_buffers()
+            if self._policy_graph_mode == "captured" and self._policy_forwards is None:
+                self.warm_policy_graphs(len(inputs[_LABEL]))
         with self._keeping_layers(model, host or inputs), self._flat_forwards(inputs, host) as answers:
             if host is None:
                 return super()._compute_loss(model, answers, return_outputs)
@@ -419,6 +468,62 @@ class FlatKTOMixin:
         if is_global_main_process():
             logger.info("KTO captured %d reference graphs of %d rows.", forwards.graph_count, rows)
 
+    def _attach_gradient_buffers(self) -> None:
+        if self._gradient_buffers is None:
+            # The decoder's only: a vision tower a text step never reaches keeps no gradient, as eagerly.
+            decoder = base_transformers_model(self.model).get_decoder()
+            trained = [parameter for parameter in decoder.parameters() if parameter.requires_grad]
+            self._gradient_buffers = GradientBuffers(trained)
+        self._gradient_buffers.attach()
+
+    def warm_policy_graphs(self, rows: int) -> None:
+        """Capture the policy decoder at every bucket of ``rows`` documents up to the graphed tokens, on synthetic rows:
+        its no-grad forward, and its trained forward and backward with no layer checkpointed. A step whose rows fall in
+        a bucket, and that keeps every layer, replays; any other runs eagerly. The warm-up's gradients are zeroed."""
+        module = base_transformers_model(self.model).get_decoder()
+        layers = plan_layers(self.model)
+        forwards = install_policy_graphs(module, layers)
+        self._policy_forwards = forwards
+        granularity, device = resolve_bucket_granularity(), self.accelerator.device
+        largest = resolve_row_bucket(resolve_graphed_tokens(), rows, granularity).tokens
+        markers = dataclasses.replace(
+            self._segment_markers, chunk_indices=has_gated_delta_net_layers(self.model.config)
+        )
+        flags = [layer.gradient_checkpointing for layer in layers]
+        forwards.capturing = True
+        try:
+            for layer in layers:
+                layer.gradient_checkpointing = False
+            for tokens in range(granularity, largest + 1, granularity):
+                real = tokens - resolve_tail_reserve(rows)
+                if real < rows:
+                    continue
+                bucket = resolve_row_bucket(real, rows, granularity)
+                lengths = [real - rows + 1] + [1] * (rows - 1)
+                position_ids = torch.cat([torch.arange(length) for length in lengths]).unsqueeze(0)
+                host_markers = segment_marker_kwargs(position_ids, markers)
+                row = send_marker_kwargs(host_markers, device) | {
+                    "input_ids": torch.zeros(1, real, dtype=torch.long, device=device),
+                    "position_ids": position_ids.to(device),
+                    "logits_to_keep": torch.zeros(1, dtype=torch.long, device=device),
+                }
+                padded = pad_flat_row(row, host_markers["cu_seq_lens_q"], bucket)
+                with torch.no_grad():
+                    self.model(**padded, use_cache=False)
+                self.model(**padded, use_cache=False)
+        finally:
+            forwards.capturing = False
+            for layer, flag in zip(layers, flags, strict=True):
+                layer.gradient_checkpointing = flag
+        torch._foreach_zero_(self._gradient_buffers.buffers)
+        if is_global_main_process():
+            logger.info(
+                "KTO captured %d policy graphs of %d rows, %d of them trained pairs.",
+                forwards.graph_count,
+                rows,
+                forwards.trained_graph_count,
+            )
+
     def _host_masks(self, inputs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor] | None:
         """The masks of each set of rows and the labels, in one device-to-host read; ``None`` under the kill switch."""
         if not env_flag(HOST_LAYOUT_ENV, default=True):
@@ -493,8 +598,9 @@ class FlatKTOMixin:
             running.append(cut)
             kept = {name: value for name, value in kwargs.items() if name not in ("input_ids", "attention_mask")}
             row = cut.row.forward_kwargs
-            if model is self.ref_model and self._reference_graph_mode != "off":
-                row = self._reference_row(cut)
+            padded = self._reference_graph_mode if model is self.ref_model else self._policy_graph_mode
+            if padded != "off":
+                row = self._padded_row(cut)
             # With a cache, transformers builds a dense kernel's mask without the document borders, and TRL's reference
             # scoring leaves use_cache to the config.
             return (), kept | row | {"use_cache": False}
@@ -528,11 +634,11 @@ class FlatKTOMixin:
             for hook in hooks:
                 hook.remove()
 
-    def _reference_row(self, cut: _CutRows) -> dict:
-        """The reference's flattened row, padded to its bucket; unpadded beyond the graphed tokens."""
+    def _padded_row(self, cut: _CutRows) -> dict:
+        """The flattened row, padded to its bucket; unpadded beyond the graphed tokens."""
         lengths = cut.host_cu_seq_lens
         if lengths is None:
-            raise RuntimeError(f"{REFERENCE_GRAPHS_ENV} needs the row's layout read on the host.")
+            raise RuntimeError(f"{REFERENCE_GRAPHS_ENV} and {POLICY_GRAPHS_ENV} need the row's layout read on the host.")
         tokens = int(lengths[-1])
         if tokens > resolve_graphed_tokens():
             return cut.row.forward_kwargs
