@@ -4,6 +4,7 @@ it always met, and each copy's gradient joins its owner's before the clip."""
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
@@ -12,9 +13,12 @@ import torch.distributed as dist
 
 from halo.env import env_flag
 from halo.models.gradient_checkpointing import active_recompute_scope, counts_toward_expert_load
+from halo.runtime.ranks import is_global_main_process
 
 if TYPE_CHECKING:
     from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
+
+logger = logging.getLogger(__name__)
 
 TOKEN_SPLIT = env_flag("HALO_EP_TOKEN_SPLIT", False)
 # Copies per layer and forward. Each costs one expert's weights out and its gradient back, so the busiest rank is
@@ -78,6 +82,8 @@ class ExpertTokenSplit:
         self.slots = self.owned + MAX_COPIES
         self.held: dict[str, torch.Tensor] = {}
         self.pending: list[tuple[list[Copy], dict[str, torch.Tensor]]] = []
+        if is_global_main_process():  # the line a speed arm greps to prove the split is on
+            logger.warning("Token split on: %d experts and %d copy seats per rank", self.owned, MAX_COPIES)
 
     def route(self, layer: EPMoELayerBase, experts: torch.Tensor) -> torch.Tensor:
         """COLLECTIVE over the EP group. The dispatch seats of ``experts`` (global ids, ``[T, top_k]``) with the moved

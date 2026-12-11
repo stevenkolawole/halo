@@ -381,10 +381,8 @@ class EPMoELayerBase(
         on its own stream. Yields the tensors each stage made for the next: the routed tokens (compute), the received
         tokens (communication), the expert outputs (compute); returns the combined output (communication). ``second``
         dispatches through a second dispatcher, whose arena may be in flight beside the first's."""
-        if self.expert_tp_size > 1 or self._capture_routing or self.token_split is not None:
-            raise ValueError(
-                "HALO_EP_DUAL_BATCH supports neither expert tensor parallelism, routing capture nor HALO_EP_TOKEN_SPLIT."
-            )
+        if self.expert_tp_size > 1 or self._capture_routing:
+            raise ValueError("HALO_EP_DUAL_BATCH supports neither expert tensor parallelism nor routing capture.")
         if active_recompute_scope() is not None:
             raise ValueError(
                 "HALO_EP_DUAL_BATCH needs gradient checkpointing off: a recompute replays by layer, not by half."
@@ -396,6 +394,10 @@ class EPMoELayerBase(
         flat = self._rank_uniform_dispatch_input(flat, weights)
         if self.expert_seats is not None:
             experts = self.expert_seats.route(experts)
+        held = None
+        if self.token_split is not None:  # each half keeps its own copies: the other half routes between our stages
+            experts = self.token_split.route(self, experts)
+            held = self.token_split.held
         yield flat, experts, weights
 
         with self._perf("ep.dispatch"):
@@ -406,6 +408,8 @@ class EPMoELayerBase(
             self.expert_seats.record(recv_counts)
         yield recv_x, recv_topk_idx, recv_topk_weights
 
+        if held is not None:
+            self.token_split.held = held
         with self._perf("ep.expert_compute"):
             output = self._compute_experts(
                 recv_x, recv_topk_idx, recv_topk_weights, input_dtype, recv_counts=recv_counts

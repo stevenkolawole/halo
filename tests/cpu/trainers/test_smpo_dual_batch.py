@@ -189,6 +189,71 @@ def test_gemma4_two_halves_train_the_step_of_one_row(tmp_path):
     run_gloo_ranks(_gemma4_halves_train_one_row, RANKS, str(tmp_path))
 
 
+def _gemma4_halves_with_split_train_one_row(rank: int, tmp_path: str) -> None:
+    """Gemma 4's halves with each half's expert rows split across the ranks (``HALO_EP_TOKEN_SPLIT``) train the step of
+    one unsplit row: each half plans and holds its own copies, and both halves' copy gradients go home before the
+    clip. The target is the mean, so every layer and half that is not exactly even makes a copy."""
+    from halo.distributed.expert_parallel.moe_layer import layer as layer_module  # noqa: PLC0415
+    from halo.distributed.expert_parallel.moe_layer import token_split  # noqa: PLC0415
+    from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers  # noqa: PLC0415
+    from halo.models.attention.sdpa_flex_sliding import SDPA_FLEX_SLIDING  # noqa: PLC0415
+    from halo.trainers.parallelism import grad_sync  # noqa: PLC0415
+
+    def grouped_experts(trainer) -> None:
+        config = expert_parallel.EPConfig(
+            ep_size=RANKS, stage_world_size=RANKS, nvlink_domain_size=RANKS, use_grouped_gemm=True,
+            experts_fsdp_managed=False,
+        )
+        expert_parallel.apply_ep_layers(trainer.model, config)
+
+    plan, plans = token_split.plan_token_split, []
+
+    def recorded(every, *args, **kwargs):
+        plans.append(plan(every, *args, **kwargs))
+        return plans[-1]
+
+    from halo.distributed.expert_parallel import config as ep_config_module  # noqa: PLC0415
+
+    use_gloo_dispatch()
+    rows = range(4 * rank, 4 * rank + 4)
+    with (
+        flex_sliding_kernels_on_cpu(),
+        mock.patch.object(mode_setup, "apply_fsdp2_for_dp", lambda *args, **kwargs: False),
+        mock.patch.object(smpo, "_halves_logged", [False]),
+        # torch's grouped products run on CPU; the split needs the grouped path, so both arms take it.
+        mock.patch.object(ep_config_module, "supports_grouped_mm", lambda: True),
+    ):
+        model = layouts._gemma4("narrow")
+        one_row = layouts._trainer(model, f"{tmp_path}/{rank}one", SDPA_FLEX_SLIDING)
+        grouped_experts(one_row)
+        with mock.patch.dict(os.environ, {dual_batch.SWITCH: "0"}):
+            expected = layouts._step(one_row, rows)
+        with (
+            mock.patch.dict(os.environ, {dual_batch.SWITCH: "1"}),
+            mock.patch.object(layer_module, "TOKEN_SPLIT", True),
+            mock.patch.object(grad_sync, "TOKEN_SPLIT", True),
+            mock.patch.object(token_split, "_TARGET_OVER_MEAN", (1, 1)),
+            mock.patch.object(token_split, "plan_token_split", recorded),
+            mock.patch.object(
+                dual_batch, "gemma4_dual_layer_forward", wraps=dual_batch.gemma4_dual_layer_forward
+            ) as layer_forward,
+        ):
+            halves = layouts._trainer(model, f"{tmp_path}/{rank}two", SDPA_FLEX_SLIDING)
+            grouped_experts(halves)
+            values, _ = layouts._step(halves, rows)
+            # The trainer's gradient sync folds the copies home before the clip; _step stops at the backward.
+            token_split.fold_token_split_grads([layer for _, layer in named_ep_layers(halves.model)])
+            actual = values, layouts._gradients(halves.model)
+        assert layer_forward.call_count == len(halves.model.model.layers)
+        # Two halves through every MoE layer, and copies made in most of them.
+        assert len(plans) == 2 * len(halves.model.model.layers), len(plans)
+        assert sum(bool(plan) for plan in plans) >= len(plans) // 2, plans
+        layouts._assert_same_step(actual, expected)
+
+
+def test_gemma4_halves_with_token_split_train_the_step_of_one_row(tmp_path):
+    run_gloo_ranks(_gemma4_halves_with_split_train_one_row, RANKS, str(tmp_path))
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
 
