@@ -23,6 +23,8 @@ GROUP_SIZES = [2, 2, 3, 3]
 
 
 class _FixedLogits:
+    training = True  # a policy in its training step, as the trainer's kept-layers check reads it
+
     def __init__(self, logits: torch.Tensor):
         self.logits = logits
 
@@ -99,6 +101,7 @@ def _stub(*, beta, loss_type, pg, min_log_prob, policy, reference) -> types.Simp
     )
     for name in (
         "_get_per_token_logps",
+        "_keeping_layers",
         "_compute_loss_inner",
         "_token_objective",
         "_reference_policy",
