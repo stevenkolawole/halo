@@ -63,6 +63,7 @@ class _Pair:
     hidden: torch.Tensor  # the forward graph's output
     grad: torch.Tensor  # the backward graph's incoming gradient
     output_type: type
+    pending: bool = False  # a replayed forward whose backward has not run: its activations live in the static pool
 
 
 class _Replay(torch.autograd.Function):
@@ -71,6 +72,12 @@ class _Replay(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, pair: _Pair, embeddings: torch.Tensor) -> torch.Tensor:
+        if pair.pending:
+            raise RuntimeError(
+                "A captured policy forward replayed twice before its backward: the second replay would overwrite the "
+                "activations the first one's backward reads."
+            )
+        pair.pending = True
         pair.embeddings.detach().copy_(embeddings)
         pair.forward_graph.replay()
         ctx.pair = pair
@@ -81,6 +88,7 @@ class _Replay(torch.autograd.Function):
         pair: _Pair = ctx.pair
         pair.grad.copy_(grad)
         pair.backward_graph.replay()
+        pair.pending = False
         return None, pair.embeddings.grad
 
 
@@ -101,6 +109,12 @@ class CapturedTrainingForwards:
         self._pool: tuple | None = None
         self._stream: torch.cuda.Stream | None = None
         self.capturing = False
+        # Under ``lazy``, a trained call whose signature (bucket and checkpoint pattern) has no pair yet is captured in
+        # the step itself, then replayed for that step, up to ``max_pairs`` pairs.
+        self.lazy = False
+        self.max_pairs = 64
+        self.replays = 0
+        self.eager_calls = 0
 
     @property
     def capturing(self) -> bool:
@@ -132,18 +146,25 @@ class CapturedTrainingForwards:
         key = self._key(kwargs)
         pair = self._pairs.get(key) if key is not None else None
         if pair is None:
-            if key is not None and self.capturing:
+            if key is not None and (self.capturing or self.lazy and len(self._pairs) < self.max_pairs):
                 return self._capture(key, kwargs)
             return self._eager(key, args, kwargs)
         return self._replay(pair, kwargs)
 
+    def clear_pending(self) -> None:
+        """Forget replayed forwards whose backward never ran (the warm-up's, which only capture)."""
+        for pair in self._pairs.values():
+            pair.pending = False
+
     def _replay(self, pair: _Pair, kwargs: dict):
+        self.replays += 1
         for static, given in zip(pair.inputs, distinct_tensors((), kwargs), strict=True):
             if static is not pair.embeddings:
                 static.copy_(given)
         return pair.output_type(last_hidden_state=_Replay.apply(pair, kwargs["inputs_embeds"]))
 
     def _eager(self, key: tuple | None, args: tuple, kwargs: dict):
+        self.eager_calls += 1
         if key not in self._missed:
             self._missed.add(key)
             logger.warning("A trained policy pass ran eagerly: no CUDA graph was captured for its call signature.")
@@ -159,7 +180,8 @@ class CapturedTrainingForwards:
     def _capture(self, key: tuple, kwargs: dict):
         """A local forward and backward on the capture stream first (loading and tuning the kernels of both; its
         gradients add zero, the incoming gradient being zero), then the forward and the backward captured on tensors of
-        their own. Returns the warm-up's output, which carries no gradient to the caller."""
+        their own. Then replays the new pair on the caller's tensors, so the call returns its real output and its
+        backward its real gradients."""
         if self._stream is None:
             self._pool, self._stream = torch.cuda.graph_pool_handle(), torch.cuda.Stream()
         current = torch.cuda.current_stream()
@@ -191,8 +213,10 @@ class CapturedTrainingForwards:
             torch.autograd.backward(hidden, grad)
         if embeddings.grad is None:
             raise RuntimeError("The captured policy backward gave its input embeddings no gradient.")
-        self._pairs[key] = _Pair(forward_graph, backward_graph, inputs, embeddings, hidden, grad, type(outputs))
-        return type(outputs)(last_hidden_state=warm.last_hidden_state.detach())
+        pair = _Pair(forward_graph, backward_graph, inputs, embeddings, hidden, grad, type(outputs))
+        self._pairs[key] = pair
+        del warm
+        return self._replay(pair, kwargs)
 
 
 def install_policy_graphs(module: nn.Module, layers: list[nn.Module]) -> CapturedTrainingForwards:

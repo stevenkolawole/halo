@@ -295,6 +295,14 @@ class FlatKTOMixin:
             self._attach_gradient_buffers()
             if self._policy_graph_mode == "captured" and self._policy_forwards is None:
                 self.warm_policy_graphs(len(inputs[_LABEL]))
+            if self._policy_forwards is not None and is_global_main_process():
+                forwards = self._policy_forwards
+                logger.info(
+                    "KTO policy graphs so far: %d trained replays, %d eager trained passes, %d trained pairs.",
+                    forwards.replays,
+                    forwards.eager_calls,
+                    forwards.trained_graph_count,
+                )
         with self._keeping_layers(model, host or inputs), self._flat_forwards(inputs, host) as answers:
             if host is None:
                 return super()._compute_loss(model, answers, return_outputs)
@@ -515,6 +523,11 @@ class FlatKTOMixin:
             forwards.capturing = False
             for layer, flag in zip(layers, flags, strict=True):
                 layer.gradient_checkpointing = flag
+        forwards.clear_pending()
+        # A step whose checkpoint pattern the warm-up did not see (the memory gate keeps a count per step) captures its
+        # pair in place, so the step replays from its first occurrence.
+        forwards.lazy = True
+        forwards.replays = forwards.eager_calls = 0
         torch._foreach_zero_(self._gradient_buffers.buffers)
         if is_global_main_process():
             logger.info(
