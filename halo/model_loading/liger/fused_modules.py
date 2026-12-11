@@ -11,6 +11,7 @@ import torch.nn as nn
 from fla.modules import FusedRMSNormGated
 from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
+from quack.rmsnorm import rmsnorm as quack_rmsnorm
 
 from halo.kernels.fla_launch import warm_fla_gated_norm
 from halo.kernels.fused_glu import resolve_fused_glu_mul
@@ -123,12 +124,14 @@ def _liger_rms_norm_class(original: type, *, offset: float, casting_mode: str) -
 def quack_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
     """``(offset + w) * x * rsqrt(mean(x²) + eps)`` in fp32, cast back to the activations' dtype (Liger's gemma mode),
     forward and backward in quack's fused kernels."""
-    from quack.rmsnorm import rmsnorm  # CUDA only: imported where a norm runs
-
     shape = hidden_states.shape
     rows = hidden_states.reshape(-1, shape[-1])
-    out = rmsnorm(rows if rows.is_contiguous() else rows.contiguous(), self.weight, eps=self.variance_epsilon,
-                  weight_offset=self.offset)
+    out = quack_rmsnorm(
+        rows if rows.is_contiguous() else rows.contiguous(),
+        self.weight,
+        eps=self.variance_epsilon,
+        weight_offset=self.offset,
+    )
     return out.view(shape)
 
 

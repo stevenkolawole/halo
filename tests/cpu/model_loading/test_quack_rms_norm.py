@@ -36,7 +36,7 @@ def test_the_quack_forward_passes_the_offset_and_keeps_the_shape(monkeypatch):
         rstd = torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + eps)
         return (x.float() * rstd * (weight.float() + weight_offset)).to(x.dtype)
 
-    monkeypatch.setattr("quack.rmsnorm.rmsnorm", stand_in, raising=False)
+    monkeypatch.setattr(fused_modules, "quack_rmsnorm", stand_in)
     norm = torch.nn.Module()
     norm.weight, norm.variance_epsilon, norm.offset = torch.nn.Parameter(torch.randn(8)), 1e-6, 1.0
     x = torch.randn(2, 3, 4, 8).transpose(1, 2)  # not contiguous, as a head-wise norm's input may be
