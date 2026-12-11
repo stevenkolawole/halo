@@ -225,7 +225,9 @@ class CapturedTrainingForwards:
             for name, value in kwargs.items()
         }
         with torch.cuda.stream(self._stream):
-            warm_kwargs = static_kwargs | {"inputs_embeds": embeddings.detach().clone().requires_grad_()}
+            # On the caller's tensors: fla memoizes chunk offsets by the identity of cu_seqlens, so a warm-up on the
+            # static ones would leave the capture with no kernel for them and every replay on this row's offsets.
+            warm_kwargs = kwargs | {"inputs_embeds": kwargs["inputs_embeds"].detach().clone().requires_grad_()}
             warm = self._forward(**warm_kwargs)
             torch.autograd.backward(warm.last_hidden_state, torch.zeros_like(warm.last_hidden_state))
         current.wait_stream(self._stream)
