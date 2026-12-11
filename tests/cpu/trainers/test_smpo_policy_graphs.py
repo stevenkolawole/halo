@@ -1,6 +1,7 @@
 """SMPO's policy graphs (HALO_SMPO_POLICY_GRAPHS) on CPU: rows padded to a bucket train the flattened step, the
 captured path finds a warmed signature for every real row, and expert models are refused."""
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -121,8 +122,6 @@ def test_captured_graphs_warm_every_bucket_at_the_second_step_and_replay_the_rea
 def test_a_replayed_step_skips_the_kept_layer_forecast(tmp_path, monkeypatch):
     """A replayed pair keeps the layers it was captured with, so the kept-layer context (its forecast reads the GPU's
     memory every step) is held only around a call that captures or runs eagerly."""
-    from contextlib import nullcontext
-
     install_segment_kernel_stand_in(monkeypatch)
     monkeypatch.setenv("HALO_KTO_REFERENCE_GRAPH_BUCKET", "64")
     monkeypatch.setenv("HALO_KTO_REFERENCE_GRAPH_TOKENS", "512")
