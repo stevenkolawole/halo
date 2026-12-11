@@ -105,7 +105,7 @@ class FlatKTOMixin:
                 self.parallelism_config,
                 is_vlm=self._is_vision_dataset,
                 data_collator=None,
-                allow_gated_delta_net=True,
+                allow_stateful_layers=True,
             )
             if refusal is not None:
                 return refusal

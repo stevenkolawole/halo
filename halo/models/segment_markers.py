@@ -56,10 +56,8 @@ _PACKING_MEASURED_DENSE_MODEL_TYPES = frozenset(
 
 # transformers' own predicates selecting its segment-aware GatedDeltaNet kernels (a bare ``find_spec`` would drop the
 # ``fla>=0.2.2`` floor and the CUDA-capable-torch conjunct); the torch fallbacks ignore the markers.
-GDN_SEGMENT_AWARE_BACKENDS = (
-    ("causal_conv1d", is_causal_conv1d_available),
-    ("fla>=0.2.2", is_flash_linear_attention_available),
-)
+SEQ_IDX_CONV_BACKEND = ("causal_conv1d", is_causal_conv1d_available)
+GDN_SEGMENT_AWARE_BACKENDS = (SEQ_IDX_CONV_BACKEND, ("fla>=0.2.2", is_flash_linear_attention_available))
 
 
 @dataclass(frozen=True)
@@ -168,6 +166,13 @@ def reject_compressed_kv_rows(model_config, mode: str) -> None:
         f"after the first attends the compressed KV of the row's first tokens instead of its own. Train "
         f"one document per row (turn {mode} off)."
     )
+
+
+def has_segment_aware_kernels(model_config) -> bool:
+    """Whether this host runs the kernels that keep a multi-document row's stateful layers apart: GatedDeltaNet's two,
+    or the conv a ``seq_idx`` family (Nemotron-H's Mamba, LFM2's ShortConv) reads its markers through."""
+    backends = GDN_SEGMENT_AWARE_BACKENDS if has_gated_delta_net_layers(model_config) else (SEQ_IDX_CONV_BACKEND,)
+    return all(is_available() for _, is_available in backends)
 
 
 def require_segment_aware_kernels(model_config, mode: str) -> None:

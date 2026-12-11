@@ -18,6 +18,7 @@ from transformers import PreTrainedTokenizerFast, TrainerCallback
 from transformers import modeling_flash_attention_utils as flash_utils
 
 from halo.callbacks.moe_metrics import MoEMetricsCallback
+from halo.models import segment_markers
 from halo.configs.preference import SMPOConfig
 from halo.data.collators.smpo import DataCollatorForSMPO
 from halo.distributed.parallelism_config import ParallelismConfig
@@ -172,7 +173,7 @@ def _assert_same_step(actual, expected, value_tol: float = VALUE_TOL) -> None:
 
 
 def _assert_same_gradients(grads, expected) -> None:
-    assert grads.keys() == expected.keys() and any(".mlp." in name for name in grads)
+    assert grads.keys() == expected.keys() and any(".mlp." in name or ".mixer." in name for name in grads)
     for name, grad in expected.items():
         gap = (grads[name] - grad).abs().max().item() / max(grad.abs().max().item(), 1e-12)
         assert gap <= GRAD_TOL, (name, gap)
@@ -444,7 +445,7 @@ def test_a_shared_prompt_counts_once_per_answer_toward_expert_load(tmp_path):
         ({"scale_start": 64, "max_length": 65}, "index in its row"),
         ({"scale_start": 64, "max_length": None}, "index in its row"),
         ({"scale_start": 64, "max_length": 64}, None),
-        ({"balanced": True}, "counts padding tokens"),
+        ({"balanced": True}, None),
         ({}, None),
     ],
 )
@@ -753,3 +754,21 @@ def test_gated_delta_hybrids_flatten_where_their_segment_kernels_are_installed(t
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+@pytest.mark.parametrize("attn", ["sdpa", "flash_attention_2"])
+def test_mamba_hybrids_flatten_where_their_segment_conv_is_installed(tmp_path, monkeypatch, attn):
+    """Nemotron-H's Mamba layers keep a flattened row's documents apart through ``seq_idx``: the conv kernel reads it
+    (a per-document torch conv on CPU) and Halo's scan runs per document, so SMPO flattens it and trains the padded
+    step. A host without the conv kernel keeps its padded batches."""
+    monkeypatch.setattr(segment_markers, "SEQ_IDX_CONV_BACKEND", ("stand-in", lambda: True))
+    if attn == "flash_attention_2":
+        install_reference_flash(attn_implementation=attn)
+    torch.manual_seed(1234)
+    model = tiny_family_model(TINY_MOE_FAMILIES["nemotron_h"], overrides={"vocab_size": VOCAB}).float()
+    flat = _trainer(model, f"{tmp_path}/flat", attn)
+    padded = _trainer(model, f"{tmp_path}/padded", attn, padding_free=False)
+    assert flat._flattens_rows and not padded._flattens_rows
+    _assert_same_step(_step(flat), _step(padded))
+    monkeypatch.setattr(segment_markers, "SEQ_IDX_CONV_BACKEND", ("stand-in", lambda: False))
+    assert not _trainer(model, f"{tmp_path}/no_conv", attn)._flattens_rows

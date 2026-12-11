@@ -451,7 +451,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
             self.parallelism_config,
             is_vlm=self.is_vlm,
             data_collator=data_collator,
-            allow_gated_delta_net=True,
+            allow_stateful_layers=True,
         )
         log_flattening("SMPO", refusal)
         return refusal is None
