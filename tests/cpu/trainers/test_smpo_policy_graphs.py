@@ -111,6 +111,11 @@ def test_captured_graphs_warm_every_bucket_at_the_second_step_and_replay_the_rea
         trainer.model.zero_grad(set_to_none=True)
         _step(trainer, rows)
     assert recorder.misses == 0 and recorder.hits == warmed + 3 and recorder.trained_graph_count == warmed
+    # A signature the warm-up missed is captured in the step that first needs it, not run eagerly.
+    recorder._pairs.clear()
+    trainer.model.zero_grad(set_to_none=True)
+    _step(trainer, range(4))
+    assert recorder.misses == 0 and recorder.trained_graph_count == 1
 
 
 if __name__ == "__main__":

@@ -705,6 +705,8 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
                 forwards.clear_pending()
         finally:
             forwards.capturing = False
+        # A real row whose signature the synthetic buckets missed captures in the step that first needs it.
+        forwards.lazy = True
         forwards.replays = forwards.eager_calls = 0
         if is_global_main_process():
             logger.info("SMPO captured %d trained decoder pairs of %d rows.", forwards.trained_graph_count, rows)
