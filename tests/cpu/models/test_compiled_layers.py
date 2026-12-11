@@ -114,3 +114,7 @@ def test_off_for_other_families_and_without_a_gpu(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     assert not compiled_layers.compiles_dense_layers(_model("ministral3"))
     assert compiled_layers.compile_dense_layers(_model("ministral3")) == 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

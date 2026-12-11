@@ -1,11 +1,10 @@
 """Fused Triton kernels for Muse Glimmer's attention glue: the query scale and the rotary embedding in one launch per
-direction, and the sigmoid output gate in one launch per direction.
+direction, and the sigmoid output gate in one launch per direction. Each kernel rounds where eager rounds, so in
+bfloat16 the outputs and gradients are bitwise equal to the eager chain, and in float32 they agree to float32 rounding."""
 
-Upstream runs these as a chain of element-wise ops (``q * qk_scale_factor``, ``q * cos``, ``rotate_half``'s slice,
-negation and concatenation, ``* sin``, the sum; ``sigmoid(gate)`` and the product), about 45 ms of each batch's GPU
-time on H200 and B200 in the Glimmer entry's profiles, in about 1,800 launches. Each kernel here keeps the eager
-rounding: every op that eager rounds to the activation dtype is rounded at the same place, so in bfloat16 the outputs
-and gradients are bitwise equal to the eager chain, and in float32 they agree to float32 rounding."""
+# Upstream runs these as a chain of element-wise ops (``q * qk_scale_factor``, ``q * cos``, ``rotate_half``'s slice,
+# negation and concatenation, ``* sin``, the sum; ``sigmoid(gate)`` and the product), about 45 ms of each batch's GPU
+# time on H200 and B200 in the Glimmer entry's profiles, in about 1,800 launches.
 
 from __future__ import annotations
 
@@ -90,8 +89,20 @@ def _launch(x, cos, sin, scale, backward):
     tile = 16
     grid = (triton.cdiv(rows, tile),)
     _rope[grid](
-        x, cos, sin, out, rows, heads, float(scale), half, scale != 1.0, backward, _TRITON_DTYPE[x.dtype], tile,
-        triton.next_power_of_2(half), enable_fp_fusion=False,
+        x,
+        cos,
+        sin,
+        out,
+        rows,
+        heads,
+        float(scale),
+        half,
+        scale != 1.0,
+        backward,
+        _TRITON_DTYPE[x.dtype],
+        tile,
+        triton.next_power_of_2(half),
+        enable_fp_fusion=False,
     )
     return out
 
@@ -149,7 +160,9 @@ class _SigmoidGate(torch.autograd.Function):
         ctx.save_for_backward(a, g)
         out = torch.empty_like(a)
         n = a.numel()
-        _gate[(triton.cdiv(n, 2048),)](a, g, out, None, None, None, n, False, _TRITON_DTYPE[a.dtype], 2048, enable_fp_fusion=False)
+        _gate[(triton.cdiv(n, 2048),)](
+            a, g, out, None, None, None, n, False, _TRITON_DTYPE[a.dtype], 2048, enable_fp_fusion=False
+        )
         return out
 
     @staticmethod
@@ -158,7 +171,9 @@ class _SigmoidGate(torch.autograd.Function):
         a, g = ctx.saved_tensors
         da, dg = torch.empty_like(a), torch.empty_like(g)
         n = a.numel()
-        _gate[(triton.cdiv(n, 2048),)](a, g, None, grad.contiguous(), da, dg, n, True, _TRITON_DTYPE[a.dtype], 2048, enable_fp_fusion=False)
+        _gate[(triton.cdiv(n, 2048),)](
+            a, g, None, grad.contiguous(), da, dg, n, True, _TRITON_DTYPE[a.dtype], 2048, enable_fp_fusion=False
+        )
         return da, dg
 
 

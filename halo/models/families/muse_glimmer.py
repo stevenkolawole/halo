@@ -3,8 +3,6 @@ norm in one launch, the weightless query/key norm in one launch, the SiLU gate p
 the rotary embedding in one per projection, and the attention's sigmoid output gate in one, forward and backward,
 norm weights trained or frozen. Anything off CUDA or off float32/bfloat16 runs the upstream code."""
 
-import os
-
 import torch
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
@@ -62,7 +60,9 @@ def _attention_forward(self, hidden_states, position_embeddings=None, attention_
     hidden_shape = (*input_shape, -1, self.head_dim)
     cos, sin = position_embeddings
     eps = self.qk_norm.eps
-    query_states = scaled_rope(row_norm(self.q_proj(hidden_states).view(hidden_shape), eps), cos, sin, float(self.qk_scale_factor))
+    query_states = scaled_rope(
+        row_norm(self.q_proj(hidden_states).view(hidden_shape), eps), cos, sin, float(self.qk_scale_factor)
+    )
     key_states = scaled_rope(row_norm(self.k_proj(hidden_states).view(hidden_shape), eps), cos, sin, 1.0)
     value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
     attention_interface = modeling_muse_glimmer.ALL_ATTENTION_FUNCTIONS.get_interface(
@@ -133,5 +133,4 @@ def apply_muse_glimmer_patches() -> None:
     patch_layer_forward(_NORM, _norm_forward)
     patch_layer_forward(_MLP, _mlp_forward)
     patch_layer_forward(_LAYER, _layer_forward)
-    if os.environ.get("HALO_GLIMMER_FUSED_GLUE", "1") != "0":  # 0 keeps upstream's attention glue, for A/B timings
-        patch_layer_forward(_ATTENTION, _attention_forward)
+    patch_layer_forward(_ATTENTION, _attention_forward)
