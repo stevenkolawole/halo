@@ -69,6 +69,7 @@ from halo.trainers.preference.reference_graphs import (
     REFERENCE_GRAPHS_ENV,
     CapturedForwards,
     ReferenceGraphMode,
+    RowBucket,
     pad_flat_row,
     resolve_bucket_granularity,
     resolve_graphed_tokens,
@@ -131,6 +132,8 @@ class FlatKTOMixin:
     _kept_layers: KeptLayers | None = None
     _kept_layers_memory: DeviceMemory = CUDA_MEMORY
     _kept_count: int | None = None
+    # Under ``captured``, whether every bucket's trained pair was captured before the timed steps.
+    _trained_pairs_warmed = False
     _logged_flat_scores = False
     # Per step of the deferred loss, its mode and its metric tensors, until ``log`` reads them.
     _pending_metrics: list[tuple[str, dict[str, torch.Tensor]]] | None = None
@@ -310,6 +313,14 @@ class FlatKTOMixin:
                 self.warm_policy_graphs(len(inputs[_LABEL]))
             if self._policy_forwards is not None:
                 self._policy_forwards.ready = attached and self._kept_weights_in_place()
+                gate_measured = self._kept_layers is not None and self._kept_layers.has_measured_step
+                if (
+                    self._policy_forwards.ready
+                    and not self._trained_pairs_warmed
+                    and (gate_measured or not self.kept_layers_per_step)
+                    and self.state.global_step >= 1
+                ):
+                    self.warm_trained_policy_pairs(len(inputs[_LABEL]))
             if self._policy_forwards is not None and is_global_main_process():
                 forwards = self._policy_forwards
                 logger.info(
@@ -534,8 +545,7 @@ class FlatKTOMixin:
 
     def warm_policy_graphs(self, rows: int) -> None:
         """Capture the policy decoder's no-grad forward at every bucket of ``rows`` documents up to the graphed tokens, on
-        synthetic rows. Its trained forward and backward are captured in the step, at the bucket and the checkpoint
-        pattern the memory gate chose, so the warm-up never holds more activations than a step would."""
+        synthetic rows."""
         module = base_transformers_model(self.model).get_decoder()
         layers = plan_layers(self.model)
         forwards = install_policy_graphs(module, layers)
@@ -543,34 +553,16 @@ class FlatKTOMixin:
         if self._kept_groups is not None:
             groups = self._kept_groups
             forwards.capture_context = lambda: reductions_held(groups)
-        granularity, device = resolve_bucket_granularity(), self.accelerator.device
-        largest = resolve_row_bucket(resolve_graphed_tokens(), rows, granularity).tokens
-        markers = dataclasses.replace(
-            self._segment_markers, chunk_indices=has_gated_delta_net_layers(self.model.config)
-        )
         forwards.no_grad.capturing = True
         try:
-            for tokens in range(granularity, largest + 1, granularity):
-                real = tokens - resolve_tail_reserve(rows)
-                if real < rows:
-                    continue
-                bucket = resolve_row_bucket(real, rows, granularity)
-                lengths = [real - rows + 1] + [1] * (rows - 1)
-                position_ids = torch.cat([torch.arange(length) for length in lengths]).unsqueeze(0)
-                host_markers = segment_marker_kwargs(position_ids, markers)
-                row = send_marker_kwargs(host_markers, device) | {
-                    "input_ids": torch.zeros(1, real, dtype=torch.long, device=device),
-                    "position_ids": position_ids.to(device),
-                    "logits_to_keep": torch.zeros(1, dtype=torch.long, device=device),
-                }
-                padded = pad_flat_row(row, host_markers["cu_seq_lens_q"], bucket)
+            for _, padded in self._synthetic_bucket_rows(rows):
                 with torch.no_grad():
                     self.model(**padded, use_cache=False)
         finally:
             forwards.no_grad.capturing = False
         forwards.clear_pending()
-        # A step whose checkpoint pattern the warm-up did not see (the memory gate keeps a count per step) captures its
-        # pair in place, so the step replays from its first occurrence.
+        # Trained pairs are captured by warm_trained_policy_pairs once the memory gate has measured a step; a bucket it
+        # missed (one past the graphed tokens' table, or a failed capture) captures in the step that first needs it.
         forwards.lazy = True
         forwards.replays = forwards.eager_calls = 0
         if is_global_main_process():
@@ -580,6 +572,51 @@ class FlatKTOMixin:
                 rows,
                 forwards.trained_graph_count,
             )
+
+    def warm_trained_policy_pairs(self, rows: int) -> None:
+        """COLLECTIVE with kept_layers_per_step. Capture the policy's trained forward and backward at every bucket of
+        ``rows`` documents, largest first, each keeping the layers the memory gate affords at that bucket's tokens, so no
+        timed step captures. Runs once the gate has measured a step and the optimizer holds its state."""
+        forwards, device = self._policy_forwards, self.accelerator.device
+        for bucket, padded in sorted(self._synthetic_bucket_rows(rows), key=lambda item: -item[0].tokens):
+            keeping = nullcontext()
+            if self._kept_layers is not None:
+                sizes = (bucket.tokens,) * 4
+                count = self._kept_layers.agree(self._kept_layers.forecast(sizes).kept, device)
+                keeping = self._kept_layers.keeping(count, sizes)
+            with keeping:
+                self.model(**padded, use_cache=False)
+            forwards.clear_pending()
+        forwards.replays = forwards.eager_calls = 0
+        self._trained_pairs_warmed = True
+        if is_global_main_process():
+            logger.info(
+                "KTO captured %d trained policy pairs of %d rows before timing.", forwards.trained_graph_count, rows
+            )
+
+    def _synthetic_bucket_rows(self, rows: int) -> list[tuple[RowBucket, dict]]:
+        """One synthetic flattened row of ``rows`` documents per bucket up to the graphed tokens, padded to its bucket."""
+        granularity, device = resolve_bucket_granularity(), self.accelerator.device
+        largest = resolve_row_bucket(resolve_graphed_tokens(), rows, granularity).tokens
+        markers = dataclasses.replace(
+            self._segment_markers, chunk_indices=has_gated_delta_net_layers(self.model.config)
+        )
+        built = []
+        for tokens in range(granularity, largest + 1, granularity):
+            real = tokens - resolve_tail_reserve(rows)
+            if real < rows:
+                continue
+            bucket = resolve_row_bucket(real, rows, granularity)
+            lengths = [real - rows + 1] + [1] * (rows - 1)
+            position_ids = torch.cat([torch.arange(length) for length in lengths]).unsqueeze(0)
+            host_markers = segment_marker_kwargs(position_ids, markers)
+            row = send_marker_kwargs(host_markers, device) | {
+                "input_ids": torch.zeros(1, real, dtype=torch.long, device=device),
+                "position_ids": position_ids.to(device),
+                "logits_to_keep": torch.zeros(1, dtype=torch.long, device=device),
+            }
+            built.append((bucket, pad_flat_row(row, host_markers["cu_seq_lens_q"], bucket)))
+        return built
 
     def _host_masks(self, inputs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor] | None:
         """The masks of each set of rows and the labels, in one device-to-host read; ``None`` under the kill switch."""

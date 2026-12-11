@@ -97,9 +97,9 @@ class _Replay(torch.autograd.Function):
 class CapturedTrainingForwards:
     """A decoder's forward replayed from CUDA graphs: under ``no_grad`` through :class:`CapturedForwards` (its own
     pool), with gradients through one pair of graphs per call signature (another pool), captured while
-    :attr:`capturing` is set. A trained signature includes whether each decoder layer checkpoints: only the pattern
-    captured replays. Token ids are embedded eagerly first, so the graphs start at the embeddings and the embedding's
-    sparse backward stays outside them. A replay's outputs live in the pool until the next replay of the same kind."""
+    :attr:`capturing` is set. A trained pair replays at its call signature whatever layers the step checkpoints: its
+    activations live in the pool, sized when it was captured. Token ids are embedded eagerly first, so the graphs start
+    at the embeddings and the embedding's sparse backward stays outside them. A replay's outputs live in the pool until the next replay of the same kind."""
 
     def __init__(self, decoder: nn.Module, forward: Callable, layers: list[nn.Module]):
         self._decoder = decoder
@@ -112,7 +112,7 @@ class CapturedTrainingForwards:
         self._pool: tuple | None = None
         self._stream: torch.cuda.Stream | None = None
         self.capturing = False
-        # Under ``lazy``, a trained call whose signature (bucket and checkpoint pattern) has no pair yet is captured in
+        # Under ``lazy``, a trained call whose signature (its bucket) has no pair yet is captured in
         # the step itself, then replayed for that step, up to ``max_pairs`` pairs.
         self.lazy = False
         # Set by the trainer each step: the gradient buffers are attached and the gathered weights sit where the graphs
@@ -203,8 +203,7 @@ class CapturedTrainingForwards:
         signature = call_signature((), kwargs)
         if signature is None:
             return None
-        checkpointed = tuple(bool(getattr(layer, "gradient_checkpointing", False)) for layer in self._layers)
-        return signature, checkpointed, self._decoder.training
+        return signature, self._decoder.training
 
     def _capture(self, key: tuple, kwargs: dict):
         """A local forward and backward on the capture stream first (loading and tuning the kernels of both; its

@@ -25,7 +25,12 @@ MARGIN_SHARE = 0.02
 # Kept by every checkpointed layer under saved matmuls, with torch's own attention kernels: everything between them
 # (norms, activations, rotary, gates) is recomputed in the backward.
 SAVED_MATMUL_OPS = frozenset(
-    {torch.ops.aten.mm.default, torch.ops.aten.addmm.default, torch.ops.aten.bmm.default, torch.ops.aten._scaled_mm.default}
+    {
+        torch.ops.aten.mm.default,
+        torch.ops.aten.addmm.default,
+        torch.ops.aten.bmm.default,
+        torch.ops.aten._scaled_mm.default,
+    }
     | {
         getattr(torch.ops.aten, name).default
         for name in (
@@ -134,6 +139,10 @@ class KeptLayers:
             trained = [parameter for parameter in self.model.parameters() if parameter.requires_grad]
             local = [p.to_local() if hasattr(p, "to_local") else p for p in trained]
             self.gradient_bytes = sum(parameter.numel() * parameter.element_size() for parameter in local)
+
+    @property
+    def has_measured_step(self) -> bool:
+        return self._rest is not None
 
     def forecast(self, sizes: tuple[int, ...]) -> StepForecast:
         """Call between steps, with the last step's graph freed."""
