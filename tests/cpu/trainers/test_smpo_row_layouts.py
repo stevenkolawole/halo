@@ -709,10 +709,6 @@ def test_the_plan_takes_the_longest_pairs_first():
     assert plan is None or all(plan)
 
 
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))
-
-
 @pytest.mark.parametrize(
     ("family", "built_as"), [("qwen3", "sdpa"), ("llama", "sdpa"), ("olmo3", "sdpa_flex_sliding")]
 )
@@ -870,3 +866,7 @@ def test_captured_graphs_warm_every_bucket_at_the_second_step_and_replay_the_rea
         trainer.model.zero_grad(set_to_none=True)
         _step(trainer, rows)
     assert recorder.misses == 0 and recorder.hits == warmed + 3 and recorder.trained_graph_count == warmed
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

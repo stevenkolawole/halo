@@ -4,13 +4,16 @@ loss, every metric and every gradient. GatedDeltaNet's segment-aware kernels nee
 markers runs each document on its own."""
 
 import copy
+import itertools
 
 import pytest
 import torch
 import torch.distributed as dist
 from datasets import Dataset
+from fla.ops.utils import prepare_chunk_indices
 from transformers import Qwen3_5Config, Qwen3_5ForConditionalGeneration
 from transformers import modeling_flash_attention_utils as flash_utils
+from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet
 from trl import KTOConfig
 
 from halo.distributed.parallelism_config import ParallelismConfig
@@ -22,6 +25,7 @@ from halo.trainers.preference.kto import DistributedKTOTrainer
 from halo.trainers.preference.moved_pairs import plan_pairs
 from tests.common.gated_delta_segments import install_segment_kernel_stand_in
 from tests.common.gloo import run_gloo_ranks
+from tests.common.host_reads import HostCopy
 from tests.common.models import TINY_QWEN35_CONFIG, TINY_QWEN35_VISION_CONFIG
 from tests.common.packed_flash_varlen import flash_here, install_reference_flash, set_attn_implementation
 from tests.common.tiny_models import (
@@ -270,6 +274,29 @@ def test_joined_rows_run_varlen_where_the_config_asks_for_sdpa(tmp_path, monkeyp
         # gradient between the two paths (open; the GPU job checks the row's signals against shipped).
         batch = _batch(plain, range(BATCH))
         _assert_same_step(_step(varlen, batch), _step(plain, batch), VALUE_TOL)
+
+
+def _install_segment_kernels(patch, chunk_tables: list[bool] | None = None) -> None:
+    """Per-document gated delta forwards; ``chunk_tables`` records, per call with markers, whether fla was handed its
+    chunk table, which must be its own. Used by the KTO graph tests."""
+    forward = Qwen3_5GatedDeltaNet.forward
+
+    def per_document(self, hidden_states, cache=None, attention_mask=None, seq_idx=None, cu_seq_lens_q=None, **kwargs):
+        if cu_seq_lens_q is None:
+            return forward(self, hidden_states, cache, attention_mask, **kwargs)
+        assert seq_idx.shape == hidden_states.shape[:2]
+        lengths = cu_seq_lens_q.diff().tolist()
+        bounds = torch.tensor([0, *itertools.accumulate(lengths)], dtype=cu_seq_lens_q.dtype).as_subclass(HostCopy)
+        expected = prepare_chunk_indices(bounds, segment_markers.GATED_DELTA_CHUNK_SIZE)
+        given = kwargs.get("chunk_indices")
+        assert given is None or torch.equal(given, expected), "fla would read another chunk table than its own"
+        if chunk_tables is not None:
+            chunk_tables.append(given is not None)
+        documents = hidden_states.split(lengths, dim=1)
+        return torch.cat([forward(self, document) for document in documents], dim=1)
+
+    patch.setattr(Qwen3_5GatedDeltaNet, "forward", per_document)
+    patch.setattr(segment_markers, "GDN_SEGMENT_AWARE_BACKENDS", (("stand-in", lambda: True),))
 
 
 if __name__ == "__main__":
