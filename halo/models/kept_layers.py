@@ -12,7 +12,6 @@ from dataclasses import dataclass, field
 from functools import partial
 
 import torch
-import torch.distributed as dist
 from torch.utils.checkpoint import CheckpointPolicy, create_selective_checkpoint_contexts
 from transformers.modeling_layers import GradientCheckpointingLayer
 
@@ -25,7 +24,7 @@ MARGIN_SHARE = 0.02
 # Kept by every checkpointed layer under saved matmuls, with torch's own attention kernels: everything between them
 # (norms, activations, rotary, gates) is recomputed in the backward.
 SAVED_MATMUL_OPS = frozenset(
-    {torch.ops.aten.mm.default, torch.ops.aten.addmm.default, torch.ops.aten.bmm.default, torch.ops.aten._scaled_mm.default}
+    {torch.ops.aten.mm.default, torch.ops.aten.addmm.default, torch.ops.aten.bmm.default}
     | {
         getattr(torch.ops.aten, name).default
         for name in (
@@ -151,15 +150,6 @@ class KeptLayers:
                 break
             peak, kept = peak + more, kept + 1
         return StepForecast(kept, peak)
-
-    def agree(self, kept: int, device: torch.device) -> int:
-        """COLLECTIVE over the default group, one host read. FSDP gathers the weights of a checkpointed and of a kept
-        layer at different times, so ranks that differ would hang; the fullest one decides."""
-        if not dist.is_initialized() or dist.get_world_size() == 1:
-            return kept
-        least = torch.tensor(kept, device=device)
-        dist.all_reduce(least, op=dist.ReduceOp.MIN)
-        return int(least)
 
     @contextmanager
     def keeping(self, kept: int, sizes: tuple[int, ...]) -> Iterator[None]:
