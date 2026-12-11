@@ -332,6 +332,12 @@ def test_a_packed_row_equals_its_documents_alone_through_the_whole_model(patched
     assert _row_vs_alone(model, _packed_row(_LENGTHS), _LENGTHS) < _EXACT * 10
 
 
+def test_a_packed_row_under_the_masked_scan_equals_its_documents_alone_through_the_whole_model(patched, monkeypatch):
+    monkeypatch.setenv(nemotron_h.MASKED_SCAN_ENV, "1")
+    monkeypatch.setattr(nemotron_h, "_row_layout", lambda *_a: pytest.fail("read the row's layout on the host"))
+    assert _row_vs_alone(_crossing_model(), _packed_row(_LENGTHS), _LENGTHS) < _EXACT * 10
+
+
 def test_without_its_markers_the_row_crosses(patched):
     row = _packed_row(_LENGTHS)
     del row["seq_idx"]
