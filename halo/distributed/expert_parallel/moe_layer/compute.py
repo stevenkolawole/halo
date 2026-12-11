@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
@@ -20,6 +21,9 @@ from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, war
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.runtime.ranks import is_global_main_process
+
+if TYPE_CHECKING:
+    from halo.distributed.expert_parallel.moe_layer.token_split import ExpertTokenSplit
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +50,7 @@ class EPExpertComputeMixin:
     _lowp_weight_cacheable: bool
     _expert_lora_attrs: frozenset[str]
     _expert_adapters_enabled: bool
+    token_split: ExpertTokenSplit | None
     expert_lora_scaling: float
     expert_lora_dropout: nn.Module
 
@@ -170,7 +175,7 @@ class EPExpertComputeMixin:
             with torch.enable_grad(), torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t):
                 if grouped:
                     self._warm_expert_gemm(device, dtype, hidden)
-                    warm_route_sort_kernels(top_k, self.experts_per_rank, device)
+                    warm_route_sort_kernels(top_k, self._local_slots, device)
                     warm_permute_kernels(_WARMUP_TOKENS, hidden, top_k, device, dtype)
                 if dispatched:
                     gate_up = torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype, requires_grad=True)
@@ -248,6 +253,8 @@ class EPExpertComputeMixin:
             self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts)
         )
 
+        if self.token_split is not None:  # the copy seats this rank does not hold this forward receive no rows
+            offs = offs[: self.experts_per_rank + self.token_split.held_count]
         with torch.amp.autocast("cuda", dtype=output_dtype):
             expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
 
@@ -265,12 +272,17 @@ class EPExpertComputeMixin:
         """The expert FFN over tokens sorted by expert; ``offs`` are their int32 group ends."""
         return self._glu_ffn(sorted_tokens, lambda x, attr: self._expert_proj(x, attr, offs, output_dtype))
 
+    @property
+    def _local_slots(self) -> int:
+        """Dispatch seats on this rank: its experts, plus the copy seats of ``HALO_EP_TOKEN_SPLIT``."""
+        return self.experts_per_rank if self.token_split is None else self.token_split.slots
+
     def _require_recv_counts(self, recv_counts: tuple[int, ...] | None) -> tuple[int, ...]:
-        """``recv_counts`` when it holds one count per local expert; at ``ep_size > 1`` it sizes the index reads."""
-        if recv_counts is None or len(recv_counts) != self.experts_per_rank:
+        """``recv_counts`` when it holds one count per local seat; at ``ep_size > 1`` it sizes the index reads."""
+        if recv_counts is None or len(recv_counts) != self._local_slots:
             raise RuntimeError(
                 f"{type(self).__name__}: the expert compute at ep_size={self.ep_size} needs the dispatch's "
-                f"per-local-expert receive counts ({self.experts_per_rank} of them), got {recv_counts!r}."
+                f"per-local-seat receive counts ({self._local_slots} of them), got {recv_counts!r}."
             )
         return recv_counts
 
@@ -287,7 +299,7 @@ class EPExpertComputeMixin:
         counts size the sort, so it reads nothing back from the device."""
         counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
         sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
-            experts, weights, self.experts_per_rank, counts
+            experts, weights, self._local_slots, counts
         )
         # Atomic-free in both directions: the bf16 ``index_add_`` of the default gather backward and the
         # scatter-back is a CAS-loop atomic, ~1.5 ms per call on the gpt-oss-20b ep8 shape.
@@ -311,7 +323,10 @@ class EPExpertComputeMixin:
         self, x: torch.Tensor, weight_attr: str, offs: torch.Tensor, out_dtype: torch.dtype
     ) -> torch.Tensor:
         """``x @ W[weight_attr]`` over the base weight alone; a layer whose base is no parameter overrides it."""
-        return self._grouped_mm(x, getattr(self, weight_attr).to(out_dtype), offs=offs)
+        weight = getattr(self, weight_attr)
+        if self.token_split is not None:
+            weight = self.token_split.bank(weight_attr, weight)
+        return self._grouped_mm(x, weight.to(out_dtype), offs=offs)
 
     def _grouped_mm(
         self,

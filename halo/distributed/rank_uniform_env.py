@@ -17,6 +17,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
     EP_CAPACITY_DEDUP,
 )
 from halo.distributed.expert_parallel.moe_layer.expert_seats import EXPERT_PLACEMENT
+from halo.distributed.expert_parallel.moe_layer.token_split import TOKEN_SPLIT
 from halo.distributed.grad_reduce import GRAD_BUCKET_MB
 from halo.distributed.transfer_savings import (
     EARLY_OUTPUT_LAYER_ENV,
@@ -43,6 +44,7 @@ def rank_uniform_settings() -> dict[str, object]:
     return {
         "HALO_EP_CAPACITY_DEDUP": EP_CAPACITY_DEDUP,
         "HALO_EP_EXPERT_PLACEMENT": EXPERT_PLACEMENT,
+        "HALO_EP_TOKEN_SPLIT": TOKEN_SPLIT,
         "HALO_DEEPEP_GPU_TIMEOUT_SECONDS": DEEPEP_GPU_TIMEOUT_S,
         "HALO_DEEPEP_NUM_SMS": DEEPEP_NUM_SMS,
         "HALO_DEEPEP_NUM_QPS": DEEPEP_NUM_QPS,

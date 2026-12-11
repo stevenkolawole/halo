@@ -22,6 +22,7 @@ from halo.distributed.expert_parallel.moe_layer.expert_lora import EPExpertLoraM
 from halo.distributed.expert_parallel.moe_layer.gather import EPGatherMixin
 from halo.distributed.expert_parallel.moe_layer.grad_sync import EPGradSyncMixin
 from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
+from halo.distributed.expert_parallel.moe_layer.token_split import TOKEN_SPLIT, ExpertTokenSplit
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
 from halo.env import env_flag
 from halo.hardware import current_device
@@ -161,6 +162,9 @@ class EPMoELayerBase(
         self._grad_sync_hooks = []
 
         self._use_grouped_mm = ep_config.grouped_gemm_enabled
+        self.token_split = ExpertTokenSplit(self) if TOKEN_SPLIT and self.ep_size > 1 else None
+        if self.token_split is not None:
+            self.dispatcher.num_experts = self.ep_size * self.token_split.slots
 
         # Latched on the first forward: at init the eager loader may still hold this layer on CPU.
         self._expert_kernels_warmed = False
@@ -338,6 +342,8 @@ class EPMoELayerBase(
 
         if self.expert_seats is not None:
             experts = self.expert_seats.route(experts)
+        if self.token_split is not None:
+            experts = self.token_split.route(self, experts)
 
         with self._perf("ep.dispatch"):
             recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = self.dispatcher.dispatch(
@@ -375,8 +381,10 @@ class EPMoELayerBase(
         on its own stream. Yields the tensors each stage made for the next: the routed tokens (compute), the received
         tokens (communication), the expert outputs (compute); returns the combined output (communication). ``second``
         dispatches through a second dispatcher, whose arena may be in flight beside the first's."""
-        if self.expert_tp_size > 1 or self._capture_routing:
-            raise ValueError("HALO_EP_DUAL_BATCH supports neither expert tensor parallelism nor routing capture.")
+        if self.expert_tp_size > 1 or self._capture_routing or self.token_split is not None:
+            raise ValueError(
+                "HALO_EP_DUAL_BATCH supports neither expert tensor parallelism, routing capture nor HALO_EP_TOKEN_SPLIT."
+            )
         if active_recompute_scope() is not None:
             raise ValueError(
                 "HALO_EP_DUAL_BATCH needs gradient checkpointing off: a recompute replays by layer, not by half."

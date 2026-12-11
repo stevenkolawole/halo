@@ -10,6 +10,7 @@ import torch.nn as nn
 from torch.distributed.tensor import DTensor
 
 from halo.distributed.expert_parallel.moe_layer.expert_seats import ExpertPlacement, find_placement_refusal
+from halo.distributed.expert_parallel.moe_layer.token_split import TOKEN_SPLIT, fold_token_split_grads
 from halo.distributed.fsdp import (
     complete_fsdp2_post_backward,
     fsdp2_modules,
@@ -151,6 +152,12 @@ class GradientSyncMixin:
             self._router_params = getattr(self, "_router_params", []) + [
                 param for layer in self._ep_layers() for param in layer.take_dp_averaged_params()
             ]
+        register_grad_sync_step_hook(
+            self,
+            "_token_split_grad_hook_registered",
+            lambda: TOKEN_SPLIT and self._ep_config is not None,
+            lambda: fold_token_split_grads(self._ep_layers()),
+        )
         # The QLoRA sweep's per-step marker makes the clip's second call a no-op.
         register_grad_sync_step_hook(
             self,
@@ -204,6 +211,8 @@ class GradientSyncMixin:
         combine, re-fire per microbatch (PP), or re-fire per nested backward of a reentrant recompute, which the expert
         divide cannot absorb."""
         ep_cfg = require_ep_config(self._ep_config)
+        # Copies' gradients join their owners' before the divide and the norm; a no-op once folded.
+        fold_token_split_grads(self._ep_layers())
         if not ep_cfg.runs_post_backward_sweep:
             return
         # The expert leg (SUM/world_size) is not idempotent: a second pass halves every expert grad.
