@@ -136,9 +136,7 @@ def packed_row_markers(config) -> SegmentMarkers:
     )
 
 
-def joined_row_spans(
-    lengths: Sequence[tuple[int, int]], prompt_width: int
-) -> tuple[list[tuple[int, int]], list[int]]:
+def joined_row_spans(lengths: Sequence[tuple[int, int]], prompt_width: int) -> tuple[list[tuple[int, int]], list[int]]:
     """:func:`dense_row_spans` of rows that join a ``prompt_width`` left-padded prompt to a right-padded completion,
     with the completion's columns as the completion width, from each row's real ``(prompt, completion)`` counts on the
     host: no device read. The collator pads both sides contiguously, so a row's real tokens are one span."""

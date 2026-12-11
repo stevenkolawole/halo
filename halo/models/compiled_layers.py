@@ -9,6 +9,7 @@ import logging
 import torch
 import torch.nn as nn
 
+from halo.models.families.muse_glimmer import muse_glimmer_fused
 from halo.models.introspection.config_access import text_config
 from halo.runtime.ranks import is_global_main_process
 
@@ -33,8 +34,6 @@ def _decoder_layers(model: nn.Module) -> list[nn.Module]:
 def _runs_fused_glimmer(config) -> bool:
     if config.model_type != "muse_glimmer_text":
         return False
-    from halo.models.families.muse_glimmer import muse_glimmer_fused
-
     return muse_glimmer_fused()
 
 

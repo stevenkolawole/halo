@@ -119,7 +119,12 @@ PREFETCH_CASES = [
     for gc in ("off", "nonreentrant", "reentrant")
     for raf in (False, True)
     for rows in (1, 3)
-] + [Case(window="defer"), Case(window="keep"), Case(variant="lora", layers=3), Case(family="hybrid", layers=5, gc="nonreentrant")]
+] + [
+    Case(window="defer"),
+    Case(window="keep"),
+    Case(variant="lora", layers=3),
+    Case(family="hybrid", layers=5, gc="nonreentrant"),
+]
 
 
 def _rows(case: Case, step: int, micro: int, rank: int) -> list[torch.Tensor]:
@@ -461,7 +466,9 @@ def _worker(rank: int, out: str) -> None:
     for case in PREFETCH_CASES:
         for depth in ("off", "on"):
             unit = 1 if case.raf else fsdp.LAYERS_PER_UNIT
-            results["cases"][f"{case.name}|prefetch_{depth}"] = _attempt(_prefetching_train, case, unit, mesh, depth == "on")
+            results["cases"][f"{case.name}|prefetch_{depth}"] = _attempt(
+                _prefetching_train, case, unit, mesh, depth == "on"
+            )
     results["torch_group_hooks"] = _torch_group_hooks_case(mesh)
     results["no_recompute_registration"] = _no_recompute_registration_case(mesh)
     results["dtype_blind_units"] = _dtype_blind_units_case(mesh)
