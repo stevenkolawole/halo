@@ -1,5 +1,6 @@
 """The step's ``model.train()`` returns at once when every module is already training, and walks as before otherwise."""
 
+import pytest
 import torch.nn as nn
 
 from halo.trainers.distributed_trainer import _skip_settled_train_walk
@@ -18,3 +19,7 @@ def test_train_walks_only_when_a_module_is_out_of_mode():
     assert model.train() is model and all(module.training for module in model.modules())
     model.train(False)
     assert not any(module.training for module in model.modules())
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
