@@ -162,6 +162,8 @@ class CapturedTrainingForwards:
                 and key not in self._failed
                 and (self.capturing or self.lazy and len(self._pairs) < self.max_pairs)
             ):
+                if not self.capturing:
+                    self._log_new_signature(key)
                 try:
                     with self.capture_context():
                         pair = self._capture(key, kwargs)
@@ -199,6 +201,17 @@ class CapturedTrainingForwards:
             self._missed.add(key)
             logger.warning("A trained policy pass ran eagerly: no CUDA graph was captured for its call signature.")
         return self._forward(*args, **kwargs)
+
+    def _log_new_signature(self, key: tuple) -> None:
+        """Name the parts of a signature captured after the warm-up that differ from the nearest warmed one."""
+        signature = key[0]
+        nearest = min(
+            (k[0] for k in self._pairs),
+            key=lambda old: sum(a != b for a, b in zip(old, signature, strict=False)) + abs(len(old) - len(signature)),
+            default=(),
+        )
+        differ = [b for a, b in zip(nearest, signature, strict=False) if a != b]
+        logger.info("A trained policy signature the warm-up missed is captured now; it differs in %s.", differ)
 
     def _key(self, kwargs: dict) -> tuple | None:
         signature = call_signature((), kwargs)
