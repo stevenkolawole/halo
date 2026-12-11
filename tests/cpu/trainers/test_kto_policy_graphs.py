@@ -4,6 +4,8 @@ and its gradients to the last bits, and
 a step's policy passes select the signatures the warm-up recorded. The capture itself needs a GPU
 (runs/dense_models/kto_policy_graphs)."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -93,7 +95,7 @@ class _TrainedRecorder(CapturedTrainingForwards):
     hits = misses = 0
 
     def _capture(self, key, kwargs):
-        self._pairs[key] = object()
+        self._pairs[key] = SimpleNamespace(pending=False)
         return self._forward(**kwargs)
 
     def _replay(self, pair, kwargs):
