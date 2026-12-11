@@ -16,6 +16,7 @@ import dataclasses
 import logging
 from collections.abc import Callable
 from contextlib import nullcontext
+from functools import partial
 from typing import Any, Literal
 
 import torch
@@ -594,8 +595,17 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
             bucket = resolve_row_bucket(int(host_bounds[-1]), len(host_bounds) - 1, resolve_bucket_granularity())
             forward_kwargs = pad_flat_row(forward_kwargs, host_bounds, bucket)
         sizes = (int(forward_kwargs["input_ids"].numel()), int(targets.numel()))
-        with expert_load_token_weights(row.prompt_weights), self._keeping_layers(model, sizes):
-            flat_logits = model(**forward_kwargs, use_cache=False).logits
+        keeping = partial(self._keeping_layers, model, sizes)
+        forwards = self._policy_forwards if graphed else None
+        if forwards is not None and forwards.ready:
+            # Graphs run on one rank only, so the forecast's collective is not skipped on any peer.
+            forwards.unreplayed_context, keeping = keeping, nullcontext
+        try:
+            with expert_load_token_weights(row.prompt_weights), keeping():
+                flat_logits = model(**forward_kwargs, use_cache=False).logits
+        finally:
+            if forwards is not None:
+                forwards.unreplayed_context = nullcontext
 
         flat_mask = targets != LABEL_IGNORE_INDEX
         flat_logps = selective_logprobs(flat_logits, targets.masked_fill(~flat_mask, 0).unsqueeze(0))[0]

@@ -121,6 +121,9 @@ class CapturedTrainingForwards:
         self.ready = True
         # A context held around every capture; the trainer holds FSDP2's reductions there on several ranks.
         self.capture_context: Callable[[], Any] = nullcontext
+        # Set by the trainer around a step's call: held only where that call captures or runs eagerly. A replay keeps the
+        # layers its pair was captured with, so the context's per-step work (SMPO's kept-layer forecast) is skipped there.
+        self.unreplayed_context: Callable[[], Any] = nullcontext
         self.max_pairs = 64
         self.replays = 0
         self.eager_calls = 0
@@ -165,14 +168,15 @@ class CapturedTrainingForwards:
                 if not self.capturing:
                     self._log_new_signature(key)
                 try:
-                    with self.capture_context():
+                    with self.unreplayed_context(), self.capture_context():
                         pair = self._capture(key, kwargs)
                     return self._replay(pair, kwargs)
                 except Exception:  # noqa: BLE001 -- a signature that cannot be captured runs eagerly from then on
                     self._failed.add(key)
                     logger.exception("Capturing a trained policy pass failed; its call signature runs eagerly.")
                     torch.cuda.synchronize()
-            return self._eager(key, args, kwargs)
+            with self.unreplayed_context():
+                return self._eager(key, args, kwargs)
         return self._replay(pair, kwargs)
 
     def drop_graphs(self) -> None:

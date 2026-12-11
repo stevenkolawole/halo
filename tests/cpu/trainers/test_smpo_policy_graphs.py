@@ -118,5 +118,35 @@ def test_captured_graphs_warm_every_bucket_at_the_second_step_and_replay_the_rea
     assert recorder.misses == 0 and recorder.trained_graph_count == 1
 
 
+def test_a_replayed_step_skips_the_kept_layer_forecast(tmp_path, monkeypatch):
+    """A replayed pair keeps the layers it was captured with, so the kept-layer context (its forecast reads the GPU's
+    memory every step) is held only around a call that captures or runs eagerly."""
+    from contextlib import nullcontext
+
+    install_segment_kernel_stand_in(monkeypatch)
+    monkeypatch.setenv("HALO_KTO_REFERENCE_GRAPH_BUCKET", "64")
+    monkeypatch.setenv("HALO_KTO_REFERENCE_GRAPH_TOKENS", "512")
+    monkeypatch.setenv("HALO_SMPO_POLICY_GRAPHS", "captured")
+    monkeypatch.setattr(policy_graphs, "CapturedForwards", _NoGradStandIn)
+    monkeypatch.setattr(policy_graphs, "CapturedTrainingForwards", _TrainedRecorder)
+    torch.manual_seed(1234)
+    trainer = _trainer(tiny_family_model(TINY_DENSE_FAMILIES["qwen3_5"]).double(), tmp_path, "sdpa")
+    calls = []
+    monkeypatch.setattr(trainer, "_keeping_layers", lambda model, sizes: calls.append(sizes) or nullcontext())
+    trainer.model.train()
+    for _ in range(2):  # eager, then the warm-up of every bucket
+        trainer.model.zero_grad(set_to_none=True)
+        _step(trainer, range(4))
+    warmed = trainer._policy_forwards.trained_graph_count
+    assert len(calls) == 1 + warmed
+    trainer.model.zero_grad(set_to_none=True)
+    _step(trainer, range(4, 8))
+    assert len(calls) == 1 + warmed and trainer._policy_forwards.unreplayed_context is nullcontext
+    trainer._policy_forwards._pairs.clear()  # the next row's signature is captured in its step, under the context
+    trainer.model.zero_grad(set_to_none=True)
+    _step(trainer, range(4))
+    assert len(calls) == 2 + warmed
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
