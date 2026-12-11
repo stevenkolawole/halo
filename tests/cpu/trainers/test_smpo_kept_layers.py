@@ -8,8 +8,9 @@ import pytest
 import torch
 from transformers import modeling_flash_attention_utils as flash_utils
 
+from halo.models import segment_markers
 from halo.models.kept_layers import DeviceMemory
-from tests.common.tiny_models import TINY_DENSE_FAMILY, tiny_family_model
+from tests.common.tiny_models import TINY_DENSE_FAMILY, TINY_MOE_FAMILIES, tiny_family_model
 from tests.common.trees import reference_varlen
 from tests.cpu.trainers import test_smpo_row_layouts as rows
 
@@ -78,6 +79,34 @@ def test_kept_layers_need_flattened_checkpointed_pairs(tmp_path):
         rows._trainer(
             _model(), tmp_path, attn_implementation=FA2, gradient_checkpointing=False, kept_layers_per_step=True
         )
+
+
+@pytest.mark.parametrize("usable", [0, 10**15], ids=["keeps_none", "keeps_all"])
+def test_kept_layers_train_nemotron_h_as_full_checkpointing(tmp_path, monkeypatch, usable):
+    """Asked for on Nemotron-H (Mamba, attention and routed expert layers on one flattened row), kept layers train the
+    step of full checkpointing: the arm nemotron_flat8 times."""
+    monkeypatch.setattr(segment_markers, "SEQ_IDX_CONV_BACKEND", ("stand-in", lambda: True))
+    runs = []
+    for kept in (True, False):
+        torch.manual_seed(1234)
+        model = tiny_family_model(TINY_MOE_FAMILIES["nemotron_h"], overrides={"vocab_size": rows.VOCAB}).float()
+        trainer = rows._trainer(
+            model,
+            tmp_path / str(kept),
+            attn_implementation=FA2,
+            gradient_checkpointing=True,
+            kept_layers_per_step=kept,
+        )
+        trainer.model.gradient_checkpointing_enable({"use_reentrant": False})
+        trainer.model.train()
+        assert trainer._flattens_rows and trainer._keeps_layers is kept
+        trainer._kept_layers_memory = DeviceMemory(lambda: 0, lambda: 0, lambda: None, lambda: usable, lambda: 1)
+        runs.append([rows._step(trainer) for _ in range(2)])
+        if kept:
+            assert trainer._kept_count == (0 if usable == 0 else len(trainer._kept_layers.layers))
+            assert trainer._kept_layers.layers
+    for kept, plain in zip(*runs, strict=True):
+        rows._assert_same_step(kept, plain, 0.0)
 
 
 if __name__ == "__main__":
