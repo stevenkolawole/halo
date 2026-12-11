@@ -19,7 +19,6 @@ class EPGptOssMoELayer(EPMoELayerBase):
     FAMILY = GPT_OSS
 
     SUPPORTS_BIAS_BALANCING = True
-    SUPPORTS_EXPERT_PLACEMENT = True
 
     _ROUTER_ATTR = "router"
 

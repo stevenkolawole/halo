@@ -76,6 +76,5 @@ def by_expert_id(model: torch.nn.Module, read) -> dict[str, torch.Tensor]:
             rows = [torch.empty_like(param) for _ in range(dist.get_world_size())]
             dist.all_gather(rows, read(param).contiguous())
             whole = torch.cat(rows).detach()
-            seats = layer.expert_seats
-            out[f"{path}.{attr}"] = whole if seats is None else whole[torch.tensor(seats.seating).argsort()]
+            out[f"{path}.{attr}"] = whole
     return out
