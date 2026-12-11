@@ -179,6 +179,22 @@ def _parallelism_log_fields(config, ep_config, has_ep_layers: bool) -> dict[str,
     return fields
 
 
+def _skip_settled_train_walk(model: nn.Module) -> None:
+    """Once per model: its ``train`` returns at once when every module is already in the asked mode. The inherited step
+    calls ``model.train()`` every step, and its walk sets ``training`` through ``nn.Module.__setattr__`` on every module
+    (about 5 ms of host time per step on Qwen3.5-0.8B, profiled), where reading the flags costs a fraction of that."""
+    if "train" in model.__dict__:
+        return
+    walk = type(model).train
+
+    def train(mode: bool = True) -> nn.Module:
+        if all(module.training is mode for module in model.modules()):
+            return model
+        return walk(model, mode)
+
+    model.train = train
+
+
 class DistributedTrainerMixin(
     AcceleratorMixin,
     CheckpointingMixin,
@@ -629,6 +645,7 @@ class DistributedTrainerMixin(
             free_retired_ep_buffers()
             return loss
         self._warn_once_on_thin_memory_margin()
+        _skip_settled_train_walk(model)
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
         try:
