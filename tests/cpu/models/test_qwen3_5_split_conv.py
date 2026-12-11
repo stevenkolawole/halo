@@ -1,8 +1,8 @@
 #!/usr/bin/env python
-"""HALO_QWEN3_5_FUSED_CONV: fla's Triton causal conv over query, key and value (``halo/kernels/split_causal_conv.py``)
+"""HALO_QWEN3_5_FUSED_CONV: the one-launch Triton causal conv over query, key and value (``halo/kernels/split_causal_conv.py``)
 gives the per-document torch conv's outputs and gradients in float32 across document boundaries, and the patched
 GatedDeltaNet gives the upstream layer's, run per document. The kernels run under Triton's interpreter in a fresh
-process, at one autotune config, as the interpreter has no driver to benchmark on."""
+process."""
 
 import pytest
 
@@ -15,7 +15,6 @@ os.environ["TRITON_INTERPRET"] = "1"
 os.environ["HALO_QWEN3_5_FUSED_CONV"] = "1"
 import torch
 import torch.nn.functional as F
-from fla.modules.causal_conv1d import ops
 from fla.ops.utils import prepare_chunk_indices
 from transformers.models.qwen3_5 import modeling_qwen3_5 as M
 from halo.kernels.split_causal_conv import SplitCausalConv1d
@@ -23,8 +22,6 @@ from halo.models.families import qwen3_5
 from halo.models.segment_markers import GATED_DELTA_CHUNK_SIZE
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
 
-for kernel in (ops.causal_conv1d_fwd_kernel, ops.causal_conv1d_bwd_kernel):
-    kernel.fn.configs = kernel.fn.configs[:1]
 torch.manual_seed(0)
 found = []
 
