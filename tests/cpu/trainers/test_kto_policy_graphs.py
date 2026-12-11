@@ -118,12 +118,15 @@ def test_a_steps_policy_passes_select_warmed_signatures(tmp_path, monkeypatch, f
     for layer in flat_kto.plan_layers(trainer.model):
         layer.gradient_checkpointing = False
     trainer.kept_layers_per_step = False
-    _step(trainer, _batch(trainer, [0, 1]))
+    batch = _batch(trainer, [0, 1])
+    _step(trainer, batch)
     recorder = trainer._policy_forwards
-    assert recorder.trained_graph_count > 0 and recorder.no_grad.graph_count > 0
-    # The KL rows' no-grad pass and the answers' trained pass each hit a warmed signature.
-    assert (recorder.no_grad.hits, recorder.no_grad.misses) == (1, 0)
-    assert (recorder.hits, recorder.misses) == (1, 0)
+    # The KL rows' no-grad pass hits a warmed signature; the answers' trained pass is captured in the step itself.
+    assert recorder.no_grad.graph_count > 0 and (recorder.no_grad.hits, recorder.no_grad.misses) == (1, 0)
+    assert recorder.trained_graph_count == 1 and (recorder.hits, recorder.misses) == (0, 0)
+    trainer.model.zero_grad(set_to_none=True)
+    _step(trainer, batch)
+    assert recorder.trained_graph_count == 1 and (recorder.hits, recorder.misses) == (1, 0)
 
 
 if __name__ == "__main__":

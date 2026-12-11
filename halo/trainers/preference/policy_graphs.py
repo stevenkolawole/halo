@@ -106,6 +106,7 @@ class CapturedTrainingForwards:
         self.no_grad = CapturedForwards(forward)
         self._pairs: dict[tuple, _Pair] = {}
         self._missed: set[tuple | None] = set()
+        self._failed: set[tuple] = set()
         self._pool: tuple | None = None
         self._stream: torch.cuda.Stream | None = None
         self.capturing = False
@@ -146,8 +147,13 @@ class CapturedTrainingForwards:
         key = self._key(kwargs)
         pair = self._pairs.get(key) if key is not None else None
         if pair is None:
-            if key is not None and (self.capturing or self.lazy and len(self._pairs) < self.max_pairs):
-                return self._capture(key, kwargs)
+            if key is not None and key not in self._failed and (self.capturing or self.lazy and len(self._pairs) < self.max_pairs):
+                try:
+                    return self._capture(key, kwargs)
+                except Exception:  # noqa: BLE001 -- a signature that cannot be captured runs eagerly from then on
+                    self._failed.add(key)
+                    logger.exception("Capturing a trained policy pass failed; its call signature runs eagerly.")
+                    torch.cuda.synchronize()
             return self._eager(key, args, kwargs)
         return self._replay(pair, kwargs)
 

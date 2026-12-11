@@ -485,9 +485,9 @@ class FlatKTOMixin:
         self._gradient_buffers.attach()
 
     def warm_policy_graphs(self, rows: int) -> None:
-        """Capture the policy decoder at every bucket of ``rows`` documents up to the graphed tokens, on synthetic rows:
-        its no-grad forward, and its trained forward and backward with no layer checkpointed. A step whose rows fall in
-        a bucket, and that keeps every layer, replays; any other runs eagerly. The warm-up's gradients are zeroed."""
+        """Capture the policy decoder's no-grad forward at every bucket of ``rows`` documents up to the graphed tokens, on
+        synthetic rows. Its trained forward and backward are captured in the step, at the bucket and the checkpoint
+        pattern the memory gate chose, so the warm-up never holds more activations than a step would."""
         module = base_transformers_model(self.model).get_decoder()
         layers = plan_layers(self.model)
         forwards = install_policy_graphs(module, layers)
@@ -497,11 +497,8 @@ class FlatKTOMixin:
         markers = dataclasses.replace(
             self._segment_markers, chunk_indices=has_gated_delta_net_layers(self.model.config)
         )
-        flags = [layer.gradient_checkpointing for layer in layers]
-        forwards.capturing = True
+        forwards.no_grad.capturing = True
         try:
-            for layer in layers:
-                layer.gradient_checkpointing = False
             for tokens in range(granularity, largest + 1, granularity):
                 real = tokens - resolve_tail_reserve(rows)
                 if real < rows:
@@ -518,11 +515,8 @@ class FlatKTOMixin:
                 padded = pad_flat_row(row, host_markers["cu_seq_lens_q"], bucket)
                 with torch.no_grad():
                     self.model(**padded, use_cache=False)
-                self.model(**padded, use_cache=False)
         finally:
-            forwards.capturing = False
-            for layer, flag in zip(layers, flags, strict=True):
-                layer.gradient_checkpointing = flag
+            forwards.no_grad.capturing = False
         forwards.clear_pending()
         # A step whose checkpoint pattern the warm-up did not see (the memory gate keeps a count per step) captures its
         # pair in place, so the step replays from its first occurrence.
