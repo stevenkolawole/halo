@@ -39,13 +39,14 @@ def _whole(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.full_tensor().detach().clone() if isinstance(tensor, DTensor) else tensor.detach().clone()
 
 
-def _step(mode: str, input_ids: torch.Tensor):
+def _step(mode: str, input_ids: torch.Tensor, family: str = "gpt_oss"):
     """COLLECTIVE. One forward and backward of the same model under ``mode``; its logits and whole gradients."""
     patch = pytest.MonkeyPatch()
     patch.setenv(REPLICATE_DENSE_ENV, MODES[mode])
-    patch.setenv(EMBEDDING_ROWS_ENV, "0" if mode == "replicated_embedding" else "1")
+    # Gemma 4 scales its embedding in its own module, which the row-sharded embedding does not take.
+    patch.setenv(EMBEDDING_ROWS_ENV, "0" if mode == "replicated_embedding" or family == "gemma4_text" else "1")
     torch.manual_seed(1234)
-    model = tiny_family_model(TINY_MOE_FAMILIES["gpt_oss"], overrides={"num_hidden_layers": 2, "vocab_size": VOCAB})
+    model = tiny_family_model(TINY_MOE_FAMILIES[family], overrides={"num_hidden_layers": 2, "vocab_size": VOCAB})
     model.config._attn_implementation = "eager"
     policy = mixed_precision_policy(torch.float32, fp32_reduce=True, cast_forward_inputs=True)
     gathers = []
@@ -62,12 +63,13 @@ def _step(mode: str, input_ids: torch.Tensor):
     return logits.detach(), grads, placements, len(gathers)
 
 
-def _replicated_rank(rank: int) -> None:
+def _replicated_rank(rank: int, family: str = "gpt_oss") -> None:
     torch.manual_seed(7 + rank)
     input_ids = torch.randint(0, VOCAB, (2, 12))
-    steps = {mode: _step(mode, input_ids) for mode in MODES}
+    modes = ("sharded", "replicated_embedding") if family == "gemma4_text" else MODES
+    steps = {mode: _step(mode, input_ids, family) for mode in modes}
     logits, grads, _, _ = steps["sharded"]
-    for mode in ("replicated", "replicated_embedding"):
+    for mode in ("replicated_embedding",) if family == "gemma4_text" else ("replicated", "replicated_embedding"):
         mode_logits, mode_grads, placements, gathers = steps[mode]
         torch.testing.assert_close(mode_logits, logits, rtol=1e-5, atol=1e-6)
         assert mode_grads.keys() == grads.keys() and EMBEDDING in grads
@@ -84,6 +86,14 @@ def _replicated_rank(rank: int) -> None:
 
 def test_replicated_groups_train_the_sharded_step_without_gathering():
     run_gloo_ranks(_replicated_rank, RANKS)
+
+
+def _replicated_rank_gemma4(rank: int) -> None:
+    _replicated_rank(rank, "gemma4_text")
+
+
+def test_replicated_gemma4_trains_the_sharded_step_without_gathering():
+    run_gloo_ranks(_replicated_rank_gemma4, RANKS)
 
 
 def _adamw_run(mode: str, rank: int) -> dict[str, torch.Tensor]:
