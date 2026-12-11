@@ -44,6 +44,7 @@ from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.families.muse_glimmer import apply_muse_glimmer_patches
 from halo.models.families.muse_spark import apply_muse_spark_patches
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
+from halo.models.families.qwen3_5 import apply_qwen3_5_patches
 from halo.models.families.qwen4_exp.forwards import apply_qwen4_exp_patches, verify_qwen4_exp_patched
 from halo.models.families.zaya import apply_zaya_patches
 from halo.models.hyper_connections import apply_hyper_connection_patches
@@ -206,6 +207,10 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # no engine clamps, and Radio's layer scale trains a value no engine reads.
     if model_type_matches(model_config, "nemotron_h"):
         apply_nemotron_h_patches()
+    # Under HALO_QWEN3_5_FUSED_CONV, else the GatedDeltaNet conv writes one tensor that fla copies into query, key and
+    # value in every layer.
+    if model_type_matches(model_config, "qwen3_5"):
+        apply_qwen3_5_patches()
     # Else the 95 GiB n-gram table is a trainable parameter every wrap, cast, optimizer and save would carry, every
     # sparse layer reads a [T, T] mask, and packed documents leak through the per-layer embedding.
     if model_type_matches(model_config, "qwen4_exp"):
