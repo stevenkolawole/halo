@@ -141,3 +141,7 @@ def test_a_fixed_buffer_is_not_scaled_down_on_a_smaller_step():
     assert _bound(measured, (500,)) < need
     assert _bound_with_fixed(measured, (500,)) >= need
     assert _bound_with_fixed(measured, (3000,)) >= fixed + per_token * 3000
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

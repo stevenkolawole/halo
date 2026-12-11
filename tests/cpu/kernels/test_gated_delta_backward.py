@@ -597,3 +597,7 @@ def test_no_fallback_warning_where_the_pinned_kernel_serves(monkeypatch, caplog)
     with caplog.at_level(logging.WARNING, logger=finalization.__name__):
         finalization._warn_on_torch_gated_backward(_gated_delta_model())
     assert not caplog.records
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

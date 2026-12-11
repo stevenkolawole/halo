@@ -78,3 +78,7 @@ def test_kept_layers_need_flattened_checkpointed_pairs(tmp_path):
         rows._trainer(
             _model(), tmp_path, attn_implementation=FA2, gradient_checkpointing=False, kept_layers_per_step=True
         )
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -749,3 +749,7 @@ def test_gated_delta_hybrids_flatten_where_their_segment_kernels_are_installed(t
     padded = _trainer(model, f"{tmp_path}/padded", attn, padding_free=False)
     assert flat._flattens_rows and not padded._flattens_rows
     _assert_same_step(_step(flat), _step(padded))
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

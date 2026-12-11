@@ -7,8 +7,6 @@ import pytest
 
 from tests.common.repo import probe_findings
 
-pytestmark = pytest.mark.cpu
-
 _MARKER = "GLIMMER_FUSED_GAPS:"
 _PROBE = f"""
 import os
@@ -63,3 +61,7 @@ print({_MARKER!r} + "|".join(found))
 
 def test_fused_decoder_matches_upstream_in_float32_interpreted():
     assert probe_findings(_PROBE, _MARKER) == []
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

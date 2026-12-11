@@ -203,3 +203,7 @@ def test_compiling_liger_parts_fails_without_the_skip(monkeypatch):
 def test_liger_class_swap_is_recognised():
     assert compiled_layers._is_liger_part(rms_norm.LigerRMSNormForQwen3Next(8))
     assert not compiled_layers._is_liger_part(compiled_layers._decoder_layers(_model("qwen3_5"))[0].mlp)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

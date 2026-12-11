@@ -89,7 +89,7 @@ class KTOScriptArguments(VisionTrainingArguments, CommonScriptArguments):
             "help": "Unset: on wherever KTO flattens its rows under gradient_checkpointing. With gradient_checkpointing on KTO's flattened rows: before each training step, keep the activations "
             "of as many of the last decoder layers as the step's token counts allow, from a memory line measured in the "
             "run, one count agreed by every rank. Losses and gradients are those of full checkpointing. "
-            "See halo/models/kept_layers.py."
+            "See KeptLayers."
         },
     )
 
@@ -133,7 +133,7 @@ class SMPOConfig(
             "help": "Unset: on wherever SMPO flattens its pairs under gradient_checkpointing on a model without experts. "
             "Before each training step, keep the activations of as many of the last decoder layers as the step's token "
             "counts allow, from a memory line measured in the run, one count agreed by every rank. Losses and gradients "
-            "are those of full checkpointing. See halo/models/kept_layers.py."
+            "are those of full checkpointing. See KeptLayers."
         },
     )
     use_margin_schedule: bool = field(

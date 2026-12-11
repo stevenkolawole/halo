@@ -1,16 +1,13 @@
 """Fused Triton kernels for the Muse Glimmer text decoder: the centered RMSNorm (``(1 + w)`` scale), the residual add
-after it, the pre-MLP norm of the sum, the weightless query and key norm, and the SiLU gate product.
+after it, the pre-MLP norm of the sum, the weightless query and key norm, and the SiLU gate product. Each keeps the
+stock layer's rounding: a norm computes in float32 and rounds its output, a residual add rounds once, and the backward
+rounds each norm's input gradient before two gradients are summed, as autograd does on the eager path."""
 
-Each kernel keeps the stock layer's rounding: a norm computes in float32 and rounds its output to the activation dtype,
-a residual add rounds once, and the backward rounds each norm's input gradient before two gradients are summed, as
-autograd does on the eager path.
-
-Source: adapted from Microck's ``halo/kernels/muse_glimmer_ops.py`` (https://github.com/Microck/halo, branch
-``opt/meta-glimmer-fused-kernels``, commit 9fbbff38cc12deb5717082c3cdbf7d5592557057, 5 December 2026, a fork of
-Halo under Apache-2.0). Changed here: the norm weights get their gradients, so full fine-tuning can use the kernels
-(the source returns none and falls back to stock code when a norm weight trains); the backward kernels walk a block
-of rows per program and sum the weight gradient in float32 per program; the patch binds per-instance forwards instead
-of swapping classes, so FSDP2's wrapped layer classes and activation checkpointing keep working."""
+# Adapted from Microck's ``muse_glimmer_ops`` module (https://github.com/Microck/halo, branch
+# ``opt/meta-glimmer-fused-kernels``, commit 9fbbff38cc12deb5717082c3cdbf7d5592557057, 5 December 2026, a fork of Halo
+# under Apache-2.0). Changed here: the norm weights get their gradients, so full fine-tuning can use the kernels; the
+# backward kernels walk a block of rows per program and sum the weight gradient in float32 per program; the patch binds
+# per-instance forwards instead of swapping classes, so FSDP2's wrapped layer classes and activation checkpointing work.
 
 from __future__ import annotations
 

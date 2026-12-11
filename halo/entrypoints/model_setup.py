@@ -29,7 +29,6 @@ from halo.data.collators.collator_rules import (
 )
 from halo.distributed.tensor_parallel.hf_plan import is_input_embedding_tp_sharded
 from halo.entrypoints.script import ScriptContext
-from halo.kernels.lowp.fp8_linear import apply_fp8_linears
 from halo.model_loading.dtype import resolve_quantization_config, resolve_training_dtype
 from halo.model_loading.liger.dispatch import finalize_liger_after_direct_load
 from halo.model_loading.parallel.frozen_models import load_reference_model_for_preference
@@ -55,7 +54,6 @@ from halo.models.attention.selection import (
     preferred_flash_impl,
     uses_fa4_dedicated_head_dim,
 )
-from halo.models.gradient_checkpointing_plan import plan_layers
 from halo.models.introspection.context_window import is_bounded_length, resolve_length_to_context
 from halo.models.introspection.modality import is_vlm_model
 from halo.models.mtp.spec import MtpHeadRequest
@@ -363,8 +361,6 @@ def load_model_and_tokenizer(
         mtp_head=mtp_head,
     )
     finalize_liger_after_direct_load(training_config, use_liger_kernel, model)
-    if args.fp8_linears != "off":
-        apply_fp8_linears(plan_layers(model), args.fp8_linears, args.fp8_scaling)
     if context.policy_from_checkpoint:
         model.config._name_or_path = model_config.model_name_or_path
     return model, tokenizer

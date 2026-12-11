@@ -22,11 +22,10 @@ from halo.trainers.preference.kto import DistributedKTOTrainer
 from halo.trainers.preference.moved_pairs import plan_pairs
 from tests.common.gated_delta_segments import install_segment_kernel_stand_in
 from tests.common.gloo import run_gloo_ranks
+from tests.common.models import TINY_QWEN35_CONFIG, TINY_QWEN35_VISION_CONFIG
 from tests.common.packed_flash_varlen import flash_here, install_reference_flash, set_attn_implementation
 from tests.common.tiny_models import (
     TINY_DENSE_FAMILIES,
-    TINY_QWEN35_CONFIG,
-    TINY_QWEN35_VISION_CONFIG,
     TinyFamily,
     _composite,
     tiny_family_model,

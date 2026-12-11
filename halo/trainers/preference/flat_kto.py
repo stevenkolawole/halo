@@ -18,6 +18,7 @@ from halo.data.completion_spans import completion_labels
 from halo.models.attention.selection import effective_attn_implementation, is_flash_attn_implementation
 from halo.models.kept_layers import CUDA_MEMORY, DeviceMemory, KeptLayers
 from halo.runtime.collectives import all_gather_cat
+from halo.runtime.consensus import rank_min
 from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 from halo.trainers.preference.moved_pairs import plan_pairs
 from halo.trainers.preference.pair_rows import (
@@ -149,8 +150,7 @@ class FlatKTOMixin:
                     (int(answers.sum(dim=1).max()) + 1) * len(answers),
                 ]
         sizes = tuple(sizes)
-        device = inputs["attention_mask"].device
-        count = self._kept_layers.agree(self._kept_layers.forecast(sizes).kept, device)
+        count = rank_min([self._kept_layers.forecast(sizes).kept])[0]
         if count != self._kept_count and is_global_main_process():
             logger.info("KTO keeps the activations of %d of %d decoder layers.", count, len(self._kept_layers.layers))
         self._kept_count = count

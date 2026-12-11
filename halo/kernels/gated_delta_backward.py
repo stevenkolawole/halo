@@ -1,13 +1,11 @@
-"""The gated chunk backward of fla's delta rule (``chunk_bwd_dqkwg`` with a per-token gate) in torch, registered as an
-fla backend for exactly the calls fla refuses to run on its Triton kernel: SM90 under a Triton in [3.4.0, 3.7.1), whose
-Hopper codegen corrupts the kernel's ``dk`` and ``dg`` (fla #640). fla's TileLang backend, where it accepts the call,
-runs first; anywhere else fla's Triton kernel runs.
+"""The gated chunk backward of fla's delta rule (``chunk_bwd_dqkwg`` with a per-token gate), registered as an fla
+backend for exactly the calls fla refuses on its Triton kernel: SM90 under a Triton in [3.4.0, 3.7.1), whose Hopper
+codegen corrupts ``dk`` and ``dg`` (fla #640). Where measured right, fla's own kernel at one pinned config serves those
+calls; elsewhere a torch version does. fla's TileLang backend, where it accepts the call, runs first."""
 
-Ahead of the torch version, fla's own Triton kernel at one pinned config (``num_warps=4, num_stages=3``) serves those
-calls where it was measured right: Triton 3.6.0 (Halo's Hopper image) with key and value heads of 128. On an
-H200 at Qwen3.5-9B's sizes every pinned config matched the torch backward's distance to float32 on dq, dk, dw and dg,
-in joined and padded rows, at 13 times its speed (runs/dense_models/results/gdn_backward). The autotuner is skipped, so
-no other config can be picked."""
+# The pinned config (``num_warps=4, num_stages=3``) is measured right only under Triton 3.6.0 (Halo's Hopper image) with
+# key and value heads of 128: on an H200 at Qwen3.5-9B's sizes it matched the torch backward's distance to float32 on
+# dq, dk, dw and dg, in joined and padded rows, at 13 times its speed. The autotuner is skipped, so no other config runs.
 
 import logging
 
@@ -198,7 +196,7 @@ class TorchGatedBackwardBackend(BaseBackend):
 
 # The config and Triton release measured right on SM90 (see the module docstring).
 _PINNED_WARPS, _PINNED_STAGES, _PINNED_TRITON, _PINNED_HEAD = 4, 3, "3.6.0", 128
-_PINNED_LOGGED: list[bool] = []  # once per process
+_pinned_logged: list[bool] = []  # once per process
 
 
 def chunk_bwd_dqkwg_pinned(
@@ -259,8 +257,8 @@ def chunk_bwd_dqkwg_pinned(
         "BV": BV,
         "STATE_V_FIRST": state_v_first,
     }
-    if not _PINNED_LOGGED:
-        _PINNED_LOGGED.append(True)
+    if not _pinned_logged:
+        _pinned_logged.append(True)
         logger.info(
             "fla's gated chunk backward runs its Triton kernel at num_warps=4, num_stages=3 on this Hopper GPU."
         )
