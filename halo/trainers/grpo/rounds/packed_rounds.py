@@ -80,6 +80,15 @@ class PackedRoundMixin:
                 f"{self.args.steps_per_generation} slots."
             )
 
+    def _warm_packed_row_kernels(self) -> None:
+        """COLLECTIVE. A two-document packed forward and backward, so the varlen attention and the delta-rule and conv
+        variants a packed call launches compile and load at construction (:meth:`_warm_scoring_pass`)."""
+        if not torch.cuda.is_available():
+            return
+        keep = 4
+        ids = torch.zeros(2, 2 * keep, dtype=torch.long, device=self.accelerator.device)
+        self._warm_scoring_pass(ids, keep, compute_entropy=False)
+
     def _plan_round(self, attention_mask: torch.Tensor, num_dummy_rows: int = 0) -> MicrobatchPlan:
         """COLLECTIVE. The round's real rows planned into bins, the world's bin count and widest bin agreed."""
         return plan_round_microbatches(

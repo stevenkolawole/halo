@@ -288,19 +288,6 @@ class CommonScriptArguments(TorchProfilerArguments, CheckpointArguments, ModelLo
             "See agent-docs/training-methods/callbacks.md#gradientcheckpointingplancallback."
         },
     )
-    fp8_linears: Literal["off", "forward_backward", "backward"] = field(
-        default="off",
-        metadata={
-            "help": "FP8 products (torch._scaled_mm, Hopper and newer) in the text decoder's linear layers: "
-            "'forward_backward' runs all three products of each layer in FP8, 'backward' only the two backward ones, so "
-            "the loss is bf16's. Norms, embeddings and the output layer stay bf16; weights and optimizer state keep their "
-            "dtype; no-grad forwards of the trained model use the same products, a separate reference model stays bf16."
-        },
-    )
-    fp8_scaling: Literal["tensorwise", "rowwise"] = field(
-        default="tensorwise",
-        metadata={"help": "Scale of fp8_linears: one per operand (e4m3, gradients e5m2) or one per row (e4m3)."},
-    )
     enable_efficiency_metrics: bool = field(
         default=False,
         metadata={

@@ -127,7 +127,6 @@ def main():
         callbacks=callbacks,
         resume_checkpoint=context.resume_checkpoint,
         policy_from_checkpoint=context.policy_from_checkpoint,
-        kept_layers_per_step=args.kept_layers_per_step,
         **distributed_trainer_kwargs(args, parallelism_config, dataset_presharded=dataset_presharded),
     )
     run_trainer(

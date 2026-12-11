@@ -27,15 +27,12 @@ from halo.trainers.parallelism.pipeline_rules import (
     reject_pp_compute_metrics,
     reject_pp_ref_model,
 )
-from halo.trainers.preference.flat_kto import FlatKTOMixin
 from halo.trainers.preference.preference_rules import reject_kto_pp_loss_type
 from halo.trainers.preference.trl_preference import TRLPreferenceMixin
 from halo.trainers.trl_dataset_prep import TRLDatasetPrepMixin
 
 
-class DistributedKTOTrainer(
-    FlatKTOMixin, TRLPreferenceMixin, DistributedTrainerMixin, TRLDatasetPrepMixin, KTOTrainer
-):
+class DistributedKTOTrainer(TRLPreferenceMixin, DistributedTrainerMixin, TRLDatasetPrepMixin, KTOTrainer):
     _tag_names = ["trl", "kto"]
 
     PP_REFUSAL = None
