@@ -7,6 +7,7 @@ import torch.nn as nn
 from transformers.models.gemma4 import modeling_gemma4
 
 from halo.env import env_flag
+from halo.models.families.gemma4_router import apply_gemma4_router_tail
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
 
@@ -130,4 +131,5 @@ def apply_gemma4_compiled_glue() -> None:
     )
     verify_upstream_parameters(UPSTREAM_ROTARY, ("x", "cos", "sin", "unsqueeze_dim"), "_compiled_rotary")
     patch_layer_forward(_LAYER, _layer_forward)
+    apply_gemma4_router_tail()
     modeling_gemma4.apply_rotary_pos_emb = _compiled_rotary
