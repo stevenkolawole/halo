@@ -48,10 +48,13 @@ def test_rows_padded_to_a_graph_bucket_train_the_flattened_step(tmp_path, monkey
 
 def test_policy_graphs_refuse_a_model_that_routes_to_experts(tmp_path, monkeypatch):
     monkeypatch.setattr(segment_markers, "SEQ_IDX_CONV_BACKEND", ("stand-in", lambda: True))
+    trainer = _trainer(
+        tiny_family_model(TINY_MOE_FAMILIES["nemotron_h"], overrides={"vocab_size": VOCAB}), tmp_path, "sdpa"
+    )
+    # Resolved on a built trainer: a refusal raised inside the trainer's construction left the switch set for later tests.
     monkeypatch.setenv("HALO_SMPO_POLICY_GRAPHS", "padded")
-    model = tiny_family_model(TINY_MOE_FAMILIES["nemotron_h"], overrides={"vocab_size": VOCAB})
     with pytest.raises(ValueError, match="routes tokens to experts"):
-        _trainer(model, tmp_path, "sdpa")
+        trainer._resolve_policy_graphs(trainer.args)
 
 
 class _NoGradStandIn:
