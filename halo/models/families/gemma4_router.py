@@ -3,9 +3,9 @@ norm and projection stay compiled; the tail runs as one autograd Function whose 
 gradient in float32, where Inductor's fused reduction of that backward cost about 3 ms a layer at kit size."""
 
 import torch
-import torch.nn as nn
 from transformers.models.gemma4 import modeling_gemma4
 
+from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
 
 _ROUTER = modeling_gemma4.Gemma4TextRouter
@@ -72,5 +72,4 @@ def apply_gemma4_router_tail() -> None:
     if gemma4_router_tail_applied():
         return
     verify_upstream_parameters(UPSTREAM_ROUTER_FORWARD, ("self", "hidden_states"), "_router_forward")
-    _ROUTER.forward = _router_forward
-
+    patch_layer_forward(_ROUTER, _router_forward)
