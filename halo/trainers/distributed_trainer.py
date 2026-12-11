@@ -3,6 +3,7 @@ module."""
 
 import gc
 import logging
+import types
 from typing import Any, ClassVar, Literal
 
 import torch
@@ -182,17 +183,15 @@ def _parallelism_log_fields(config, ep_config, has_ep_layers: bool) -> dict[str,
 def _skip_settled_train_walk(model: nn.Module) -> None:
     """Once per model: its ``train`` returns at once when every module is already in the asked mode. The inherited step
     calls ``model.train()`` every step, and its walk sets ``training`` through ``nn.Module.__setattr__`` on every module
-    (about 5 ms of host time per step on Qwen3.5-0.8B, profiled), where reading the flags costs a fraction of that."""
-    if "train" in model.__dict__:
-        return
-    walk = type(model).train
+    (0.73 ms per call on Qwen3.5-0.8B's 385 modules against 0.23 ms for reading the flags, CPU bench)."""
+    if "train" not in model.__dict__:
+        model.train = types.MethodType(_train_unless_settled, model)
 
-    def train(mode: bool = True) -> nn.Module:
-        if all(module.training is mode for module in model.modules()):
-            return model
-        return walk(model, mode)
 
-    model.train = train
+def _train_unless_settled(model: nn.Module, mode: bool = True) -> nn.Module:
+    if all(module.training is mode for module in model.modules()):
+        return model
+    return type(model).train(model, mode)
 
 
 class DistributedTrainerMixin(

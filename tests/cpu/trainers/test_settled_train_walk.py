@@ -1,5 +1,7 @@
 """The step's ``model.train()`` returns at once when every module is already training, and walks as before otherwise."""
 
+import copy
+
 import pytest
 import torch.nn as nn
 
@@ -19,6 +21,9 @@ def test_train_walks_only_when_a_module_is_out_of_mode():
     assert model.train() is model and all(module.training for module in model.modules())
     model.train(False)
     assert not any(module.training for module in model.modules())
+    copied = copy.deepcopy(model)  # the copy tests and walks its own modules
+    copied.train()
+    assert all(module.training for module in copied.modules()) and not model.training
 
 
 if __name__ == "__main__":
