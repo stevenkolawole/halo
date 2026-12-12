@@ -1,7 +1,8 @@
 #!/usr/bin/env python
 """HALO_ADAMW_STATIC_TABLES: fused AdamWBF16 launches that read their index and scalar tables, and the deferred clip
 scale, at fixed addresses give the per-step launches' update bit for bit over 4 steps (fresh gradients, steps and seeds
-each time, clip scale on and off), and keep those addresses. Under Triton's interpreter in a fresh process."""
+each time, clip scale on and off) when later steps replay the first step's launches with only the tables refreshed, as a
+CUDA graph would, and keep those addresses. Under Triton's interpreter in a fresh process."""
 
 import pytest
 import torch
@@ -47,9 +48,12 @@ for step_shift, grad_scale in enumerate((None, torch.tensor(0.3), torch.tensor(0
     for live in groups[0].values():
         index, hparams, num_programs = _launch_tables(live)
         _launch_fused(live, index, hparams, num_programs, grad_scale, None, _MAX_TENSORS_PER_LAUNCH)
-    for live in groups[1].values():
-        launches.launch(live, grad_scale, None, _MAX_TENSORS_PER_LAUNCH)
-    held = sorted((t.data_ptr() for pair in launches._tables.values() for t in pair))
+    # From the second step on, run() replays the first step's launch arguments with only the tables refreshed, as a
+    # captured graph would.
+    launches.pending = [list(live) for live in groups[1].values()]
+    launches.refresh()
+    launches.run(grad_scale, None, _MAX_TENSORS_PER_LAUNCH)
+    held = [launches._index.data_ptr(), launches._hparams.data_ptr()]
     if addresses is not None and held != addresses:
         found.append(f"step {{step_shift}} moved the tables")
     addresses = held

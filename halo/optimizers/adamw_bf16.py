@@ -345,24 +345,51 @@ def _fused_adam_bf16_step(updates: Sequence[_FusedUpdate], grad_scale: Tensor | 
 
 
 class _StaticLaunches:
-    """Fused launches whose index and scalar tables sit at fixed device addresses, refreshed in place each step from the
-    host-built tables (one copy each), so the launches can be captured once in a CUDA graph and replayed every step.
-    A launch is keyed by its group key and its parameters; its program count depends on their sizes alone."""
+    """Fused launches whose index and scalar tables sit at fixed device addresses, so a CUDA graph can capture
+    :meth:`run` once and replay it every step. :meth:`refresh` writes the step's tables (steps, seeds, step sizes) into
+    one held index buffer and one held scalar buffer, one copy each, outside any graph; each launch reads its own slice.
+    The layout is fixed by the launches' group keys and parameters, whose program counts depend on their sizes alone."""
 
     def __init__(self) -> None:
-        self._tables: dict[tuple, tuple[Tensor, Tensor]] = {}
+        self.pending: list[list[_FusedUpdate]] = []
+        self._layout: tuple | None = None
+        self._index: Tensor | None = None
+        self._hparams: Tensor | None = None
+        self._launches: list[tuple[list[_FusedUpdate], Tensor, Tensor, int]] = []
 
-    def launch(self, updates: Sequence[_FusedUpdate], grad_scale: Tensor | None, skip: Tensor | None, table_size: int):
-        index, hparams, num_programs = _launch_tables(updates)
-        device = updates[0].tensors[0].device
-        key = (updates[0].group_key, tuple(id(update.param) for update in updates))
-        if key not in self._tables:
-            self._tables[key] = (torch.empty_like(index, device=device), torch.empty_like(hparams, device=device))
-        held_index, held_hparams = self._tables[key]
-        pinned = device.type == "cuda"
-        held_index.copy_(index.pin_memory() if pinned else index, non_blocking=pinned)
-        held_hparams.copy_(hparams.pin_memory() if pinned else hparams, non_blocking=pinned)
-        _launch_fused(updates, held_index, held_hparams, num_programs, grad_scale, skip, table_size)
+    def refresh(self) -> None:
+        tables = [_launch_tables(updates) for updates in self.pending]
+        layout = tuple((updates[0].group_key, tuple(id(u.param) for u in updates)) for updates in self.pending)
+        index = torch.cat([table[0].flatten() for table in tables]) if tables else torch.empty(0, dtype=torch.int64)
+        hparams = torch.cat([table[1].flatten() for table in tables]) if tables else torch.empty(0)
+        if layout != self._layout:
+            if self._layout is not None:
+                raise RuntimeError("AdamWBF16 static tables: the set of stepped parameters changed between steps")
+            device = self.pending[0][0].tensors[0].device if self.pending else torch.device("cpu")
+            self._index = torch.empty_like(index, device=device)
+            self._hparams = torch.empty_like(hparams, device=device)
+            self._launches, at_index, at_hparams = [], 0, 0
+            for updates, (table_index, table_hparams, num_programs) in zip(self.pending, tables, strict=True):
+                n_index, n_hparams = table_index.numel(), table_hparams.numel()
+                self._launches.append(
+                    (
+                        updates,
+                        self._index[at_index : at_index + n_index].view(table_index.shape),
+                        self._hparams[at_hparams : at_hparams + n_hparams].view(table_hparams.shape),
+                        num_programs,
+                    )
+                )
+                at_index, at_hparams = at_index + n_index, at_hparams + n_hparams
+            self._layout = layout
+        pinned = self._index.device.type == "cuda"
+        # A pageable copy would synchronize the stream; the caching host allocator keeps a pinned source alive.
+        self._index.copy_(index.pin_memory() if pinned else index, non_blocking=pinned)
+        self._hparams.copy_(hparams.pin_memory() if pinned else hparams, non_blocking=pinned)
+        self.pending = []
+
+    def run(self, grad_scale: Tensor | None, skip: Tensor | None, table_size: int) -> None:
+        for updates, index, hparams, num_programs in self._launches:
+            _launch_fused(updates, index, hparams, num_programs, grad_scale, skip, table_size)
 
 
 def _scaled_grad(grad: Tensor, grad_scale: Tensor | None) -> Tensor:
@@ -442,6 +469,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         self._grad_scale: Tensor | None = None
         self._static = _StaticLaunches() if static_tables else None
         self._held_scale: Tensor | None = None
+        self._held_args: tuple[Tensor | None, Tensor | None] = (None, None)
 
     def defer_grad_scale(self, scale: Tensor) -> None:
         """Multiply every gradient by ``scale`` (a device fp32 scalar) once, inside the next :meth:`step`. Each is
@@ -466,7 +494,26 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
+        self._step()
+        if self._static is not None:
+            self.launch_held()
+        return loss
 
+    @torch.no_grad()
+    def prepare_held_step(self) -> None:
+        """With static tables: all of :meth:`step` but the fused launches, whose tables it writes in place for
+        :meth:`launch_held`, or for a CUDA graph captured around :meth:`launch_held`, to run. Any parameter off the
+        fused path (fp32, or not on CUDA) is stepped here, outside the graph."""
+        if self._static is None:
+            raise RuntimeError("AdamWBF16.prepare_held_step needs static_tables=True")
+        self._step()
+
+    def launch_held(self) -> None:
+        """The fused launches of the last :meth:`prepare_held_step`, reading only held tensors (capturable)."""
+        if self._static._launches:
+            self._static.run(*self._held_args, _tensors_per_launch(self._static._launches[0][0][0].tensors[0].device))
+
+    def _step(self) -> None:
         grad_scale, self._grad_scale = self._grad_scale, None
         skip = self._take_step_skip(self.param_groups)
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
@@ -543,13 +590,15 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 self._launch(launch, grad_scale, skip)
         if fused_params:
             torch.autograd.graph.increment_version(fused_params)
-        return loss
+        if self._static is not None:
+            self._static.refresh()
+            self._held_args = (grad_scale, skip)
 
     def _launch(self, updates: Sequence[_FusedUpdate], grad_scale: Tensor | None, skip: Tensor | None) -> None:
         if self._static is None:
             _fused_adam_bf16_step(updates, grad_scale, skip)
         else:
-            self._static.launch(updates, grad_scale, skip, _tensors_per_launch(updates[0].tensors[0].device))
+            self._static.pending.append(list(updates))
 
 
 def adamw_bf16_optimizer_from_args(model: torch.nn.Module, args: Any, decay_parameters: Sequence[str]):
