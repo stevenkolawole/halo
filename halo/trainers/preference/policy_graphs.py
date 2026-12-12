@@ -25,6 +25,8 @@ SMPO_POLICY_GRAPHS_ENV = "HALO_SMPO_POLICY_GRAPHS"
 # On: a captured backward keeps each gradient it makes in the graph pool and hands that tensor to the parameter after a
 # replay, in place of adding it into a zeroed buffer.
 SMPO_GRAD_INTO_BUFFERS_ENV = "HALO_SMPO_GRAD_INTO_BUFFERS"
+# On: the dataloader workers build each graphed row (``halo.trainers.preference.prepared_rows``).
+SMPO_WORKER_ROWS_ENV = "HALO_SMPO_WORKER_ROWS"
 PolicyGraphMode = Literal["off", "padded", "captured"]
 
 

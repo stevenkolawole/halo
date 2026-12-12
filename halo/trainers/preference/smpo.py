@@ -63,11 +63,11 @@ from halo.trainers.metrics.stored_metrics import StoredMetricsMixin
 from halo.trainers.parallelism.pipeline_loss_adapter import PipelineLossAdapter
 from halo.trainers.preference.moved_pairs import move_pairs
 from halo.trainers.preference.pair_rows import (
+    FlatRow,
     flat_row_markers,
     flatten_pairs,
     log_flattening,
     log_varlen,
-    mask_layout,
     resolve_prompt_sharing,
     set_attention,
     takes_logits_to_keep,
@@ -76,6 +76,7 @@ from halo.trainers.preference.pair_rows import (
 from halo.trainers.preference.policy_graphs import (
     SMPO_GRAD_INTO_BUFFERS_ENV,
     SMPO_POLICY_GRAPHS_ENV,
+    SMPO_WORKER_ROWS_ENV,
     CapturedTrainingForwards,
     GradientBuffers,
     PolicyGraphMode,
@@ -89,11 +90,15 @@ from halo.trainers.preference.preference_rules import (
     reject_smpo_pp_options,
     reject_smpo_vlm_options,
 )
+from halo.trainers.preference.prepared_rows import (
+    PREPARED_ROW_KEY,
+    GraphedRowPlan,
+    PreparedRowCollator,
+    build_graphed_row,
+    received_row,
+)
 from halo.trainers.preference.reference_graphs import (
-    pad_flat_row,
     resolve_bucket_granularity,
-    resolve_graphed_tokens,
-    resolve_row_bucket,
     synthetic_bucket_rows,
 )
 from halo.trainers.preference.smpo_objective import (
@@ -184,6 +189,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
     # ``captured``, the gradients added into fixed buffers.
     _policy_graph_mode: PolicyGraphMode = "off"
     _policy_forwards: CapturedTrainingForwards | None = None
+    _stepped_on_worker_row = False
     _gradient_buffers: GradientBuffers | None = None
 
     def __init__(
@@ -288,6 +294,10 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         self._configure_distributed_modes()
         self._keeps_layers = self._resolve_kept_layers(model, args)
         self._policy_graph_mode = self._resolve_policy_graphs(args)
+        if self._policy_graph_mode != "off" and env_flag(SMPO_WORKER_ROWS_ENV):
+            self.data_collator = PreparedRowCollator(self.data_collator, self._graphed_row_plan(self.model))
+            if is_global_main_process():
+                logger.info("SMPO builds its graphed rows in the dataloader workers.")
 
     def compute_loss(
         self,
@@ -387,6 +397,14 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
     ) -> dict[str, torch.Tensor]:
         """One forward over the chosen ⧺ rejected concat. ``real_pairs`` supervises only the batch's first pairs, since
         the rest pad the split's final round; ``None`` supervises every pair."""
+        prepared = batch.get(PREPARED_ROW_KEY)
+        if prepared is not None:
+            if real_pairs is None and self._graphs_this_pass(model):
+                if not self._stepped_on_worker_row and is_global_main_process():
+                    logger.info("SMPO steps on a row built in a dataloader worker.")
+                self._stepped_on_worker_row = True
+                return self._forward_flat_row(model, received_row(prepared), batch["prompt_input_ids"].size(0))
+            batch = {key: value for key, value in batch.items() if key != PREPARED_ROW_KEY}
         concat_batch = concatenate_pairs(batch, self.pad_token_id, self.parallelism_config.cp_size)
         num_chosen = concat_batch["num_chosen"]
         device = model.device if hasattr(model, "device") else next(model.parameters()).device
@@ -572,30 +590,34 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
                 lengths = lengths.tolist()
             if moved is not None:
                 input_ids, labels, lengths = moved.input_ids, moved.labels, moved.lengths
-        config = self._base_model(model).config
-        graphed = self._policy_graph_mode != "off" and model.training and torch.is_grad_enabled()
-        markers, layout, host_bounds = self._segment_markers, None, None
-        if graphed:
-            # The layout read off one host copy of the masks: padding needs the row's bounds on the host.
-            markers = self._row_markers()
-            masks = torch.stack([attention_mask.bool(), labels != LABEL_IGNORE_INDEX]).cpu()
-            host_layout = mask_layout(masks[0], masks[1], markers)
-            host_bounds, layout = host_layout.markers["cu_seq_lens_q"], host_layout.to(input_ids.device)
-            self._prepare_policy_graphs(model, input_ids.size(0))
-        row = flatten_pairs(
-            input_ids,
-            attention_mask,
-            labels,
-            lengths,
-            config=config,
-            markers=markers,
-            scored_only=self._keeps_answer_logits,
-            layout=layout,
-        )
+        if self._graphs_this_pass(model) and lengths is None:
+            row = build_graphed_row(input_ids, attention_mask, labels, self._graphed_row_plan(model))
+        else:
+            row = flatten_pairs(
+                input_ids,
+                attention_mask,
+                labels,
+                lengths,
+                config=self._base_model(model).config,
+                markers=self._segment_markers,
+                scored_only=self._keeps_answer_logits,
+            )
+        return self._forward_flat_row(model, row, num_chosen, moved)
+
+    def _graphs_this_pass(self, model: nn.Module) -> bool:
+        return self._policy_graph_mode != "off" and model.training and torch.is_grad_enabled()
+
+    def _graphed_row_plan(self, model: nn.Module) -> GraphedRowPlan:
+        return GraphedRowPlan(self.pad_token_id, self._base_model(model).config, self._row_markers(), True)
+
+    def _forward_flat_row(
+        self, model: nn.Module, row: FlatRow, num_chosen: int, moved: Any = None
+    ) -> dict[str, torch.Tensor]:
+        """The flattened row forwarded, its log-probabilities clipped and summed per sequence."""
         targets, sequence, forward_kwargs = row.targets, row.sequence, row.forward_kwargs
-        if host_bounds is not None and int(host_bounds[-1]) <= resolve_graphed_tokens():
-            bucket = resolve_row_bucket(int(host_bounds[-1]), len(host_bounds) - 1, resolve_bucket_granularity())
-            forward_kwargs = pad_flat_row(forward_kwargs, host_bounds, bucket)
+        graphed = self._graphs_this_pass(model)
+        if graphed:
+            self._prepare_policy_graphs(model, 2 * num_chosen)
         sizes = (int(forward_kwargs["input_ids"].numel()), int(targets.numel()))
         keeping = partial(self._keeping_layers, model, sizes)
         forwards = self._policy_forwards if graphed else None
