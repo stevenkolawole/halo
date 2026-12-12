@@ -18,7 +18,8 @@ from halo.trainers.preference.reference_graphs import CapturedForwards, call_sig
 
 logger = logging.getLogger(__name__)
 
-PolicyGraphMode = Literal["off", "captured"]
+# ``padded`` pads the rows and keeps the gradient buffers without capturing: the CPU form of ``captured``.
+PolicyGraphMode = Literal["off", "padded", "captured"]
 
 
 class GradientBuffers:

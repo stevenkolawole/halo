@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""HALO_SMPO_GRAD_INTO_BUFFERS: a captured policy backward that hands its pool gradients to the parameters gives the
+"""A captured policy backward that hands its pool gradients to the parameters gives the
 weights the zero-then-add buffers give, bitwise, after AdamW steps of replays and of an eager pass between them. CUDA
 graphs are stood in for on CPU: a capture runs its body eagerly, and a replay recomputes it and writes every output
 and gradient into the tensors the capture made, as the graph's kernels would."""
@@ -139,7 +139,7 @@ def test_a_replay_refuses_gradients_left_from_the_last_replay(monkeypatch):
     ids = torch.randint(0, model.config.vocab_size, (_ROWS, _LENGTH))
     for _ in range(2):  # no zero_grad between them, as gradient accumulation would run
         hidden = forwards(inputs_embeds=decoder.get_input_embeddings()(ids), use_cache=False).last_hidden_state
-        with pytest.raises(RuntimeError, match="HALO_SMPO_GRAD_INTO_BUFFERS") if _ else nullcontext():
+        with pytest.raises(RuntimeError, match="cannot accumulate across replays") if _ else nullcontext():
             hidden.sum().backward()
         forwards.clear_pending()
 

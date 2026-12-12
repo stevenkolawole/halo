@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""HALO_QWEN3_5_SHARED_INPUT: the GatedDeltaNet whose four input projections sum their input gradient in the products'
+"""The GatedDeltaNet whose four input projections sum their input gradient in the products'
 epilogue gives the upstream layer's output, input gradient and every parameter's gradient in float32, and
 ``FanOutLinear`` matches separate linears when an output carries no gradient."""
 
@@ -9,8 +9,6 @@ from tests.common.repo import probe_findings
 
 _MARKER = "SHARED_INPUT_GAPS:"
 _PROBE = f"""
-import os
-os.environ["HALO_QWEN3_5_SHARED_INPUT"] = "1"
 import torch
 import torch.nn.functional as F
 from transformers.models.qwen3_5 import modeling_qwen3_5 as M

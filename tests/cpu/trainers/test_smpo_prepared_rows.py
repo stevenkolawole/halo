@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""HALO_SMPO_WORKER_ROWS: the graphed row a dataloader worker builds for SMPO, carried through pinning-free collation in
+"""The graphed row a dataloader worker builds for SMPO, carried through pinning-free collation in
 worker processes, equals the row SMPO built on the step (masks read on the host, the pairs flattened, the tail padded
 to the bucket) tensor for tensor, with the varlen set one tensor again and the same replay signature."""
 

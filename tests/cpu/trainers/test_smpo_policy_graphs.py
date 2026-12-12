@@ -1,6 +1,7 @@
-"""SMPO's policy graphs (HALO_SMPO_POLICY_GRAPHS) on CPU: rows padded to a bucket train the flattened step, the
+"""SMPO's policy graphs on CPU: rows padded to a bucket train the flattened step, the
 captured path finds a warmed signature for every real row, and expert models are refused."""
 
+import logging
 from contextlib import nullcontext
 from types import SimpleNamespace
 
@@ -9,21 +10,28 @@ import torch
 
 from halo.models import segment_markers
 from halo.models.introspection.unwrapping import base_transformers_model
-from halo.trainers.preference import policy_graphs
+from halo.trainers.preference import policy_graphs, reference_graphs
+from halo.trainers.preference.smpo import SMPOTrainer
 from tests.common.gated_delta_segments import install_segment_kernel_stand_in
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, TINY_MOE_FAMILIES, tiny_family_model
 from tests.cpu.trainers.test_smpo_row_layouts import VOCAB, _assert_same_step, _step, _trainer
 
 
+def _graph_mode(monkeypatch, mode: str) -> None:
+    """Trainers built after this run ``mode`` (a CPU host resolves ``off``), on 64-token buckets up to 512 tokens."""
+    monkeypatch.setattr(reference_graphs, "BUCKET_TOKENS", 64)
+    monkeypatch.setattr(reference_graphs, "GRAPHED_TOKENS", 512)
+    monkeypatch.setattr(SMPOTrainer, "_resolve_policy_graphs", lambda self, args: mode)
+
+
 def test_rows_padded_to_a_graph_bucket_train_the_flattened_step(tmp_path, monkeypatch):
-    """HALO_SMPO_POLICY_GRAPHS=padded: the row read off one host copy of the masks, padded with tail documents to its
+    """``padded``: the row read off one host copy of the masks, padded with tail documents to its
     bucket and its gradients added into fixed buffers, trains what the plain flattened row trains, twice in a row."""
     install_segment_kernel_stand_in(monkeypatch)
-    monkeypatch.setenv("HALO_KTO_REFERENCE_GRAPH_BUCKET", "64")
     torch.manual_seed(1234)
     model = tiny_family_model(TINY_DENSE_FAMILIES["qwen3_5"]).double()
     flat = _trainer(model, f"{tmp_path}/flat", "sdpa")
-    monkeypatch.setenv("HALO_SMPO_POLICY_GRAPHS", "padded")
+    _graph_mode(monkeypatch, "padded")
     padded = _trainer(model, f"{tmp_path}/padded", "sdpa")
     assert padded._policy_graph_mode == "padded" and flat._policy_graph_mode == "off"
     seen = []
@@ -47,15 +55,14 @@ def test_rows_padded_to_a_graph_bucket_train_the_flattened_step(tmp_path, monkey
     assert seen and all(tokens % 64 == 0 for tokens in seen)
 
 
-def test_policy_graphs_refuse_a_model_that_routes_to_experts(tmp_path, monkeypatch):
+def test_policy_graphs_refuse_a_model_that_routes_to_experts(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(segment_markers, "SEQ_IDX_CONV_BACKEND", ("stand-in", lambda: True))
     trainer = _trainer(
         tiny_family_model(TINY_MOE_FAMILIES["nemotron_h"], overrides={"vocab_size": VOCAB}), tmp_path, "sdpa"
     )
-    # Resolved on a built trainer: a refusal raised inside the trainer's construction left the switch set for later tests.
-    monkeypatch.setenv("HALO_SMPO_POLICY_GRAPHS", "padded")
-    with pytest.raises(ValueError, match="routes tokens to experts"):
-        trainer._resolve_policy_graphs(trainer.args)
+    with caplog.at_level(logging.INFO, logger="halo.trainers.preference.smpo"):
+        assert trainer._resolve_policy_graphs(trainer.args) == "off"
+    assert "routes tokens to experts" in caplog.text
 
 
 class _NoGradStandIn:
@@ -90,12 +97,10 @@ class _TrainedRecorder(policy_graphs.CapturedTrainingForwards):
 
 
 def test_captured_graphs_warm_every_bucket_at_the_second_step_and_replay_the_real_rows(tmp_path, monkeypatch):
-    """HALO_SMPO_POLICY_GRAPHS=captured: the first step runs eagerly, the second captures a pair per bucket from
+    """``captured``: the first step runs eagerly, the second captures a pair per bucket from
     synthetic rows, and every real row after that finds its bucket's signature."""
     install_segment_kernel_stand_in(monkeypatch)
-    monkeypatch.setenv("HALO_KTO_REFERENCE_GRAPH_BUCKET", "64")
-    monkeypatch.setenv("HALO_KTO_REFERENCE_GRAPH_TOKENS", "512")
-    monkeypatch.setenv("HALO_SMPO_POLICY_GRAPHS", "captured")
+    _graph_mode(monkeypatch, "captured")
     monkeypatch.setattr(policy_graphs, "CapturedForwards", _NoGradStandIn)
     monkeypatch.setattr(policy_graphs, "CapturedTrainingForwards", _TrainedRecorder)
     torch.manual_seed(1234)
@@ -123,9 +128,7 @@ def test_a_replayed_step_skips_the_kept_layer_forecast(tmp_path, monkeypatch):
     """A replayed pair keeps the layers it was captured with, so the kept-layer context (its forecast reads the GPU's
     memory every step) is held only around a call that captures or runs eagerly."""
     install_segment_kernel_stand_in(monkeypatch)
-    monkeypatch.setenv("HALO_KTO_REFERENCE_GRAPH_BUCKET", "64")
-    monkeypatch.setenv("HALO_KTO_REFERENCE_GRAPH_TOKENS", "512")
-    monkeypatch.setenv("HALO_SMPO_POLICY_GRAPHS", "captured")
+    _graph_mode(monkeypatch, "captured")
     monkeypatch.setattr(policy_graphs, "CapturedForwards", _NoGradStandIn)
     monkeypatch.setattr(policy_graphs, "CapturedTrainingForwards", _TrainedRecorder)
     torch.manual_seed(1234)

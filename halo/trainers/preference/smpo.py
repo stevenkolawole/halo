@@ -642,13 +642,13 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
             why = "SMPO pads only flattened rows that keep answer logits alone"
         elif is_multi_rank_run():
             why = "several ranks: SMPO keeps no gathered weights at fixed addresses"
-        elif not torch.cuda.is_available():
-            why = "no GPU"
         elif args.gradient_accumulation_steps > 1:
             why = "a replay hands its gradients over whole, so none accumulate"
         else:
             # SMPO has no reference pass, so none can replay the policy's graphs.
             why = policy_graph_refusal(self.model, self.parallelism_config, args, multi_rank=False, has_reference=True)
+        if why is None and not torch.cuda.is_available():
+            why = "no GPU"
         if why is not None:
             if is_global_main_process():
                 logger.info("SMPO runs its decoder eagerly: %s.", why)
@@ -670,6 +670,8 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
             )
         forwards = self._policy_forwards
         self._gradient_buffers.attach(forwards.owned if forwards is not None else frozenset())
+        if self._policy_graph_mode != "captured":
+            return
         if forwards is None:
             self._policy_forwards = forwards = install_policy_graphs(decoder, plan_layers(self.model))
             forwards.pool_gradients = True
