@@ -1,8 +1,8 @@
 #!/usr/bin/env python
 """HALO_ADAMW_STATIC_TABLES: fused AdamWBF16 launches that read their index and scalar tables, and the deferred clip
 scale, at fixed addresses give the per-step launches' update bit for bit over 4 steps (fresh gradients, steps and seeds
-each time, clip scale on and off) when later steps replay the first step's launches with only the tables refreshed, as a
-CUDA graph would, and keep those addresses. Under Triton's interpreter in a fresh process."""
+each time, clip scale on and off, gradients re-created on odd steps) and keep those addresses; once captured, a launch
+whose first gradient moved refuses the step. Under Triton's interpreter in a fresh process."""
 
 import pytest
 import torch
@@ -32,7 +32,11 @@ for step_shift, grad_scale in enumerate((None, torch.tensor(0.3), torch.tensor(0
     for i, (n, _, _, _) in enumerate(CASE):
         fresh = torch.randn(n, generator=generator).to(per_step[1][i].dtype)
         per_step[1][i].copy_(fresh)
-        static[1][i].copy_(fresh)
+        # On odd steps the static side's gradients are new tensors, as after zero_grad(set_to_none=True).
+        if step_shift % 2:
+            static[1][i] = fresh.clone()
+        else:
+            static[1][i].copy_(fresh)
     groups = (defaultdict(list), defaultdict(list))
     for i, (n, step, wd, _) in enumerate(CASE):
         if not n:
@@ -48,10 +52,8 @@ for step_shift, grad_scale in enumerate((None, torch.tensor(0.3), torch.tensor(0
     for live in groups[0].values():
         index, hparams, num_programs = _launch_tables(live)
         _launch_fused(live, index, hparams, num_programs, grad_scale, None, _MAX_TENSORS_PER_LAUNCH)
-    # From the second step on, run() replays the first step's launch arguments with only the tables refreshed, as a
-    # captured graph would.
     launches.pending = [list(live) for live in groups[1].values()]
-    launches.refresh()
+    launches.refresh(grad_scale, None)
     launches.run(grad_scale, None, _MAX_TENSORS_PER_LAUNCH)
     held = [launches._index.data_ptr(), launches._hparams.data_ptr()]
     if addresses is not None and held != addresses:
@@ -61,6 +63,15 @@ for step_shift, grad_scale in enumerate((None, torch.tensor(0.3), torch.tensor(0
         for i, (want, got) in enumerate(zip(per_step[role], static[role], strict=True)):
             if not torch.equal(want, got):
                 found.append(f"step {{step_shift}} {{name}}[{{i}}]")
+# Once captured, a moved first gradient must refuse the step: the graph would replay the old pointer.
+launches._captured = launches._signature(None, None)
+launches.pending = [[u._replace(tensors=(u.tensors[0], u.tensors[1].clone(), *u.tensors[2:])) for u in live]
+                    for live in groups[1].values()]
+try:
+    launches.refresh(None, None)
+    found.append("a moved gradient after capture did not raise")
+except RuntimeError:
+    pass
 if all(torch.equal(a, b) for a, b in zip(per_step[0], _case_tensors("cpu")[0])):
     found.append("no parameter moved: the comparison is blind")
 print({_MARKER!r} + "|".join(found))

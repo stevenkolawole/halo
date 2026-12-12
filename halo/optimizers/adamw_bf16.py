@@ -346,9 +346,12 @@ def _fused_adam_bf16_step(updates: Sequence[_FusedUpdate], grad_scale: Tensor | 
 
 class _StaticLaunches:
     """Fused launches whose index and scalar tables sit at fixed device addresses, so a CUDA graph can capture
-    :meth:`run` once and replay it every step. :meth:`refresh` writes the step's tables (steps, seeds, step sizes) into
-    one held index buffer and one held scalar buffer, one copy each, outside any graph; each launch reads its own slice.
-    The layout is fixed by the launches' group keys and parameters, whose program counts depend on their sizes alone."""
+    :meth:`run` once and replay it every step. :meth:`refresh` writes the step's tables (steps, seeds, step sizes,
+    element offsets from each launch's first tensors) into one held index buffer and one held scalar buffer, one copy
+    each, outside any graph; each launch reads its own slice. The layout is fixed by the launches' group keys and
+    parameters, whose program counts depend on their sizes alone. Once :meth:`run` is captured, a step whose first
+    tensors moved (a gradient set to None and re-created) or whose clip scale or skip flag appears or disappears raises:
+    the graph would replay the captured pointers and kernel variant."""
 
     def __init__(self) -> None:
         self.pending: list[list[_FusedUpdate]] = []
@@ -356,38 +359,45 @@ class _StaticLaunches:
         self._index: Tensor | None = None
         self._hparams: Tensor | None = None
         self._launches: list[tuple[list[_FusedUpdate], Tensor, Tensor, int]] = []
+        self._captured: tuple | None = None  # (each launch's first data pointers, scale present, skip present)
 
-    def refresh(self) -> None:
-        tables = [_launch_tables(updates) for updates in self.pending]
-        layout = tuple((updates[0].group_key, tuple(id(u.param) for u in updates)) for updates in self.pending)
+    def refresh(self, grad_scale: Tensor | None, skip: Tensor | None) -> None:
+        pending, self.pending = self.pending, []
+        tables = [_launch_tables(updates) for updates in pending]
+        layout = tuple((updates[0].group_key, tuple(id(u.param) for u in updates)) for updates in pending)
         index = torch.cat([table[0].flatten() for table in tables]) if tables else torch.empty(0, dtype=torch.int64)
         hparams = torch.cat([table[1].flatten() for table in tables]) if tables else torch.empty(0)
         if layout != self._layout:
             if self._layout is not None:
                 raise RuntimeError("AdamWBF16 static tables: the set of stepped parameters changed between steps")
-            device = self.pending[0][0].tensors[0].device if self.pending else torch.device("cpu")
+            device = pending[0][0].tensors[0].device if pending else torch.device("cpu")
             self._index = torch.empty_like(index, device=device)
             self._hparams = torch.empty_like(hparams, device=device)
-            self._launches, at_index, at_hparams = [], 0, 0
-            for updates, (table_index, table_hparams, num_programs) in zip(self.pending, tables, strict=True):
-                n_index, n_hparams = table_index.numel(), table_hparams.numel()
-                self._launches.append(
-                    (
-                        updates,
-                        self._index[at_index : at_index + n_index].view(table_index.shape),
-                        self._hparams[at_hparams : at_hparams + n_hparams].view(table_hparams.shape),
-                        num_programs,
-                    )
-                )
-                at_index, at_hparams = at_index + n_index, at_hparams + n_hparams
             self._layout = layout
+        self._launches, at_index, at_hparams = [], 0, 0
+        for updates, (table_index, table_hparams, num_programs) in zip(pending, tables, strict=True):
+            n_index, n_hparams = table_index.numel(), table_hparams.numel()
+            index_view = self._index[at_index : at_index + n_index].view(table_index.shape)
+            hparams_view = self._hparams[at_hparams : at_hparams + n_hparams].view(table_hparams.shape)
+            self._launches.append((updates, index_view, hparams_view, num_programs))
+            at_index, at_hparams = at_index + n_index, at_hparams + n_hparams
+        if self._captured is not None and self._captured != self._signature(grad_scale, skip):
+            raise RuntimeError(
+                "AdamWBF16 static tables: a launch's first tensors moved, or the clip scale or skip flag appeared or "
+                "disappeared, since the launches were captured"
+            )
         pinned = self._index.device.type == "cuda"
         # A pageable copy would synchronize the stream; the caching host allocator keeps a pinned source alive.
         self._index.copy_(index.pin_memory() if pinned else index, non_blocking=pinned)
         self._hparams.copy_(hparams.pin_memory() if pinned else hparams, non_blocking=pinned)
-        self.pending = []
+
+    def _signature(self, grad_scale: Tensor | None, skip: Tensor | None) -> tuple:
+        pointers = tuple(tuple(t.data_ptr() for t in updates[0].tensors) for updates, *_ in self._launches)
+        return pointers, grad_scale is not None, skip is not None
 
     def run(self, grad_scale: Tensor | None, skip: Tensor | None, table_size: int) -> None:
+        if torch.cuda.is_current_stream_capturing():
+            self._captured = self._signature(grad_scale, skip)
         for updates, index, hparams, num_programs in self._launches:
             _launch_fused(updates, index, hparams, num_programs, grad_scale, skip, table_size)
 
@@ -591,7 +601,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         if fused_params:
             torch.autograd.graph.increment_version(fused_params)
         if self._static is not None:
-            self._static.refresh()
+            self._static.refresh(grad_scale, skip)
             self._held_args = (grad_scale, skip)
 
     def _launch(self, updates: Sequence[_FusedUpdate], grad_scale: Tensor | None, skip: Tensor | None) -> None:
