@@ -9,10 +9,9 @@ import math
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from functools import partial
 
 import torch
-from torch.utils.checkpoint import CheckpointPolicy, create_selective_checkpoint_contexts
+from torch.utils.checkpoint import CheckpointPolicy
 from transformers.modeling_layers import GradientCheckpointingLayer
 
 from halo.models.gradient_checkpointing_plan import plan_layers
@@ -215,26 +214,3 @@ class KeptLayers:
 
 def _matmul_policy(ctx, op, *args, **kwargs) -> CheckpointPolicy:
     return CheckpointPolicy.MUST_SAVE if op in SAVED_MATMUL_OPS else CheckpointPolicy.PREFER_RECOMPUTE
-
-
-def apply_saved_matmuls(model: torch.nn.Module) -> int:
-    """Every checkpointed decoder layer of ``model`` keeps its matrix products' outputs and recomputes the rest; returns
-    the layers changed. Idempotent. Raises on a reentrant checkpoint, which takes no selective policy."""
-    changed = 0
-    for layer in plan_layers(model):
-        function = layer._gradient_checkpointing_func
-        if getattr(function, "_saves_matmuls", False):
-            continue
-        inner = function
-        while (wrapped := getattr(inner, "__wrapped__", None)) is not None:
-            inner = wrapped
-        if getattr(inner, "keywords", {}).get("use_reentrant") is not False:
-            raise ValueError(
-                "Saved matmuls choose what a non-reentrant checkpoint keeps; set gradient_checkpointing_kwargs: "
-                "{use_reentrant: false}."
-            )
-        saving = partial(function, context_fn=partial(create_selective_checkpoint_contexts, _matmul_policy))
-        saving._saves_matmuls = True
-        layer._gradient_checkpointing_func = saving
-        changed += 1
-    return changed

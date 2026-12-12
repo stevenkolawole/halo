@@ -83,7 +83,6 @@ _EXPECTED = {
         "generation_max_prompt_length": "512",
         "images_field": "None",
         "num_eval_examples": "50",
-        "pad_pairs": "False",
         "use_chunked_dpo_logprobs": "False",
     },
     "EmbeddingScriptArguments": {},

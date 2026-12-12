@@ -47,7 +47,7 @@ def on_step_row(batch):
     masks = torch.stack([attention_mask.bool(), labels != LABEL_IGNORE_INDEX]).cpu()
     host_layout = mask_layout(masks[0], masks[1], markers)
     host_bounds = host_layout.markers["cu_seq_lens_q"]
-    row = flatten_pairs(input_ids, attention_mask, labels, None, config=config, markers=markers, scored_only=True,
+    row = flatten_pairs(input_ids, attention_mask, labels, markers=markers, scored_only=True,
                         layout=host_layout.to(input_ids.device))
     forward_kwargs = row.forward_kwargs
     if int(host_bounds[-1]) <= resolve_graphed_tokens():

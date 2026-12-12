@@ -1,7 +1,6 @@
-"""KTO's policy passes over rows padded to the reference graphs' buckets, replayed from CUDA graphs: the no-grad KL
-forward through :class:`CapturedForwards`, and the trained forward and its backward through one pair of graphs per
-bucket. The backward graph adds each parameter's gradient into a buffer that lives across steps, so a replay writes the
-same memory the optimizer reads. Off by default; ``HALO_KTO_FSDP_GRAPH_BUFFERS`` turns it on."""
+"""SMPO's policy passes over rows padded to fixed buckets, replayed from CUDA graphs: the trained forward and its
+backward through one pair of graphs per bucket. The backward graph hands each parameter the gradient it wrote in the
+graph pool, so a replay writes the memory the optimizer reads."""
 
 from __future__ import annotations
 
@@ -9,35 +8,17 @@ import logging
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import Any, Literal, cast, get_args
+from typing import Any, Literal
 
 import torch
 import torch.nn as nn
 
-from halo.env import env_str
 from halo.runtime.ranks import get_local_world_size
 from halo.trainers.preference.reference_graphs import CapturedForwards, call_signature, distinct_tensors
 
 logger = logging.getLogger(__name__)
 
-POLICY_GRAPHS_ENV = "HALO_KTO_FSDP_GRAPH_BUFFERS"
-SMPO_POLICY_GRAPHS_ENV = "HALO_SMPO_POLICY_GRAPHS"
-# On: a captured backward keeps each gradient it makes in the graph pool and hands that tensor to the parameter after a
-# replay, in place of adding it into a zeroed buffer.
-SMPO_GRAD_INTO_BUFFERS_ENV = "HALO_SMPO_GRAD_INTO_BUFFERS"
-# On: the dataloader workers build each graphed row (``halo.trainers.preference.prepared_rows``).
-SMPO_WORKER_ROWS_ENV = "HALO_SMPO_WORKER_ROWS"
-PolicyGraphMode = Literal["off", "padded", "captured"]
-
-
-def resolve_policy_graph_mode(env: str = POLICY_GRAPHS_ENV) -> PolicyGraphMode:
-    """Unset or ``0`` means ``off``; ``1`` means ``captured``. ``padded`` pads the policy rows and keeps the gradient
-    buffers without capturing, so a run can tell what the padding changes from what the graphs do."""
-    given = env_str(env)
-    mode = {None: "off", "": "off", "0": "off", "1": "captured"}.get(given, given)
-    if mode not in get_args(PolicyGraphMode):
-        raise ValueError(f"{env}={mode!r} is none of {(*get_args(PolicyGraphMode), '0', '1')}.")
-    return cast(PolicyGraphMode, mode)
+PolicyGraphMode = Literal["off", "captured"]
 
 
 class GradientBuffers:
@@ -56,7 +37,7 @@ class GradientBuffers:
             return
         if any(parameter.grad is not None for parameter in self.parameters):
             raise RuntimeError(
-                f"{POLICY_GRAPHS_ENV} adds the policy's gradients into its own buffers, but a step began with "
+                "Policy graphs add the policy's gradients into its own buffers, but a step began with "
                 "gradients of another origin. Clear them (zero_grad) between steps."
             )
         torch._foreach_zero_([buffer for _, buffer in attached])
@@ -73,7 +54,7 @@ class _Pair:
     hidden: torch.Tensor  # the forward graph's output
     grad: torch.Tensor  # the backward graph's incoming gradient
     output_type: type
-    # Under HALO_SMPO_GRAD_INTO_BUFFERS: each parameter with the pool tensor the backward graph writes its gradient to.
+    # With pool_gradients: each parameter with the pool tensor the backward graph writes its gradient to.
     gradients: tuple[tuple[nn.Parameter, torch.Tensor], ...] = ()
     pending: bool = False  # a replayed forward whose backward has not run: its activations live in the static pool
 
@@ -104,8 +85,8 @@ class _Replay(torch.autograd.Function):
         for parameter, gradient in pair.gradients:
             if parameter.grad is gradient:
                 raise RuntimeError(
-                    f"{SMPO_GRAD_INTO_BUFFERS_ENV} hands each replay's gradients over whole, but a parameter still "
-                    "holds the last replay's: accumulating gradients across replays needs the switch off."
+                    "A replay hands its gradients over whole, but a parameter still holds the last replay's: "
+                    "gradients cannot accumulate across replays."
                 )
             if parameter.grad is not None:  # a gradient that reached it outside the graph first
                 gradient.add_(parameter.grad)

@@ -280,41 +280,6 @@ def test_a_cached_row_of_documents_is_refused():
         )
 
 
-@pytest.mark.parametrize(
-    "rows",
-    [(_LENGTHS,), ((8, 8, 16),), ((9, 15), (24,), (3, 3, 18)), ((1,) * 13,)],
-    ids=["inside_chunks", "on_chunk_edges", "several_rows", "single_tokens"],
-)
-def test_the_masked_scan_equals_each_document_alone_and_reads_no_host_copy(monkeypatch, rows):
-    """HALO_NEMOTRON_MASKED_SCAN: the row at its own shapes, its states masked at each boundary, gives each document's
-    output and every input's gradient as the document scanned alone, with no layout read on the host."""
-    monkeypatch.setenv(nemotron_h.MASKED_SCAN_ENV, "1")
-    monkeypatch.setattr(nemotron_h, "_row_layout", lambda *_a: pytest.fail("read the row's layout on the host"))
-    inputs = _scan_inputs(len(rows), sum(rows[0]), requires_grad=True)
-    seq_idx = torch.cat([_seq_idx(row) for row in rows])
-    masked = nemotron_h._document_chunk_scan(**inputs, **_scan_arguments(), seq_idx=seq_idx)
-    alone = torch.cat(
-        [
-            torch.cat(_alone(UPSTREAM_MAMBA2_CHUNK_SCAN, inputs, _spans_of(row, index)), dim=1)
-            for index, row in enumerate(rows)
-        ]
-    )
-    assert _rel(masked, alone) < _EXACT
-    weights = torch.randn_like(alone)
-    tensors = list(inputs.values())
-    expected = torch.autograd.grad((alone * weights).sum(), tensors)
-    for grad, reference in zip(torch.autograd.grad((masked * weights).sum(), tensors), expected, strict=True):
-        assert _rel(grad, reference) < _EXACT
-
-
-def test_the_masked_scan_leaves_a_cached_call_to_the_document_layout(monkeypatch):
-    monkeypatch.setenv(nemotron_h.MASKED_SCAN_ENV, "1")
-    with pytest.raises(ValueError, match="no one state"):
-        nemotron_h._document_chunk_scan(
-            **_scan_inputs(1, sum(_LENGTHS)), **_scan_arguments(return_final_states=True), seq_idx=_seq_idx(_LENGTHS)
-        )
-
-
 def test_every_mamba_layer_reads_one_host_copy_of_the_boundaries(patched, monkeypatch):
     calls = []
     derive = nemotron_h.row_documents
@@ -330,12 +295,6 @@ def test_every_mamba_layer_reads_one_host_copy_of_the_boundaries(patched, monkey
 def test_a_packed_row_equals_its_documents_alone_through_the_whole_model(patched, attn_implementation, build):
     model = build(attn_implementation)
     assert _row_vs_alone(model, _packed_row(_LENGTHS), _LENGTHS) < _EXACT * 10
-
-
-def test_a_packed_row_under_the_masked_scan_equals_its_documents_alone_through_the_whole_model(patched, monkeypatch):
-    monkeypatch.setenv(nemotron_h.MASKED_SCAN_ENV, "1")
-    monkeypatch.setattr(nemotron_h, "_row_layout", lambda *_a: pytest.fail("read the row's layout on the host"))
-    assert _row_vs_alone(_crossing_model(), _packed_row(_LENGTHS), _LENGTHS) < _EXACT * 10
 
 
 def test_without_its_markers_the_row_crosses(patched):

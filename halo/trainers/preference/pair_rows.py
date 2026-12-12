@@ -9,16 +9,11 @@ from typing import NamedTuple
 
 import torch
 import torch.nn as nn
-from accelerate.utils import send_to_device
 from transformers.utils import is_flash_attn_2_available
 
-from halo.data.collators.smpo import share_pair_prompts
 from halo.hardware import supports_flash_attention
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, next_token_targets
-from halo.model_loading.dtype import resolve_training_dtype
 from halo.model_loading.model_preparation import apply_family_patches
-from halo.model_loading.parallel.whole_model import warm_tree_attention_kernels
-from halo.models.attention.gpt_oss_sinks import is_sink_key
 from halo.models.attention.sdpa_flex_sliding import SDPA_FLEX_SLIDING
 from halo.models.attention.selection import (
     effective_attn_implementation,
@@ -26,8 +21,6 @@ from halo.models.attention.selection import (
     has_head_dim_beyond_flash,
     is_flash_attn_implementation,
 )
-from halo.models.attention.tree import install_tree_attention, resolve_tree_plan_options
-from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.segment_markers import (
     SegmentMarkers,
@@ -83,37 +76,6 @@ def log_varlen(method: str) -> None:
         logger.info(f"{method}'s joined rows run FlashAttention 2's varlen kernel in place of SDPA's block mask.")
 
 
-def _has_stateful_mixers(model: nn.Module) -> bool:
-    try:
-        return resolve_tree_plan_options(base_transformers_model(model).config)["conv_kernel"] is not None
-    except ValueError:  # no tree family: install_tree_attention gives the refusal
-        return False
-
-
-def resolve_prompt_sharing(method: str, model: nn.Module, args) -> bool:
-    """COLLECTIVE. Whether a pair's answers can read one copy of their prompt, where tree attention is verified for the
-    model, which this installs."""
-    refusal = None
-    if any(is_sink_key(name) and param.requires_grad for name, param in model.named_parameters()):
-        refusal = "train_sinks is unverified under tree attention."
-    elif _has_stateful_mixers(model):
-        refusal = "the pair-prompt plan carries no conv or recurrence parts for linear-attention layers."
-    else:
-        try:
-            install_tree_attention(model, "gather")
-        except ValueError as exc:
-            refusal = exc
-        else:
-            warm_tree_attention_kernels(model, dtype=resolve_training_dtype(args), full_form="gather")
-    if is_global_main_process():
-        logger.info(
-            f"{method} forwards each pair's prompt once."
-            if refusal is None
-            else f"{method} forwards each pair's prompt with both answers: {refusal}"
-        )
-    return refusal is None
-
-
 def takes_logits_to_keep(model: nn.Module) -> bool:
     return "logits_to_keep" in inspect.signature(base_transformers_model(model).forward).parameters
 
@@ -163,49 +125,37 @@ def mask_layout(attention_mask: torch.Tensor, labelled: torch.Tensor, markers: S
 
 class FlatRow(NamedTuple):
     """``targets``, ``sequence`` and ``column`` describe each position with logits: the token it predicts, and its place
-    in the padded rows. ``prompt_weights`` counts the answers each token serves, ``None`` with every prompt repeated."""
+    in the padded rows."""
 
     forward_kwargs: dict
     targets: torch.Tensor
     sequence: torch.Tensor
     column: torch.Tensor
-    prompt_weights: torch.Tensor | None
 
 
 def flatten_pairs(
     input_ids: torch.Tensor,
     attention_mask: torch.Tensor,
     labels: torch.Tensor,
-    lengths: list[list[int]] | None,
     *,
-    config,
     markers: SegmentMarkers,
     scored_only: bool,
     layout: RowLayout | None = None,
 ) -> FlatRow:
     """The ``[chosen ⧺ rejected]`` rows as one row: each becomes one document whose ``position_ids`` restart at 0, with
-    the family's segment markers for mixers that read them. ``lengths``, each pair's prompt, chosen row and rejected row,
-    share the prompts of rows flushed left: a rejected document starts at its last prompt token and reads the rest in the
-    chosen one. ``scored_only`` asks the model for logits at the positions that predict a label. Without ``lengths``,
-    ``layout`` (:func:`mask_layout` of these masks and labels, on ``input_ids``' device) replaces the one read off them."""
+    the family's segment markers for mixers that read them. ``scored_only`` asks the model for logits at the positions
+    that predict a label. ``layout`` (:func:`mask_layout` of these masks and labels, on ``input_ids``' device) replaces
+    the one read off them."""
     width = input_ids.size(1)
-    if lengths is None:
-        layout = layout or mask_layout(attention_mask, labels != LABEL_IGNORE_INDEX, markers)
-        tokens, position_ids, forward_kwargs, plan = layout.tokens, layout.position_ids, dict(layout.markers), None
-    else:
-        window = resolve_tree_plan_options(config)["sliding_window"]
-        tokens, plan = send_to_device(share_pair_prompts(lengths, width, sliding_window=window), input_ids.device)
-        # Shared rows are flushed left, so a token's column is its position. The mask may describe other rows than the
-        # forwarded ones, as when SMPO moves pairs.
-        position_ids = (tokens % width).unsqueeze(0)
-        forward_kwargs = {TREE_ATTENTION_KEY: plan}
+    layout = layout or mask_layout(attention_mask, labels != LABEL_IGNORE_INDEX, markers)
+    tokens, position_ids, forward_kwargs = layout.tokens, layout.position_ids, dict(layout.markers)
     # A document's first token is not predicted from inside its document.
     flat_labels = labels.flatten()[tokens].masked_fill(position_ids[0] == 0, LABEL_IGNORE_INDEX)
     targets = next_token_targets(flat_labels.unsqueeze(0))[0]
     forward_kwargs |= {"input_ids": input_ids.flatten()[tokens].unsqueeze(0), "position_ids": position_ids}
     if scored_only:
         # The output layer is a vocabulary wide per position, and only an answer token's prediction is read.
-        scoring = (targets != LABEL_IGNORE_INDEX).nonzero().squeeze(1) if layout is None else layout.scoring
+        scoring = layout.scoring
         targets, tokens = targets[scoring], tokens[scoring]
         forward_kwargs["logits_to_keep"] = scoring
-    return FlatRow(forward_kwargs, targets, tokens // width, tokens % width, plan and plan["leaf_count"])
+    return FlatRow(forward_kwargs, targets, tokens // width, tokens % width)

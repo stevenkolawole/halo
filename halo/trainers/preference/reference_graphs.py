@@ -1,4 +1,4 @@
-"""KTO's reference passes over a flattened row padded to a fixed bucket, and their replay from one CUDA graph per bucket.
+"""Passes over a flattened row padded to a fixed bucket, and their replay from one CUDA graph per bucket.
 The padding is a tail of extra documents, so the real tokens, which come first and are read causally, keep their values;
 the tail is sized so every row of a bucket has the same token count, document count and gated delta chunk count, which
 fix every kernel's grid."""
@@ -8,13 +8,12 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Callable
-from typing import Any, Literal, NamedTuple, cast, get_args
+from typing import Any, NamedTuple
 
 import torch
 import torch.nn.functional as F
 from fla.ops.utils import prepare_chunk_indices
 
-from halo.env import env_positive_int, env_str
 from halo.models.segment_markers import (
     GATED_DELTA_CHUNK_SIZE,
     SegmentMarkers,
@@ -24,10 +23,10 @@ from halo.models.segment_markers import (
 
 logger = logging.getLogger(__name__)
 
-REFERENCE_GRAPHS_ENV = "HALO_KTO_REFERENCE_GRAPHS"
-REFERENCE_GRAPH_BUCKET_ENV = "HALO_KTO_REFERENCE_GRAPH_BUCKET"
-REFERENCE_GRAPH_TOKENS_ENV = "HALO_KTO_REFERENCE_GRAPH_TOKENS"
-ReferenceGraphMode = Literal["off", "padded", "captured"]
+# A bucket's tokens are a multiple of this, itself a multiple of the gated delta chunk.
+BUCKET_TOKENS = 512
+# Rows of more real tokens than this run eagerly and unpadded.
+GRAPHED_TOKENS = 10240
 
 
 class RowBucket(NamedTuple):
@@ -39,29 +38,12 @@ class RowBucket(NamedTuple):
     chunks: int
 
 
-def resolve_reference_graph_mode() -> tuple[ReferenceGraphMode, bool]:
-    """The mode and whether the environment set it; unset means ``captured``, and ``0`` means ``off``. ``padded`` pads
-    the rows without capturing, so a run can tell what the padding changes from what the graphs do."""
-    given = env_str(REFERENCE_GRAPHS_ENV)
-    mode = {None: "captured", "": "captured", "0": "off"}.get(given, given)
-    if mode not in get_args(ReferenceGraphMode):
-        raise ValueError(f"{REFERENCE_GRAPHS_ENV}={mode!r} is none of {(*get_args(ReferenceGraphMode), '0')}.")
-    return cast(ReferenceGraphMode, mode), bool(given)
-
-
 def resolve_bucket_granularity() -> int:
-    granularity = env_positive_int(REFERENCE_GRAPH_BUCKET_ENV, 512)
-    if granularity % GATED_DELTA_CHUNK_SIZE:
-        raise ValueError(
-            f"{REFERENCE_GRAPH_BUCKET_ENV}={granularity} is not a multiple of the gated delta chunk "
-            f"({GATED_DELTA_CHUNK_SIZE}), so a bucket's chunk count would not be fixed."
-        )
-    return granularity
+    return BUCKET_TOKENS
 
 
 def resolve_graphed_tokens() -> int:
-    """Rows of more real tokens than this run eagerly and unpadded."""
-    return env_positive_int(REFERENCE_GRAPH_TOKENS_ENV, 8192)
+    return GRAPHED_TOKENS
 
 
 def resolve_tail_reserve(documents: int) -> int:

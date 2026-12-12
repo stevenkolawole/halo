@@ -48,8 +48,6 @@ def build_graphed_row(
         input_ids,
         attention_mask,
         labels,
-        None,
-        config=plan.config,
         markers=plan.markers,
         scored_only=plan.scored_only,
         layout=host_layout.to(input_ids.device),
@@ -66,7 +64,7 @@ def received_row(prepared: dict) -> FlatRow:
     forward_kwargs = dict(prepared["forward_kwargs"])
     if "cu_seq_lens_q" in forward_kwargs:
         forward_kwargs["cu_seq_lens_k"] = forward_kwargs["cu_seq_lens_q"]
-    return FlatRow(forward_kwargs, prepared["targets"], prepared["sequence"], prepared["column"], None)
+    return FlatRow(forward_kwargs, prepared["targets"], prepared["sequence"], prepared["column"])
 
 
 @dataclass

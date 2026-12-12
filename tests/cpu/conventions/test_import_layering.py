@@ -67,7 +67,7 @@ _PACKAGE_FREE_UNITS = frozenset({"cli"})
 # Per package, the order its members import in, bottom to top: a member imports only members of lower rows.
 _MEMBER_ORDERS = {
     "distributed": (
-        ("group_layout", "mesh", "nvlink", "grad_reduce", "lora_fold", "transfer_savings"),
+        ("group_layout", "mesh", "nvlink", "grad_reduce", "lora_fold"),
         ("fsdp", "tensor_parallel", "expert_parallel"),
         ("rank_uniform_env", "context_parallel"),
         ("parallelism_rules",),
@@ -83,7 +83,6 @@ _MEMBER_ORDERS = {
     ),
     "distributed.expert_parallel.deepep": (("settings",), ("capacity",), ("backends",), ("dispatcher",)),
     "distributed.expert_parallel.moe_layer": (
-        ("expert_seats",),
         ("compute", "routing", "grad_sync", "expert_lora", "gather", "balancing_bias"),
         ("layer", "frozen_banks"),
         ("shared_experts_layer",),

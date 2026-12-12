@@ -11,32 +11,25 @@ from unittest import mock
 
 import pytest
 import torch
-import torch.distributed as dist
 from datasets import Dataset
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast, TrainerCallback
 from transformers import modeling_flash_attention_utils as flash_utils
 
-from halo.callbacks.moe_metrics import MoEMetricsCallback
 from halo.configs.preference import SMPOConfig
 from halo.data.collators.smpo import DataCollatorForSMPO
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models import segment_markers
 from halo.models.attention.gpt_oss_sinks import neutralized_sink_value
 from halo.models.attention.selection import effective_attn_implementation
-from halo.models.introspection.config_access import text_config
-from halo.trainers.preference import smpo as smpo_module
-from halo.trainers.preference.moved_pairs import plan_pairs
 from halo.trainers.preference.preference_rules import find_flattening_refusal
 from halo.trainers.preference.smpo import SMPOTrainer
 from scripts.benchmarks.reference.recording import batch_digest, count_batch, layout_digest
 from tests.common.gated_delta_segments import install_segment_kernel_stand_in
-from tests.common.gloo import run_gloo_ranks
 from tests.common.packed_flash_varlen import flash_here, install_reference_flash
 from tests.common.tiny_models import (
     TINY_DENSE_ATTENTION_FAMILIES,
     TINY_DENSE_FAMILIES,
-    TINY_MINISTRAL3_VLM_FAMILY,
     TINY_MOE_FAMILIES,
     TINY_SLIDING_DENSE_FAMILIES,
     tiny_family_model,
@@ -66,7 +59,7 @@ def _words(generator: torch.Generator, count: int) -> str:
 
 
 def _pairs() -> list[dict[str, str]]:
-    """Uneven lengths, a prompt and replies over their budgets, a one-token prompt, and a prompt two pairs share."""
+    """Uneven lengths, a prompt and replies over their budgets, a one-token prompt."""
     generator = torch.Generator().manual_seed(0)
     lengths = [
         (9, 5, 14),
@@ -189,7 +182,6 @@ def test_a_batch_without_padding_trains_the_padded_step(tmp_path, clips, sinks):
     eager = _trainer(model, tmp_path, "eager", **CLIPS[clips])
     trainers = (shared, flat, padded, eager)
     assert [trainer._flattens_rows for trainer in trainers] == [True, True, False, False]
-    assert [trainer._shares_prompts for trainer in trainers] == [True, False, False, False]
     for rows in (range(4), range(4, 8)):
         for trainer in trainers:
             trainer.model.zero_grad(set_to_none=True)
@@ -199,33 +191,11 @@ def test_a_batch_without_padding_trains_the_padded_step(tmp_path, clips, sinks):
             _assert_same_step(step, on_eager)
 
 
-@pytest.mark.parametrize("family", ["qwen3", "qwen3_moe", "glm4_moe_lite", "laguna", "muse_glimmer"])
-def test_the_other_families_that_share_train_the_padded_step(tmp_path, family):
-    torch.manual_seed(1234)
-    model = tiny_family_model({**TINY_DENSE_FAMILIES, **TINY_MOE_FAMILIES}[family])
-    shared, padded = (_trainer(model, tmp_path, padding_free=setting) for setting in (None, False))
-    assert shared._shares_prompts and not padded._flattens_rows
-    _assert_same_step(_step(shared), _step(padded))
-
-
-def query_scaling_model(name: str):
-    """A tiny tower with a llama-4 query scale that starts at its release's position, past every row here."""
-    torch.manual_seed(1234)
-    families = {"ministral3": (TINY_MINISTRAL3_VLM_FAMILY, 16384), "mistral4": (TINY_MOE_FAMILIES["mistral4"], 8192)}
-    family, start = families[name]
-    model = tiny_family_model(family, overrides={"vocab_size": VOCAB})
-    for module in model.modules():
-        rope = getattr(text_config(module.config), "rope_parameters", None) if hasattr(module, "config") else None
-        if rope and "llama_4_scaling_beta" in rope:
-            rope["original_max_position_embeddings"] = start
-    return model
-
-
 @pytest.mark.parametrize("name", ["ministral3", "mistral4"])
 def test_a_query_scale_that_starts_past_the_rows_trains_the_padded_step(tmp_path, name):
     model = query_scaling_model(name)
     shared, padded = (_trainer(model, tmp_path, padding_free=setting) for setting in (None, False))
-    assert shared._shares_prompts and not padded._flattens_rows
+    assert shared._flattens_rows and not padded._flattens_rows
     _assert_same_step(_step(shared), _step(padded))
 
 
@@ -262,14 +232,6 @@ def test_an_answer_behind_an_empty_prompt_trains_the_padded_step(tmp_path):
     _assert_same_step(flat, padded)
 
 
-def test_trainable_sinks_keep_both_copies_of_the_prompt(tmp_path):
-    model = _gpt_oss("live")
-    model.model.layers[0].self_attn.sinks.requires_grad_(True)
-    trainer = _trainer(model, tmp_path)
-    assert (trainer._flattens_rows, trainer._shares_prompts) == (True, False)
-
-
-@torch.no_grad()
 def test_each_answer_scores_as_its_row_run_alone(tmp_path):
     model = _gpt_oss("live")
     shared = _trainer(model, tmp_path, **CLIPS["unclipped"])
@@ -298,32 +260,6 @@ def test_a_batch_of_filler_pairs_scores_nothing(tmp_path):
     trainer = _trainer(_gpt_oss("neutralized"), tmp_path)
     out = trainer.concatenated_forward(trainer.model, _batch(trainer, range(4)), real_pairs=0)
     assert all(not value.any() for value in out.values())
-
-
-def test_gradient_checkpointing_trains_the_shared_step(tmp_path):
-    model = _gpt_oss("neutralized")
-    plain = _trainer(model, tmp_path)
-    checkpointed = _trainer(model, tmp_path, gradient_checkpointing=True)
-    checkpointed.model.gradient_checkpointing_enable({"use_reentrant": False})
-    for trainer in (checkpointed, plain):
-        trainer.model.train()
-    _assert_same_step(_step(checkpointed), _step(plain))
-
-
-def test_sharing_adds_no_attention_call(tmp_path, kernel_calls):
-    trainer = _trainer(_gpt_oss("neutralized"), tmp_path)
-    batch = _batch(trainer, range(4))
-    trainer.concatenated_forward(trainer.model, batch)
-    prompt, chosen, rejected = (
-        batch[f"{side}_attention_mask"].sum(dim=1) for side in ("prompt", "chosen", "rejected")
-    )
-    queries = int((prompt + chosen + rejected + 1).sum())
-    windowed = [call for call in kernel_calls if call["window"][0] is not None]
-    full = [call for call in kernel_calls if call["window"][0] is None]
-    assert len(kernel_calls) == 4 and len(windowed) == len(full) == 2
-    assert {call["queries"] for call in kernel_calls} == {queries}
-    assert {call["keys"] for call in full} == {int((2 * prompt + chosen + rejected).sum())}
-    assert {call["keys"] for call in windowed} == {queries + int((prompt - 1).clamp(max=WINDOW - 1).sum())}
 
 
 def test_the_partial_floor_binds_on_some_rejected_tokens_only(tmp_path):
@@ -414,18 +350,6 @@ def test_the_benchmark_records_the_padded_batch(tmp_path):
         assert record(batch) == record(expected)
 
 
-def test_a_shared_prompt_counts_once_per_answer_toward_expert_load(tmp_path):
-    model, loads = _gpt_oss("neutralized"), []
-    for padding_free in (None, True):
-        trainer = _trainer(model, tmp_path, padding_free=padding_free)
-        callback = MoEMetricsCallback(topk=model.config.num_experts_per_tok, enable_router_logits=True)
-        trainer.model.train()
-        callback.on_train_begin(trainer.args, trainer.state, trainer.control, model=trainer.model)
-        trainer.concatenated_forward(trainer.model, _batch(trainer, range(4)))
-        loads.append(torch.stack(callback._counters))
-    assert loads[0].any() and torch.equal(*loads)
-
-
 @pytest.mark.parametrize(
     ("change", "reason"),
     [
@@ -475,253 +399,28 @@ def test_an_unverified_run_stays_padded(change, reason):
     assert refusal is None if reason is None else reason in refusal
 
 
-def test_a_family_without_tree_attention_flattens_and_repeats_the_prompt(tmp_path, caplog):
-    model = tiny_family_model(TINY_MOE_FAMILIES["gemma4_text"])
-    with caplog.at_level(logging.INFO, logger="halo.trainers.preference.pair_rows"):
-        trainer = _trainer(model, tmp_path)
-    assert (trainer._flattens_rows, trainer._shares_prompts) == (True, False)
-    assert "prompt with both answers: tree packing is not available" in caplog.text
-
-
 def test_rank_zero_logs_the_choice(tmp_path, caplog):
     model = _gpt_oss("neutralized")
     with caplog.at_level(logging.INFO, logger="halo.trainers.preference.pair_rows"):
         _trainer(model, tmp_path)
         _trainer(model, tmp_path, "eager")
-    assert "flattens each batch" in caplog.text and "each pair's prompt once" in caplog.text
+    assert "flattens each batch" in caplog.text
     assert "forwards padded batches: padding_free requires" in caplog.text
-
-
-# Pair lengths (prompt, chosen, rejected) per rank, before the EOS each answer gains. Every rank holds two pairs or more.
-SPREADS = {
-    "uneven": None,  # the pairs above
-    "one_long_pair": [(MAX_PROMPT, 19, 19), *[(2, 2, 2)] * 7],
-    "a_rank_moves_every_pair_away": [*[(2, 3, 2)] * 2, (MAX_PROMPT, 19, 19), (20, 19, 19), *[(4, 3, 5)] * 4],
-    "equal": [(6, 5, 7)] * 8,
-}
-
-
-def _spread(name: str) -> list[dict[str, str]]:
-    if SPREADS[name] is None:
-        return _pairs()
-    generator = torch.Generator().manual_seed(1)
-    sides = ("prompt", "chosen", "rejected")
-    pairs = [{side: _words(generator, n) for side, n in zip(sides, row, strict=True)} for row in SPREADS[name]]
-    return [{**pair, "prompt": pair["prompt"] + " "} for pair in pairs]
-
-
-def _rank_mean(grads: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-    """The gradients as the trainer averages them, names agreed with every rank."""
-    for grad in grads.values():
-        dist.all_reduce(grad)
-        grad /= dist.get_world_size()
-    return grads
-
-
-def _on_every_rank(check, *args) -> None:
-    """COLLECTIVE. Every rank raises what ``check`` raised on any, where a lone raise would leave its peers a closed
-    connection to report."""
-    failures: list[str | None] = [None] * dist.get_world_size()
-    try:
-        check(*args)
-        failure = None
-    except AssertionError as exc:
-        failure = str(exc) or "assertion failed"
-    dist.all_gather_object(failures, failure)
-    assert not any(failures), failures
-
-
-def _trainers(tmp_path, rank: int, **args) -> tuple[SMPOTrainer, SMPOTrainer]:
-    """The trainer as it runs, and the same with every pair forwarded at home. The wrap that averages gradients needs a
-    GPU mesh, so the callers average them."""
-    pytest.MonkeyPatch().setattr(SMPOTrainer, "_apply_dp_fsdp2", lambda *args, **kwargs: None)
-    model = _gpt_oss("neutralized")
-    moving, staying = (_trainer(model, f"{tmp_path}/{rank}{name}", **args) for name in ("moving", "staying"))
-    assert moving._moves_pairs
-    staying._moves_pairs = False
-    return moving, staying
-
-
-@reference_kernel()
-def _moved_step_rank(rank: int, tmp_path: str, per_rank: int) -> None:
-    rows = range(rank * per_rank, (rank + 1) * per_rank)
-    for clips in sorted(CLIPS):
-        moving, staying = _trainers(tmp_path, rank, per_device_train_batch_size=per_rank, **CLIPS[clips])
-        padded = _trainer(_gpt_oss("neutralized"), f"{tmp_path}/{rank}padded", "eager", **CLIPS[clips])
-        for spread in SPREADS:
-            dataset = moving._prepare_dataset(Dataset.from_list(_spread(spread)), _tokenizer(), moving.args, "train")
-            steps, seen = [], []
-            for trainer in (moving, staying, padded):
-                trainer.model.zero_grad(set_to_none=True)
-                trainer.train_dataset = dataset
-                hook = trainer.model.model.layers[0].mlp.register_forward_pre_hook(
-                    lambda _, args: seen.append(args[0].shape[:-1].numel())
-                )
-                values, grads = _step(trainer, rows)
-                hook.remove()
-                steps.append((values, _rank_mean(grads)))
-            _on_every_rank(_assert_same_step, steps[0], steps[1])
-            _on_every_rank(_assert_same_step, steps[0], steps[2], PADDED_VALUE_TOL)
-            forwarded = torch.tensor(seen[:2])
-            slowest, total = forwarded.clone(), forwarded.clone()
-            dist.all_reduce(slowest, op=dist.ReduceOp.MAX)
-            dist.all_reduce(total)
-            assert total[0] == total[1]
-            # On four ranks the longest of the uneven pairs alone is nearly the slowest rank's load.
-            stays = spread == "equal" or (spread == "uneven" and per_rank == 2)
-            assert slowest[0] == slowest[1] if stays else slowest[0] <= 0.95 * slowest[1], (spread, slowest)
-
-
-@pytest.mark.parametrize("ranks", [2, 4])
-def test_a_pair_forwarded_elsewhere_trains_as_at_home(tmp_path, ranks):
-    run_gloo_ranks(_moved_step_rank, ranks, str(tmp_path), 8 // ranks)
-
-
-class _AverageGradients(TrainerCallback):
-    def on_pre_optimizer_step(self, args, state, control, model=None, **kwargs):
-        _rank_mean({name: p.grad for name, p in model.named_parameters() if p.grad is not None})
-
-
-@reference_kernel()
-def _moved_training_rank(rank: int, tmp_path: str) -> None:
-    runs = []
-    args = {
-        "per_device_train_batch_size": 2,
-        "gradient_accumulation_steps": 2,
-        "max_steps": 2,
-        "learning_rate": 1e-2,
-        "optim": "sgd",
-        "max_grad_norm": 0.0,
-        "logging_steps": 1,
-        "save_strategy": "no",
-        "train_sampling_strategy": "sequential",
-        **CLIPS["partial_floor"],
-    }
-    moves, real = [], smpo_module.move_pairs
-    pytest.MonkeyPatch().setattr(smpo_module, "move_pairs", lambda *call: moves.append(real(*call)) or moves[-1])
-    for trainer in _trainers(tmp_path, rank, **args):
-        # Both micro-batches of a step leave one rank with the longer pairs.
-        trainer.train_dataset = trainer.train_dataset.select([2, 1, 0, 4, 5, 7, 3, 6])
-        trainer.add_callback(_AverageGradients())
-        trainer.add_callback(recorder := _StepGradients())
-        trainer.train()
-        logs = [entry for entry in trainer.state.log_history if "logps/chosen" in entry]
-        runs.append((recorder.steps, logs))
-    assert [moved is not None for _, moved in moves] == [True] * 4
-    (moved_grads, moved_logs), (home_grads, home_logs) = runs
-    assert len(moved_grads) == len(home_grads) == 2 and len(moved_logs) == len(home_logs)
-    for moved, home in zip(moved_grads, home_grads, strict=True):
-        _assert_same_gradients(moved, home)
-    for moved, home in zip(moved_logs, home_logs, strict=True):
-        assert moved.keys() == home.keys()
-        # Not ``grad_norm``: these runs log it before the callback has averaged the gradients.
-        for name in moved:
-            if name == "loss" or "/" in name:
-                assert moved[name] == pytest.approx(home[name], rel=1e-5, abs=1e-5), name
-
-
-def test_moved_pairs_accumulate_and_log_alike(tmp_path):
-    run_gloo_ranks(_moved_training_rank, 2, str(tmp_path))
-
-
-def _recorded(collective, name: str, calls: list[tuple]):
-    def call(*args, **kwargs):
-        calls.append((name, args[0].shape))
-        return collective(*args, **kwargs)
-
-    return call
-
-
-@reference_kernel()
-def _collectives_rank(rank: int, tmp_path: str) -> None:
-    """The ranks' collectives, forward and backward."""
-    patch = pytest.MonkeyPatch()
-    moving, _ = _trainers(tmp_path, rank)
-    calls: list[tuple] = []
-    for name in ("all_reduce", "all_gather_into_tensor"):
-        patch.setattr(dist, name, _recorded(getattr(dist, name), name, calls))
-    expected = {
-        "uneven": ["all_gather_into_tensor"] * 2 + ["all_reduce"] * 2,
-        "equal": ["all_gather_into_tensor"],
-    }
-    for spread, names in expected.items():
-        dataset = moving._prepare_dataset(Dataset.from_list(_spread(spread)), _tokenizer(), moving.args, "train")
-        moving.train_dataset = dataset
-        batch = _batch(moving, range(rank * 4, rank * 4 + 4))
-        calls.clear()
-        loss, _, _ = moving.get_batch_loss_metrics(moving.model, batch)
-        loss.backward()
-        assert [name for name, _ in calls] == names
-        everyone = [None] * dist.get_world_size()
-        dist.all_gather_object(everyone, list(calls))
-        assert everyone[0] == everyone[1]
-        calls.clear()
-        with torch.no_grad():
-            moving.get_batch_loss_metrics(moving.model, batch, train_eval="eval")
-        assert calls == []
-    # A rank whose last batch is short joins the planning, and nobody moves, though the other rank has the longest pairs.
-    moving.train_dataset = moving._prepare_dataset(Dataset.from_list(_pairs()), _tokenizer(), moving.args, "train")
-    calls.clear()
-    moving.get_batch_loss_metrics(moving.model, _batch(moving, [[2, 1, 5, 7], [6, 3, 0]][rank]))[0].backward()
-    assert [name for name, _ in calls] == ["all_gather_into_tensor"]
-
-
-def test_every_rank_makes_the_same_collective_calls(tmp_path):
-    run_gloo_ranks(_collectives_rank, 2, str(tmp_path))
-
-
-@reference_kernel()
-def _forwarded_rank(rank: int, tmp_path: str) -> None:
-    """What the model is given over all ranks, and the expert load the trainer logs from it."""
-    seen, loads = [], []
-    for trainer in _trainers(tmp_path, rank):
-        callback = MoEMetricsCallback(topk=trainer.model.config.num_experts_per_tok, enable_router_logits=True)
-        trainer.model.train()
-        callback.on_train_begin(trainer.args, trainer.state, trainer.control, model=trainer.model)
-        given = []
-        trainer.model.register_forward_pre_hook(
-            lambda _, args, kwargs, given=given: given.append(kwargs), with_kwargs=True
-        )
-        trainer.concatenated_forward(trainer.model, _batch(trainer, range(rank * 4, rank * 4 + 4)))
-        tokens = [tuple(pair) for pair in torch.cat([given[0]["input_ids"], given[0]["position_ids"]]).T.tolist()]
-        everyone = [None] * dist.get_world_size()
-        dist.all_gather_object(everyone, tokens)
-        seen.append(everyone)
-        loads.append(torch.stack(callback._counters))
-        dist.all_reduce(loads[-1])
-    moved, home = seen
-    assert moved != home
-    assert sorted(sum(moved, [])) == sorted(sum(home, []))
-    assert loads[0].any() and torch.equal(*loads)
-
-
-def test_a_moved_token_keeps_its_position_and_expert_load(tmp_path):
-    run_gloo_ranks(_forwarded_rank, 2, str(tmp_path))
-
-
-def test_the_plan_takes_the_longest_pairs_first():
-    assert plan_pairs([9, 8, 1, 1], 2) == [[0, 3], [1, 2]]
-    assert plan_pairs([9, 1, 8, 1], 2) is None
-    assert plan_pairs([9, 8, 1, 0], 2) is None
-    plan = plan_pairs([50, 1, 1, 1, 1, 1, 1, 1], 4)
-    assert plan is None or all(plan)
 
 
 @pytest.mark.parametrize(
     ("family", "built_as"), [("qwen3", "sdpa"), ("llama", "sdpa"), ("olmo3", "sdpa_flex_sliding")]
 )
-def test_joined_rows_share_prompts_on_varlen_where_the_config_asks_for_sdpa(tmp_path, monkeypatch, family, built_as):
-    """The choice only: tree rows on the CPU stand-in run on FA4's reference kernel (the tests above), and the GPU job
-    checks the switched step's signals against shipped."""
+def test_joined_rows_run_varlen_where_the_config_asks_for_sdpa(tmp_path, monkeypatch, family, built_as):
     torch.manual_seed(1234)
     model = tiny_family_model(
         {**TINY_DENSE_FAMILIES, **TINY_DENSE_ATTENTION_FAMILIES, **TINY_SLIDING_DENSE_FAMILIES}[family]
     )
     plain = _trainer(model, tmp_path / "sdpa", "sdpa")
-    assert not plain._shares_prompts and plain.model.config._attn_implementation == "sdpa"
+    assert plain.model.config._attn_implementation == "sdpa"
     patched = flash_here(monkeypatch)
     varlen = _trainer(model, tmp_path / "varlen", built_as)
-    assert varlen._flattens_rows and varlen._shares_prompts
+    assert varlen._flattens_rows
     assert effective_attn_implementation(varlen.model.config) == "flash_attention_2"
     assert patched and set(patched) == {"flash_attention_2"}
 

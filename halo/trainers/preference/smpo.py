@@ -20,7 +20,6 @@ from functools import partial
 from typing import Any, Literal
 
 import torch
-import torch.distributed as dist
 import torch.nn as nn
 from datasets import Dataset, IterableDataset
 from transformers import (
@@ -42,7 +41,6 @@ from halo.data.pipeline.preferences import VLM_SMPO_FEATURES, tokenize_preferenc
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds
 from halo.distributed.parallelism_config import ParallelismConfig
-from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, next_token_logprobs, selective_logprobs
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
@@ -52,7 +50,6 @@ from halo.models.attention.selection import effective_attn_implementation
 from halo.models.gradient_checkpointing_plan import plan_layers
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.kept_layers import CUDA_MEMORY, DeviceMemory, KeptLayers
-from halo.models.moe.balancing import expert_load_token_weights
 from halo.models.segment_markers import SegmentMarkers
 from halo.runtime.consensus import rank_min
 from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
@@ -61,28 +58,22 @@ from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.loop.evaluation import split_rows_head, split_rows_mean
 from halo.trainers.metrics.stored_metrics import StoredMetricsMixin
 from halo.trainers.parallelism.pipeline_loss_adapter import PipelineLossAdapter
-from halo.trainers.preference.moved_pairs import move_pairs
 from halo.trainers.preference.pair_rows import (
     FlatRow,
     flat_row_markers,
     flatten_pairs,
     log_flattening,
     log_varlen,
-    resolve_prompt_sharing,
     set_attention,
     takes_logits_to_keep,
     varlen_in_place_of_sdpa,
 )
 from halo.trainers.preference.policy_graphs import (
-    SMPO_GRAD_INTO_BUFFERS_ENV,
-    SMPO_POLICY_GRAPHS_ENV,
-    SMPO_WORKER_ROWS_ENV,
     CapturedTrainingForwards,
     GradientBuffers,
     PolicyGraphMode,
     install_policy_graphs,
     policy_graph_refusal,
-    resolve_policy_graph_mode,
 )
 from halo.trainers.preference.preference_rules import (
     find_flattening_refusal,
@@ -245,20 +236,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
             self._segment_markers = flat_row_markers(base_transformers_model(model).config)
         # padding_free: true is the plain flattened batch, also for models not verified for the rest.
         chose_flattening = args.padding_free is None and self._flattens_rows
-        self._shares_prompts = chose_flattening and resolve_prompt_sharing("SMPO", model, args)
         self._keeps_answer_logits = chose_flattening and takes_logits_to_keep(model)
-        # Verified for full weights, with every expert on each rank or all ranks in one expert group. With one pair per
-        # rank there is nothing to even out.
-        self._moves_pairs = (
-            self._shares_prompts
-            and is_multi_rank_run()
-            and args.per_device_train_batch_size > 1
-            and self.parallelism_config.ep_group_size in (1, dist.get_world_size())
-            and self.parallelism_config.expert_tp_size == 1
-            and not hasattr(model, "peft_config")
-        )
-        if self._moves_pairs and is_global_main_process():
-            logger.info("SMPO evens out pairs across ranks: a pair may be forwarded away from the rank that owns it.")
         reject_cp_packed_collator(data_collator, is_cp_mode=self.parallelism_config.is_cp_mode)
 
         if data_collator is None and self.is_vlm:
@@ -293,7 +271,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         self._configure_distributed_modes()
         self._keeps_layers = self._resolve_kept_layers(model, args)
         self._policy_graph_mode = self._resolve_policy_graphs(args)
-        if self._policy_graph_mode != "off" and env_flag(SMPO_WORKER_ROWS_ENV):
+        if self._policy_graph_mode != "off":
             self.data_collator = PreparedRowCollator(self.data_collator, self._graphed_row_plan(self.model))
             if is_global_main_process():
                 logger.info("SMPO builds its graphed rows in the dataloader workers.")
@@ -427,8 +405,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
                     "padding_free received a batch carrying vision tensors "
                     f"({sorted(vision_inputs)}) — VLM SMPO does not support padding_free."
                 )
-            prompt_mask = batch["prompt_attention_mask"].to(device)
-            return self._forward_padding_free(model, input_ids, attention_mask, labels, num_chosen, prompt_mask)
+            return self._forward_padding_free(model, input_ids, attention_mask, labels, num_chosen)
 
         cp_config = self.cp_config
         logits = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False, **vision_inputs).logits
@@ -577,31 +554,19 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         attention_mask: torch.Tensor,
         labels: torch.Tensor,
         num_chosen: int,
-        prompt_mask: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
         """The concat forwarded as one row (:func:`flatten_pairs`)."""
-        lengths = moved = None
-        if self._shares_prompts:
-            lengths = torch.stack([prompt_mask.sum(dim=1), *attention_mask.sum(dim=1).chunk(2)], dim=1)
-            if self._moves_pairs and torch.is_grad_enabled():
-                lengths, moved = move_pairs(input_ids, labels, lengths, self._train_batch_size)
-            else:
-                lengths = lengths.tolist()
-            if moved is not None:
-                input_ids, labels, lengths = moved.input_ids, moved.labels, moved.lengths
-        if self._graphs_this_pass(model) and lengths is None:
+        if self._graphs_this_pass(model):
             row = build_graphed_row(input_ids, attention_mask, labels, self._graphed_row_plan(model))
         else:
             row = flatten_pairs(
                 input_ids,
                 attention_mask,
                 labels,
-                lengths,
-                config=self._base_model(model).config,
                 markers=self._segment_markers,
                 scored_only=self._keeps_answer_logits,
             )
-        return self._forward_flat_row(model, row, num_chosen, moved)
+        return self._forward_flat_row(model, row, num_chosen)
 
     def _graphs_this_pass(self, model: nn.Module) -> bool:
         return self._policy_graph_mode != "off" and model.training and torch.is_grad_enabled()
@@ -609,9 +574,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
     def _graphed_row_plan(self, model: nn.Module) -> GraphedRowPlan:
         return GraphedRowPlan(self.pad_token_id, self._base_model(model).config, self._row_markers(), True)
 
-    def _forward_flat_row(
-        self, model: nn.Module, row: FlatRow, num_chosen: int, moved: Any = None
-    ) -> dict[str, torch.Tensor]:
+    def _forward_flat_row(self, model: nn.Module, row: FlatRow, num_chosen: int) -> dict[str, torch.Tensor]:
         """The flattened row forwarded, its log-probabilities clipped and summed per sequence."""
         targets, sequence, forward_kwargs = row.targets, row.sequence, row.forward_kwargs
         graphed = self._graphs_this_pass(model)
@@ -624,7 +587,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
             # Graphs run on one rank only, so the forecast's collective is not skipped on any peer.
             forwards.unreplayed_context, keeping = keeping, nullcontext
         try:
-            with expert_load_token_weights(row.prompt_weights), keeping():
+            with keeping():
                 flat_logits = model(**forward_kwargs, use_cache=False).logits
         finally:
             if forwards is not None:
@@ -633,10 +596,6 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         flat_mask = targets != LABEL_IGNORE_INDEX
         flat_logps = selective_logprobs(flat_logits, targets.masked_fill(~flat_mask, 0).unsqueeze(0))[0]
         flat_logps = flat_logps.masked_fill(~flat_mask, 0)
-        if moved is not None:
-            flat_logits, flat_logps, flat_mask, sequence = moved.return_home(
-                flat_logits, flat_logps, sequence, row.column
-            )
         flat_nll = -flat_logps
 
         is_chosen = sequence < num_chosen
@@ -677,29 +636,29 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         return bool(wanted)
 
     def _resolve_policy_graphs(self, args: SMPOConfig) -> PolicyGraphMode:
-        """``HALO_SMPO_POLICY_GRAPHS``: off unless set; set where it cannot run, it refuses."""
-        mode = resolve_policy_graph_mode(SMPO_POLICY_GRAPHS_ENV)
-        if mode == "off":
-            return mode
+        """On where the decoder can replay from CUDA graphs: one GPU, flattened rows that keep answer logits alone."""
         why = None
-        if not (self._flattens_rows and self._keeps_answer_logits) or self._shares_prompts:
-            why = "SMPO pads only flattened rows that keep answer logits alone and share no prompt"
+        if not (self._flattens_rows and self._keeps_answer_logits):
+            why = "SMPO pads only flattened rows that keep answer logits alone"
         elif is_multi_rank_run():
             why = "several ranks: SMPO keeps no gathered weights at fixed addresses"
+        elif not torch.cuda.is_available():
+            why = "no GPU"
+        elif args.gradient_accumulation_steps > 1:
+            why = "a replay hands its gradients over whole, so none accumulate"
         else:
             # SMPO has no reference pass, so none can replay the policy's graphs.
             why = policy_graph_refusal(self.model, self.parallelism_config, args, multi_rank=False, has_reference=True)
-        if why is None and env_flag(SMPO_GRAD_INTO_BUFFERS_ENV) and args.gradient_accumulation_steps > 1:
-            why = f"{SMPO_GRAD_INTO_BUFFERS_ENV} hands each replay's gradients over whole, so none accumulate"
         if why is not None:
-            raise ValueError(f"{SMPO_POLICY_GRAPHS_ENV}={mode}: {why}.")
+            if is_global_main_process():
+                logger.info("SMPO runs its decoder eagerly: %s.", why)
+            return "off"
         if is_global_main_process():
             logger.info(
-                "SMPO pads its rows to %d-token buckets%s.",
+                "SMPO pads its rows to %d-token buckets and replays its decoder from CUDA graphs.",
                 resolve_bucket_granularity(),
-                " and replays its decoder from CUDA graphs" if mode == "captured" else "",
             )
-        return mode
+        return "captured"
 
     def _prepare_policy_graphs(self, model: nn.Module, rows: int) -> None:
         """Each training step: the gradient buffers attached; under ``captured``, the decoder's graphs installed at the
@@ -711,11 +670,9 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
             )
         forwards = self._policy_forwards
         self._gradient_buffers.attach(forwards.owned if forwards is not None else frozenset())
-        if self._policy_graph_mode != "captured":
-            return
         if forwards is None:
             self._policy_forwards = forwards = install_policy_graphs(decoder, plan_layers(self.model))
-            forwards.pool_gradients = env_flag(SMPO_GRAD_INTO_BUFFERS_ENV)
+            forwards.pool_gradients = True
             forwards.ready = False  # the first step runs eagerly, so the gate measures it
             return
         if forwards.ready:

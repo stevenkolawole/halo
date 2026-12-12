@@ -1,7 +1,6 @@
-"""HALO_QUACK_RMS_NORM: Qwen3.5's plain norm leaves upstream Liger for quack's fused RMSNorm, with Qwen3.5's ``(1 + w)``
-as quack's weight offset; unset, the spec is as before."""
+"""Qwen3.5's plain norm leaves upstream Liger for quack's fused RMSNorm, with Qwen3.5's ``(1 + w)`` as quack's weight
+offset."""
 
-import importlib
 
 import pytest
 import torch
@@ -9,22 +8,10 @@ import torch
 from halo.model_loading.liger import family_specs, fused_modules
 
 
-def _qwen3_5_spec(monkeypatch, value):
-    monkeypatch.setenv(family_specs.QUACK_RMS_NORM_ENV, value)
-    reloaded = importlib.reload(family_specs)
-    return next(spec for spec in reloaded.LIGER_FAMILY_SPECS if "qwen3_5" in spec.model_types)
-
-
-def test_the_switch_takes_qwen3_5s_plain_norm_from_upstream(monkeypatch):
-    try:
-        on = _qwen3_5_spec(monkeypatch, "1")
-        assert on.rms_norm == ("Qwen3_5RMSNorm",) and on.rms_norm_kernel == "quack"
-        assert (on.rms_norm_offset, on.rms_norm_casting_mode, on.upstream_off) == (1.0, "gemma", ("rms_norm",))
-        off = _qwen3_5_spec(monkeypatch, "0")
-        assert off.rms_norm == () and off.upstream_off == () and off.rms_norm_kernel == "liger"
-    finally:
-        monkeypatch.delenv(family_specs.QUACK_RMS_NORM_ENV)
-        importlib.reload(family_specs)
+def test_qwen3_5s_plain_norm_leaves_upstream_for_quack():
+    spec = next(spec for spec in family_specs.LIGER_FAMILY_SPECS if "qwen3_5" in spec.model_types)
+    assert spec.rms_norm == ("Qwen3_5RMSNorm",) and spec.rms_norm_kernel == "quack"
+    assert (spec.rms_norm_offset, spec.rms_norm_casting_mode, spec.upstream_off) == (1.0, "gemma", ("rms_norm",))
 
 
 def test_the_quack_forward_passes_the_offset_and_keeps_the_shape(monkeypatch):

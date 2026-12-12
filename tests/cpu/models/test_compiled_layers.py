@@ -12,7 +12,6 @@ from liger_kernel.transformers.monkey_patch import _patch_rms_norm_module, _patc
 from torch._dynamo.utils import counters
 
 from halo.models import compiled_layers
-from halo.models.kept_layers import apply_saved_matmuls
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, TINY_MINISTRAL3_VLM_FAMILY, tiny_family_model
 
 FAMILIES = {
@@ -44,11 +43,9 @@ def _assert_close(got, expected):
         torch.testing.assert_close(got[1][name], grad, rtol=1e-4, atol=1e-5, msg=name)
 
 
-@pytest.mark.parametrize("checkpointing", ["off", "on", "saved_matmuls"])
+@pytest.mark.parametrize("checkpointing", ["off", "on"])
 @pytest.mark.parametrize("family", sorted(FAMILIES))
 def test_compiled_parts_train_the_eager_step(family, checkpointing):
-    if checkpointing == "saved_matmuls" and family != "muse_glimmer":
-        pytest.skip("saved matmuls are Muse Glimmer's layout")
     torch._dynamo.reset()
     eager = _model(family)
     compiled = copy.deepcopy(eager)
@@ -56,8 +53,6 @@ def test_compiled_parts_train_the_eager_step(family, checkpointing):
         model.train()
         if checkpointing != "off":
             model.gradient_checkpointing_enable({"use_reentrant": False})
-        if checkpointing == "saved_matmuls":
-            assert apply_saved_matmuls(model)
     assert compiled_layers.compile_dense_layers(compiled, force=True) == 3
     counters.clear()
     for length in (17, 29, 41):
