@@ -1,7 +1,7 @@
-"""A depthwise causal conv1d with SiLU over a channel-last input, one launch per direction: the forward writes each
-consecutive channel group (query, key, value) to its own contiguous output, and the backward reads one gradient per
-group and adds the weight gradient in place, so neither direction copies or concatenates. Documents of a flattened row
-stay apart through ``cu_seqlens``; the document starts are found on the device, so no call reads the host."""
+"""A depthwise causal conv1d with SiLU over a channel-last input: one launch writes each consecutive channel group
+(query, key, value) to its own contiguous output; the backward reads one gradient per group into an fp32
+pre-activation gradient, then sums it into dx and dw, so neither direction copies or concatenates. Documents of a
+flattened row stay apart through ``cu_seqlens``; their bounds are found on the device, so no call reads the host."""
 
 import torch
 import triton
@@ -58,15 +58,14 @@ def _conv_fwd(
 
 
 @triton.jit
-def _conv_bwd(
+def _conv_grad_pre(
     x,
     w,
     start,
-    end,
     d0,
     d1,
     d2,
-    dx,
+    grad_pre,
     dw,
     n_tokens,
     channels,
@@ -76,38 +75,58 @@ def _conv_bwd(
     BT: tl.constexpr,
     BC: tl.constexpr,
 ):
+    """Pass 1 of the backward: the pre-activation gradient once per element (fp32), and dw from the same loads of x."""
     t = tl.program_id(0) * BT + tl.arange(0, BT)
     c = tl.program_id(1) * BC + tl.arange(0, BC)
     rows, cols = t < n_tokens, c < channels
     first = tl.load(start + t, mask=rows, other=0)
-    last = tl.load(end + t, mask=rows, other=0)
     g = (tl.program_id(1) * BC) // width_0
     g = tl.where((tl.program_id(1) * BC) >= width_0 + width_1, 2, tl.minimum(g, 1))
     offset = tl.where(g == 0, 0, tl.where(g == 1, width_0, width_0 + width_1))
     group_width = tl.where(g == 0, width_0, tl.where(g == 1, width_1, channels - width_0 - width_1))
     dy = _group_pointer(g, d0, d1, d2)
     local = c - offset
+    pre = tl.zeros((BT, BC), dtype=tl.float32)
+    for k in tl.static_range(WIDTH):
+        source = t - (WIDTH - 1) + k
+        keep = (rows & (source >= first))[:, None] & cols[None, :]
+        xv = tl.load(x + source[:, None] * channels + c[None, :], mask=keep, other=0.0).to(tl.float32)
+        pre += xv * tl.load(w + c * WIDTH + k, mask=cols, other=0.0).to(tl.float32)[None, :]
+    inside = rows[:, None] & cols[None, :]
+    grad = tl.load(dy + t[:, None] * group_width + local[None, :], mask=inside, other=0.0).to(tl.float32)
+    sig = tl.sigmoid(pre)
+    gp = grad * sig * (1.0 + pre * (1.0 - sig))
+    tl.store(grad_pre + t[:, None] * channels + c[None, :], gp, mask=inside)
+    for k in tl.static_range(WIDTH):
+        source = t - (WIDTH - 1) + k
+        keep = (rows & (source >= first))[:, None] & cols[None, :]
+        xv = tl.load(x + source[:, None] * channels + c[None, :], mask=keep, other=0.0).to(tl.float32)
+        tl.atomic_add(dw + c * WIDTH + k, tl.sum(gp * xv, axis=0), mask=cols)
+
+
+@triton.jit
+def _conv_grad_x(
+    w,
+    end,
+    grad_pre,
+    dx,
+    n_tokens,
+    channels,
+    WIDTH: tl.constexpr,
+    BT: tl.constexpr,
+    BC: tl.constexpr,
+):
+    """Pass 2 of the backward: dx at t sums the pre-activation gradients at t to t + W - 1 inside t's document."""
+    t = tl.program_id(0) * BT + tl.arange(0, BT)
+    c = tl.program_id(1) * BC + tl.arange(0, BC)
+    rows, cols = t < n_tokens, c < channels
+    last = tl.load(end + t, mask=rows, other=0)
     grad_x = tl.zeros((BT, BC), dtype=tl.float32)
     for j in tl.static_range(WIDTH):
-        # The pre-activation gradient at s = t + j, recomputed from x; s shares t's document or adds nothing.
         s = t + j
-        live = rows & (s < last)
-        pre = tl.zeros((BT, BC), dtype=tl.float32)
-        for k in tl.static_range(WIDTH):
-            source = s - (WIDTH - 1) + k
-            keep = (live & (source >= first))[:, None] & cols[None, :]
-            xv = tl.load(x + source[:, None] * channels + c[None, :], mask=keep, other=0.0).to(tl.float32)
-            pre += xv * tl.load(w + c * WIDTH + k, mask=cols, other=0.0).to(tl.float32)[None, :]
-        grad = tl.load(dy + s[:, None] * group_width + local[None, :], mask=live[:, None] & cols[None, :], other=0.0)
-        sig = tl.sigmoid(pre)
-        grad_pre = grad.to(tl.float32) * sig * (1.0 + pre * (1.0 - sig))
-        grad_x += grad_pre * tl.load(w + c * WIDTH + (WIDTH - 1 - j), mask=cols, other=0.0).to(tl.float32)[None, :]
-        if j == 0:
-            for k in tl.static_range(WIDTH):
-                source = t - (WIDTH - 1) + k
-                keep = (rows & (source >= first))[:, None] & cols[None, :]
-                xv = tl.load(x + source[:, None] * channels + c[None, :], mask=keep, other=0.0).to(tl.float32)
-                tl.atomic_add(dw + c * WIDTH + k, tl.sum(grad_pre * xv, axis=0), mask=cols)
+        keep = (rows & (s < last))[:, None] & cols[None, :]
+        gp = tl.load(grad_pre + s[:, None] * channels + c[None, :], mask=keep, other=0.0)
+        grad_x += gp * tl.load(w + c * WIDTH + (WIDTH - 1 - j), mask=cols, other=0.0).to(tl.float32)[None, :]
     tl.store(
         dx + t[:, None] * channels + c[None, :], grad_x.to(dx.dtype.element_ty), mask=rows[:, None] & cols[None, :]
     )
@@ -175,13 +194,13 @@ class SplitCausalConv1d(torch.autograd.Function):
         dw = torch.zeros(weight.shape, dtype=torch.float32, device=x.device)
         block = _channel_block(widths)
         grid = (triton.cdiv(batch * length, _TOKENS), channels // block)
-        _conv_bwd[grid](
+        grad_pre = torch.empty(x.shape, dtype=torch.float32, device=x.device)
+        _conv_grad_pre[grid](
             x,
             weight,
             first,
-            last,
             *grads,
-            dx,
+            grad_pre,
             dw,
             batch * length,
             channels,
@@ -190,5 +209,8 @@ class SplitCausalConv1d(torch.autograd.Function):
             WIDTH=weight.shape[1],
             BT=_TOKENS,
             BC=block,
+        )
+        _conv_grad_x[grid](
+            weight, last, grad_pre, dx, batch * length, channels, WIDTH=weight.shape[1], BT=_TOKENS, BC=block
         )
         return dx, dw.to(weight.dtype), None, None, None, None
