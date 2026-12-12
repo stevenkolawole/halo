@@ -29,14 +29,15 @@ launches = _StaticLaunches()
 generator = torch.Generator().manual_seed(7)
 addresses = None
 for step_shift, grad_scale in enumerate((None, torch.tensor(0.3), torch.tensor(0.7), None)):
+    # On odd steps the static side's gradients are new tensors at the same offsets of a new buffer, as after
+    # zero_grad(set_to_none=True).
+    if step_shift % 2:
+        buffer = torch.empty_like(static[1][0]._base)
+        static[1] = [buffer.as_strided(g.shape, g.stride(), g.storage_offset()) for g in static[1]]
     for i, (n, _, _, _) in enumerate(CASE):
         fresh = torch.randn(n, generator=generator).to(per_step[1][i].dtype)
         per_step[1][i].copy_(fresh)
-        # On odd steps the static side's gradients are new tensors, as after zero_grad(set_to_none=True).
-        if step_shift % 2:
-            static[1][i] = fresh.clone()
-        else:
-            static[1][i].copy_(fresh)
+        static[1][i].copy_(fresh)
     groups = (defaultdict(list), defaultdict(list))
     for i, (n, step, wd, _) in enumerate(CASE):
         if not n:
