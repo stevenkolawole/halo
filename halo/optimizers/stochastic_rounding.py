@@ -4,7 +4,9 @@ it reproduces within one sharding layout only."""
 
 import functools
 import hashlib
+from collections.abc import Sequence
 
+import numpy as np
 import torch
 import triton
 import triton.language as tl
@@ -44,6 +46,16 @@ def sr_seed_pair(key: int, step: int, index: int) -> tuple[int, int]:
     """Nothing is drawn, so the zero-LR step that materializes state before a restore consumes no later noise."""
     mixed = _splitmix64(_splitmix64(key ^ step) ^ index)
     return mixed & _SR_SEED_MASK, (mixed >> 32) & _SR_SEED_MASK
+
+
+def sr_first_seeds(key: int, steps: Sequence[int], indices: np.ndarray) -> np.ndarray:
+    """``sr_seed_pair(key, step, index)[0]`` for many parameters at once (uint64 arithmetic wraps as the masks do)."""
+    inner = {step: _splitmix64(key ^ step) for step in set(steps)}
+    x = np.array([inner[step] for step in steps], dtype=np.uint64) ^ indices
+    x = x + np.uint64(0x9E3779B97F4A7C15)
+    x = (x ^ (x >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+    x = (x ^ (x >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+    return (x ^ (x >> np.uint64(31))) & np.uint64(_SR_SEED_MASK)
 
 
 def stochastic_round_to_bf16(x_fp32: Tensor, seed: int) -> Tensor:

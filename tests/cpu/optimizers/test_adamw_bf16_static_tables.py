@@ -4,10 +4,12 @@ scale, at fixed addresses give the per-step launches' update bit for bit over 4 
 each time, clip scale on and off, gradients re-created on odd steps) and keep those addresses; once captured, a launch
 whose first gradient moved refuses the step. Under Triton's interpreter in a fresh process."""
 
+from collections import defaultdict
+
 import pytest
 import torch
 
-from halo.optimizers.adamw_bf16 import AdamWBF16
+from halo.optimizers.adamw_bf16 import AdamWBF16, _fused_update, _FusedUpdate, _StaticLaunches
 from tests.common.repo import probe_findings
 
 _MARKER = "STATIC_ADAMW_MISMATCHES:"
@@ -91,6 +93,53 @@ def test_a_deferred_clip_scale_lands_in_one_tensor_across_steps():
     optimizer.zero_grad()
     optimizer.defer_grad_scale(torch.tensor(0.25))
     assert optimizer._grad_scale is held and held.item() == 0.25
+
+
+def _launches(groups, state) -> list[list[_FusedUpdate]]:
+    """Every fused update built afresh and grouped by launch, as the full step does."""
+    pending = defaultdict(list)
+    for group in groups:
+        for p, name in zip(group["params"], group["param_names"], strict=True):
+            if p.grad is not None:
+                update = _fused_update(p, name, state[p], group)
+                pending[update.group_key].append(update)
+    return list(pending.values())
+
+
+def _full_tables(groups, state) -> tuple[torch.Tensor, torch.Tensor]:
+    launches = _StaticLaunches()
+    launches.pending = _launches(groups, state)
+    launches.refresh(None, None)
+    return launches._host
+
+
+def test_fast_refresh_writes_the_tables_a_full_rebuild_writes():
+    """Steps 2 to 5 from the remembered plan (two groups, a parameter without a gradient, a learning-rate change at
+    step 4) write the flat tables of a full rebuild bit for bit; a re-created gradient falls back to the full path."""
+    generator = torch.Generator().manual_seed(3)
+    params = [torch.nn.Parameter(torch.randn(n, generator=generator).bfloat16()) for n in (4096, 300, 1, 70000, 512)]
+    for p in params[:4]:
+        p.grad = torch.randn(p.shape, generator=generator).bfloat16()
+    hyper = {"lr": 3e-4, "betas": (0.9, 0.95), "eps": 1e-8}
+    groups = [
+        {"params": params[:3], "param_names": ["a", "b", "c"], "weight_decay": 0.1, **hyper},
+        {"params": params[3:], "param_names": ["d", "e"], "weight_decay": 0.0, **hyper},
+    ]
+    state = {p: {"step": 1, "exp_avg": torch.zeros_like(p), "exp_avg_sq": torch.zeros_like(p)} for p in params}
+    fast = _StaticLaunches()
+    fast.pending = _launches(groups, state)
+    fast.refresh(None, None)
+    fast.remember(groups, state)
+    for step in range(2, 6):
+        if step == 4:
+            groups[0]["lr"] = 1e-4
+        assert fast.fast_refresh(groups, state, None, None)
+        assert all(held["step"] == step for held in state.values())
+        want = _full_tables(groups, state)
+        assert torch.equal(fast._host[0], want[0]) and torch.equal(fast._host[1], want[1]), step
+    params[0].grad = params[0].grad.clone()
+    assert not fast.fast_refresh(groups, state, None, None)
+    assert all(held["step"] == 5 for held in state.values())
 
 
 if __name__ == "__main__":

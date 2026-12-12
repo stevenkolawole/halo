@@ -10,6 +10,7 @@ from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from typing import Any, NamedTuple
 
+import numpy as np
 import torch
 import triton
 import triton.language as tl
@@ -21,6 +22,7 @@ from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
     SR_BLOCK_SIZE,
     require_param_names,
+    sr_first_seeds,
     sr_param_index,
     sr_round_to_bf16,
     sr_seed_pair,
@@ -57,6 +59,7 @@ _ROW_WD_FACTOR = tl.constexpr(5)
 # is off by that rounding over 1 - beta (1.3e-5 relative at beta2 0.999), which the bias correction does not cancel.
 _ROW_ONE_MINUS_BETA1 = tl.constexpr(6)
 _ROW_ONE_MINUS_BETA2 = tl.constexpr(7)
+_HPARAM_ROWS = _ROW_ONE_MINUS_BETA2.value + 1
 # Each program binary-searches its launch's first-program row, one probe per halving: 8 probes at this cap.
 _MAX_TENSORS_PER_LAUNCH = 256
 # H200, B200 and B300, where the multi-tensor launch is measured. On H200, one rank of Muse Glimmer (627 shards, 3.48B
@@ -344,6 +347,16 @@ def _fused_adam_bf16_step(updates: Sequence[_FusedUpdate], grad_scale: Tensor | 
     _launch_fused(updates, index, hparams, num_programs, grad_scale, skip, _tensors_per_launch(device))
 
 
+class _FastPlan(NamedTuple):
+    identity: list[tuple]  # per parameter: param, grad, state, exp_avg, exp_avg_sq, as remembered
+    fused: list[Tensor]
+    fused_states: list[dict]
+    groups: list[int]
+    indices: np.ndarray  # sr_param_index of each fused parameter
+    seed_at: Tensor  # each fused parameter's seed position in the flat index table
+    hparam_at: Tensor  # its 8 scalar positions in the flat scalar table
+
+
 class _StaticLaunches:
     """Fused launches whose index and scalar tables sit at fixed device addresses, so a CUDA graph can capture
     :meth:`run` once and replay it every step. :meth:`refresh` writes the step's tables (steps, seeds, step sizes,
@@ -360,6 +373,11 @@ class _StaticLaunches:
         self._hparams: Tensor | None = None
         self._launches: list[tuple[list[_FusedUpdate], Tensor, Tensor, int]] = []
         self._captured: tuple | None = None  # (each launch's first data pointers, scale present, skip present)
+        self._host: tuple[Tensor, Tensor] | None = None  # the last tables written, on the host
+        self._slots: dict[
+            int, tuple[int, int, int]
+        ] = {}  # id(param): seed position, first scalar position, launch width
+        self._plan: _FastPlan | None = None
 
     def refresh(self, grad_scale: Tensor | None, skip: Tensor | None) -> None:
         pending, self.pending = self.pending, []
@@ -380,16 +398,102 @@ class _StaticLaunches:
             index_view = self._index[at_index : at_index + n_index].view(table_index.shape)
             hparams_view = self._hparams[at_hparams : at_hparams + n_hparams].view(table_hparams.shape)
             self._launches.append((updates, index_view, hparams_view, num_programs))
+            for j, update in enumerate(updates):
+                self._slots[id(update.param)] = (
+                    at_index + _ROW_SEED.value * len(updates) + j,
+                    at_hparams + j,
+                    len(updates),
+                )
             at_index, at_hparams = at_index + n_index, at_hparams + n_hparams
         if self._captured is not None and self._captured != self._signature(grad_scale, skip):
             raise RuntimeError(
                 "AdamWBF16 static tables: a launch's first tensors moved, or the clip scale or skip flag appeared or "
                 "disappeared, since the launches were captured"
             )
+        self._upload(index, hparams)
+
+    def _upload(self, index: Tensor, hparams: Tensor) -> None:
+        self._host = (index, hparams)
         pinned = self._index.device.type == "cuda"
         # A pageable copy would synchronize the stream; the caching host allocator keeps a pinned source alive.
         self._index.copy_(index.pin_memory() if pinned else index, non_blocking=pinned)
         self._hparams.copy_(hparams.pin_memory() if pinned else hparams, non_blocking=pinned)
+
+    def remember(self, param_groups: list[dict], state: dict) -> None:
+        """After a full step: what :meth:`fast_refresh` needs to redo it from the same tensors without rebuilding
+        every update. None when a parameter with a gradient took a path other than the fused launches."""
+        self._plan = None
+        identity, fused, fused_states, groups, indices, seed_at, hparam_at = [], [], [], [], [], [], []
+        for group_index, group in enumerate(param_groups):
+            for p, name in zip(group["params"], group["param_names"], strict=True):
+                held = state[p]
+                identity.append((p, p.grad, held, held["exp_avg"], held["exp_avg_sq"]))
+                if p.grad is None:
+                    continue
+                slot = self._slots.get(id(p))
+                if slot is None:
+                    if p.dtype == torch.bfloat16 and to_local(p).numel() == 0:
+                        continue
+                    return
+                seed_position, first_hparam, width = slot
+                fused.append(p)
+                fused_states.append(held)
+                groups.append(group_index)
+                indices.append(sr_param_index(name))
+                seed_at.append(seed_position)
+                hparam_at.append([first_hparam + row * width for row in range(_HPARAM_ROWS)])
+        self._plan = _FastPlan(
+            identity,
+            fused,
+            fused_states,
+            groups,
+            np.array(indices, dtype=np.uint64),
+            torch.tensor(seed_at, dtype=torch.int64),
+            torch.tensor(hparam_at, dtype=torch.int64).reshape(len(fused), _HPARAM_ROWS),
+        )
+
+    def fast_refresh(self, param_groups: list[dict], state: dict, grad_scale: Tensor | None, skip: Tensor | None):
+        """The step's tables from the remembered plan: steps counted, seeds and step sizes rewritten, all else kept.
+        False (and nothing changed) when any parameter, gradient or state tensor differs from the remembered ones."""
+        plan = self._plan
+        if plan is None or self._host is None:
+            return False
+        it = iter(plan.identity)
+        for group in param_groups:
+            for p in group["params"]:
+                held = state.get(p)
+                remembered = next(it, None)
+                if (
+                    remembered is None
+                    or remembered[0] is not p
+                    or remembered[1] is not p.grad
+                    or remembered[2] is not held
+                    or remembered[3] is not held.get("exp_avg")
+                    or remembered[4] is not held.get("exp_avg_sq")
+                ):
+                    return False
+        if next(it, None) is not None:
+            return False
+        if self._captured is not None and self._captured[1:] != (grad_scale is not None, skip is not None):
+            raise RuntimeError(
+                "AdamWBF16 static tables: the clip scale or skip flag appeared or disappeared since the launches "
+                "were captured"
+            )
+        for _, _, held, _, _ in plan.identity:
+            held["step"] += 1
+        steps = [held["step"] for held in plan.fused_states]
+        rows: dict[tuple[int, int], tuple[float, ...]] = {}
+        for group_index, step in set(zip(plan.groups, steps, strict=True)):
+            group = param_groups[group_index]
+            beta1, beta2 = group["betas"]
+            rows[group_index, step] = (*_step_hparams(group, step), 1.0 - beta1, 1.0 - beta2)
+        values = torch.tensor([rows[key] for key in zip(plan.groups, steps, strict=True)], dtype=torch.float32)
+        index, hparams = self._host[0].clone(), self._host[1].clone()
+        index[plan.seed_at] = torch.from_numpy(sr_first_seeds(_SR_KEY, steps, plan.indices).astype(np.int64))
+        hparams[plan.hparam_at] = values.reshape(len(steps), _HPARAM_ROWS)
+        self._upload(index, hparams)
+        torch.autograd.graph.increment_version(plan.fused)
+        return True
 
     def _signature(self, grad_scale: Tensor | None, skip: Tensor | None) -> tuple:
         pointers = tuple(tuple(t.data_ptr() for t in updates[0].tensors) for updates, *_ in self._launches)
@@ -526,6 +630,9 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
     def _step(self) -> None:
         grad_scale, self._grad_scale = self._grad_scale, None
         skip = self._take_step_skip(self.param_groups)
+        if self._static is not None and self._static.fast_refresh(self.param_groups, self.state, grad_scale, skip):
+            self._held_args = (grad_scale, skip)
+            return
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
         fused_params = []
@@ -602,6 +709,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             torch.autograd.graph.increment_version(fused_params)
         if self._static is not None:
             self._static.refresh(grad_scale, skip)
+            self._static.remember(self.param_groups, self.state)
             self._held_args = (grad_scale, skip)
 
     def _launch(self, updates: Sequence[_FusedUpdate], grad_scale: Tensor | None, skip: Tensor | None) -> None:
