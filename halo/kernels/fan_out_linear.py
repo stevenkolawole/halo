@@ -4,7 +4,7 @@ gradient in the products' own epilogue (``addmm_``, beta 1), so autograd adds no
 import torch
 
 
-class SharedInputLinear(torch.autograd.Function):
+class FanOutLinear(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, *weights):
         ctx.set_materialize_grads(False)

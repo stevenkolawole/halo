@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """HALO_QWEN3_5_SHARED_INPUT: the GatedDeltaNet whose four input projections sum their input gradient in the products'
 epilogue gives the upstream layer's output, input gradient and every parameter's gradient in float32, and
-``SharedInputLinear`` matches separate linears when an output carries no gradient."""
+``FanOutLinear`` matches separate linears when an output carries no gradient."""
 
 import pytest
 
@@ -14,7 +14,7 @@ os.environ["HALO_QWEN3_5_SHARED_INPUT"] = "1"
 import torch
 import torch.nn.functional as F
 from transformers.models.qwen3_5 import modeling_qwen3_5 as M
-from halo.kernels.shared_input_linear import SharedInputLinear
+from halo.kernels.fan_out_linear import FanOutLinear
 from halo.models.families import qwen3_5
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
 
@@ -38,7 +38,7 @@ def run(fn):
     return outs, xs.grad, [w.grad for w in ws]
 
 want = run(lambda xs, ws: [F.linear(xs, w) for w in ws])
-got = run(lambda xs, ws: SharedInputLinear.apply(xs, *ws))
+got = run(lambda xs, ws: FanOutLinear.apply(xs, *ws))
 for index in range(3):
     gap(f"function output {{index}}", got[0][index], want[0][index])
 gap("function dx", got[1], want[1])

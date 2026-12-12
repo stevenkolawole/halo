@@ -8,7 +8,7 @@ import torch.nn.functional as F
 from transformers.models.qwen3_5 import modeling_qwen3_5
 
 from halo.env import env_flag
-from halo.kernels.shared_input_linear import SharedInputLinear
+from halo.kernels.fan_out_linear import FanOutLinear
 from halo.kernels.split_causal_conv import SplitCausalConv1d
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -28,9 +28,7 @@ def _projections(self, hidden_states):
             self.in_proj_a(hidden_states),
         )
     weight_ba = torch.cat([self.in_proj_b.weight, self.in_proj_a.weight])
-    mixed_qkv, z, ba = SharedInputLinear.apply(
-        hidden_states, self.in_proj_qkv.weight, self.in_proj_z.weight, weight_ba
-    )
+    mixed_qkv, z, ba = FanOutLinear.apply(hidden_states, self.in_proj_qkv.weight, self.in_proj_z.weight, weight_ba)
     return mixed_qkv, z, *ba.split(self.num_v_heads, dim=-1)
 
 
