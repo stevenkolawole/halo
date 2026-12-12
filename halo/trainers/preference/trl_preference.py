@@ -26,7 +26,6 @@ from halo.kernels.logprobs import selective_logprobs
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config, resolve_ctor_positions
 from halo.trainers.construction.training_args_overrides import disable_trl_liger
-from halo.trainers.preference.flat_logits import behind, flat_entropy, flat_logprobs
 from halo.trainers.preference.preference_rules import reject_policy_from_checkpoint_without_resume
 from halo.trainers.reference_logps import (
     LOGPROB_PRECISION_KEY,
@@ -40,24 +39,8 @@ from halo.trainers.reference_logps import (
 logger = logging.getLogger(__name__)
 
 
-def fp32_selective_logprobs(logits, index, row_mask=None):
-    """TRL's ``selective_log_softmax`` from :func:`selective_logprobs`, on the flattened logits behind a stand-in."""
-    flat = behind(logits)
-    if flat is not None:
-        return flat_logprobs(flat, index, row_mask, selective_logprobs)
-    return selective_logprobs(logits, index, row_mask=row_mask)
-
-
-def fp32_logprobs_and_entropy(logits, index, entropy_requires_grad=True, temperature=1.0, row_mask=None):
+def _fp32_logprobs_and_entropy(logits, index, entropy_requires_grad=True, temperature=1.0, row_mask=None):
     """TRL's ``selective_log_softmax_and_entropy`` with its log-probs from :func:`selective_logprobs`."""
-    flat = behind(logits)
-    if flat is not None:
-        if temperature != 1.0:
-            raise ValueError("Flattened KTO logits are scored at temperature 1 only; TRL's KTO loss never sets one.")
-        logps = flat_logprobs(flat, index, row_mask, selective_logprobs)
-        with torch.set_grad_enabled(entropy_requires_grad and torch.is_grad_enabled()):
-            entropy = flat_entropy(flat, index.shape, row_mask, entropy_from_logits)
-        return logps, entropy
     if temperature != 1.0:
         logits = logits / temperature
     logps = selective_logprobs(logits, index, row_mask=row_mask)
@@ -70,13 +53,13 @@ def fp32_logprobs_and_entropy(logits, index, entropy_requires_grad=True, tempera
 
 # (the name TRL's trainer modules import a log-prob function under, TRL's function, its fp32 stand-in).
 _FP32_REBINDS = (
-    (selective_log_softmax.__name__, selective_log_softmax, fp32_selective_logprobs),
-    (selective_log_softmax_and_entropy.__name__, selective_log_softmax_and_entropy, fp32_logprobs_and_entropy),
+    (selective_log_softmax.__name__, selective_log_softmax, selective_logprobs),
+    (selective_log_softmax_and_entropy.__name__, selective_log_softmax_and_entropy, _fp32_logprobs_and_entropy),
 )
 
 
 @contextmanager
-def fp32_trl_logprobs(trl_method: Callable) -> Iterator[None]:
+def _fp32_logprobs(trl_method: Callable) -> Iterator[None]:
     """Rebind TRL's log-prob functions to their fp32 stand-ins in the globals ``trl_method`` resolves
     them from, while the block runs."""
     namespace = trl_method.__func__.__globals__
@@ -150,7 +133,7 @@ class TRLPreferenceMixin(ReferenceLogpsMixin):
 
     def compute_ref_log_probs(self, model, inputs):
         trl_compute_ref_log_probs = super().compute_ref_log_probs
-        with fp32_trl_logprobs(trl_compute_ref_log_probs):
+        with _fp32_logprobs(trl_compute_ref_log_probs):
             return trl_compute_ref_log_probs(model, inputs)
 
     def _init_reference_resume(self, kwargs: dict) -> None:
@@ -326,5 +309,5 @@ class TRLPreferenceMixin(ReferenceLogpsMixin):
 
     def _compute_loss(self, model, inputs, return_outputs):
         trl_compute_loss = super()._compute_loss
-        with fp32_trl_logprobs(trl_compute_loss):
+        with _fp32_logprobs(trl_compute_loss):
             return trl_compute_loss(model, inputs, return_outputs)

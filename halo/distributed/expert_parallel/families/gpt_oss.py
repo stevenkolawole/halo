@@ -7,7 +7,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
-from halo.kernels.expert_bias_fold import BiasedGluCombine, BiasedWeightedUnpermute, bias_fold_applies
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 from halo.kernels.moe_permute import MoEExpertBiasGather
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
@@ -20,7 +19,6 @@ class EPGptOssMoELayer(EPMoELayerBase):
     FAMILY = GPT_OSS
 
     SUPPORTS_BIAS_BALANCING = True
-    SUPPORTS_EXPERT_PLACEMENT = True
 
     _ROUTER_ATTR = "router"
 
@@ -137,32 +135,6 @@ class EPGptOssMoELayer(EPMoELayerBase):
 
     def _deinterleaved_gate_up_attrs(self) -> tuple[str, str]:
         return ("gate_proj_gmm", "up_proj_gmm") if hasattr(self, "gate_proj_gmm") else ("gate_proj", "up_proj")
-
-    # The three expert biases are added inside the GLU combine and the weighted unpermute, where their kernels cover
-    # the layer; off, or elsewhere, each is gathered and added to its product.
-    bias_fold: bool = True
-
-    def _compute_experts_grouped(self, tokens, experts, weights, output_dtype, *, recv_counts):
-        gate_attr, up_attr = self._deinterleaved_gate_up_attrs()
-        biases = [getattr(self, f"{attr}_bias", None) for attr in (gate_attr, up_attr, "down_proj")]
-        if not (self.bias_fold and tokens.shape[0] and bias_fold_applies(self._gptoss_glu, output_dtype, *biases)):
-            return super()._compute_experts_grouped(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
-        sorted_tokens, offs, sorted_token_idx, sorted_weights, eids, inv_map = self._sort_tokens_for_grouped_mm(
-            tokens, experts, weights, recv_counts=recv_counts
-        )
-        with torch.amp.autocast("cuda", dtype=output_dtype):
-            gate = self._expert_proj(sorted_tokens, gate_attr, offs, output_dtype)
-            up = self._expert_proj(sorted_tokens, up_attr, offs, output_dtype)
-            gated = BiasedGluCombine.apply(gate, up, biases[0], biases[1], eids, self._gptoss_glu)
-            down = self._expert_proj(gated.to(output_dtype), "down_proj", offs, output_dtype)
-        return BiasedWeightedUnpermute.apply(
-            down.to(output_dtype).contiguous(),
-            biases[2],
-            eids,
-            sorted_weights.to(output_dtype),
-            sorted_token_idx,
-            inv_map,
-        )
 
     def _grouped_expert_ffn(
         self,

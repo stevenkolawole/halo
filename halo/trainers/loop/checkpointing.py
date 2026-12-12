@@ -63,9 +63,7 @@ class CheckpointingMixin:
             resume_from_checkpoint = resolve_resume_checkpoint(self.args.output_dir)
             if resume_from_checkpoint is None:
                 raise ValueError(f"No valid checkpoint found in output directory ({self.args.output_dir})")
-        output = super().train(resume_from_checkpoint, *args, **kwargs)
-        self._send_experts_home()
-        return output
+        return super().train(resume_from_checkpoint, *args, **kwargs)
 
     def save_model(self, output_dir: str = None, _internal_call: bool = False):
         """Save under ``pristine_model_max_length``, or the run's sequence budget pinned on the tokenizer would persist
@@ -74,7 +72,6 @@ class CheckpointingMixin:
         # A mid-training save can see the transient unsharded params of a forward, which the optimizer never stepped.
         # Every writer would read them, and the PEFT path's DTensor probe would mis-route to rank-0 save_pretrained.
         reshard_fsdp2_modules(self._top_level_model())
-        self._send_experts_home()
         fs_aware_makedirs(output_dir)
 
         restore_config_fields(getattr(self, "_pristine_special_token_ids", []))
@@ -92,7 +89,6 @@ class CheckpointingMixin:
     def _load_from_checkpoint(
         self, resume_from_checkpoint: str, model: nn.Module = None, *, for_best_model: bool = False
     ) -> None:
-        self._send_experts_home()
         ctx = self._weights_load_context()
         if not load_resume_weights(ctx, resume_from_checkpoint, model, for_best_model=for_best_model):
             self._load_weights_through_base(resume_from_checkpoint, model)

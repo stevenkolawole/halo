@@ -187,17 +187,6 @@ def mixed_length_groups(groups) -> Dataset:
     return Dataset.from_list(records)
 
 
-def skewed_length_groups(groups: int) -> Dataset:
-    """Groups of two whose lengths all differ, so the ranks that draw them hold unequal tokens."""
-    draw = random.Random(0)
-    records = []
-    for _ in range(groups):
-        words = [draw.choices(OFFLINE_WORDS, k=draw.randint(1, 24)) for _ in range(3)]
-        prompt, *completions = (" ".join(chosen) for chosen in words)
-        records.append({"prompt": prompt, "completions": completions, "rewards": [1.0, -1.0]})
-    return Dataset.from_list(records)
-
-
 def load_liger_class_patched_model(model_path, *, attn_implementation="flash_attention_4"):
     """``model_path`` at bf16 with Liger's class-level patch applied before the load; a late instance patch misses
     Qwen3's q/k norms."""

@@ -179,7 +179,6 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
     LOSS_IS_OWN_MEAN = True
     # chosen ⧺ rejected ride one forward, so every MoE layer sees twice the collator's rows.
     FORWARD_ROWS_PER_EXAMPLE = 2
-    _supports_expert_placement = True
     # kept_layers_per_step: built at the first training step, when the model holds its sharded weights.
     _kept_layers: KeptLayers | None = None
     _kept_layers_memory: DeviceMemory = CUDA_MEMORY

@@ -41,7 +41,6 @@ from halo.models.attention.selection import (
     verify_live_sinks_carried,
 )
 from halo.models.families.inkling2 import apply_inkling2_patches
-from halo.models.families.muse_glimmer import apply_muse_glimmer_patches
 from halo.models.families.muse_spark import apply_muse_spark_patches
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from halo.models.families.qwen3_5 import apply_qwen3_5_patches
@@ -199,16 +198,11 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # Else its residual gates, which transformers keeps in fp32, mix the residual stream in bf16 after the run dtype cast.
     if model_type_matches(model_config, "muse_spark"):
         apply_muse_spark_patches()
-    # Else each decoder layer runs its four centered norms, two residual adds, query/key norm and gate product as some
-    # twenty element-wise launches a direction, again in the checkpoint recompute.
-    if model_type_matches(model_config, "muse_glimmer"):
-        apply_muse_glimmer_patches()
     # Else packed documents cross the Mamba scan, autocast runs its fp32 body in bf16, the trainer clamps a time step
     # no engine clamps, and Radio's layer scale trains a value no engine reads.
     if model_type_matches(model_config, "nemotron_h"):
         apply_nemotron_h_patches()
-    # Under HALO_QWEN3_5_FUSED_CONV, else the GatedDeltaNet conv writes one tensor that fla copies into query, key and
-    # value in every layer.
+    # Else each GatedDeltaNet's four input projections add their input gradients in separate bf16 sums.
     if model_type_matches(model_config, "qwen3_5"):
         apply_qwen3_5_patches()
     # Else the 95 GiB n-gram table is a trainable parameter every wrap, cast, optimizer and save would carry, every

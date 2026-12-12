@@ -11,31 +11,17 @@ import numpy as np
 import torch
 from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.integrations.flash_attention import get_target_dtype
-from transformers.models.cohere2 import modeling_cohere2
-from transformers.models.cohere2_moe import modeling_cohere2_moe
-from transformers.models.glm4_moe_lite import modeling_glm4_moe_lite
 from transformers.models.glm5_next import modeling_glm5_next
 from transformers.models.gpt_oss import modeling_gpt_oss
-from transformers.models.laguna import modeling_laguna
-from transformers.models.llama import modeling_llama
-from transformers.models.ministral3 import modeling_ministral3
-from transformers.models.mistral import modeling_mistral
-from transformers.models.mistral4 import modeling_mistral4
-from transformers.models.mixtral import modeling_mixtral
-from transformers.models.muse_glimmer import modeling_muse_glimmer
-from transformers.models.muse_spark import modeling_muse_spark
-from transformers.models.olmo3 import modeling_olmo3
-from transformers.models.qwen2 import modeling_qwen2
 from transformers.models.qwen3 import modeling_qwen3
 from transformers.models.qwen3_5 import modeling_qwen3_5
 from transformers.models.qwen3_5_moe import modeling_qwen3_5_moe
 from transformers.models.qwen3_moe import modeling_qwen3_moe
 
-from halo.models.attention.backend_setup import WARMUP_MIN_SEQ_LEN, warm_fa4_kernels
+from halo.models.attention.backend_setup import WARMUP_MIN_SEQ_LEN
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
 from halo.models.attention.layout import resolve_head_dim, resolve_num_key_value_heads
 from halo.models.attention.packed_position_ids import FlashInterfaceViewBase
-from halo.models.attention.prompt_states import PROMPT_STATES_KEY
 from halo.models.attention.selection import (
     FA4_DEDICATED_HEAD_DIM,
     effective_attn_implementation,
@@ -112,23 +98,10 @@ _KIMI_DELTA_ATTENTION = _StatefulMixer(
 
 # Verified against every example run alone; the CPU tree-attention oracle and the sparse-attention test sweep it.
 TREE_FAMILIES = {
-    "cohere2": TreeFamily(modeling_cohere2),
-    "cohere2_moe": TreeFamily(modeling_cohere2_moe),
-    "glm4_moe_lite": TreeFamily(modeling_glm4_moe_lite),
     "glm5_next_text": TreeFamily(
         modeling_glm5_next, _KIMI_DELTA_ATTENTION, sparse=modeling_glm5_next.Glm5NextTextAttention
     ),
     "gpt_oss": TreeFamily(modeling_gpt_oss),
-    "laguna": TreeFamily(modeling_laguna),
-    "llama": TreeFamily(modeling_llama),
-    "ministral3": TreeFamily(modeling_ministral3),
-    "mistral": TreeFamily(modeling_mistral),
-    "mistral4": TreeFamily(modeling_mistral4),
-    "mixtral": TreeFamily(modeling_mixtral),
-    "muse_glimmer_text": TreeFamily(modeling_muse_glimmer),
-    "muse_spark_text": TreeFamily(modeling_muse_spark),
-    "olmo3": TreeFamily(modeling_olmo3),
-    "qwen2": TreeFamily(modeling_qwen2),
     "qwen3": TreeFamily(modeling_qwen3),
     "qwen3_moe": TreeFamily(modeling_qwen3_moe),
     "qwen3_5_text": TreeFamily(modeling_qwen3_5, _GATED_DELTA_NET),
@@ -297,20 +270,6 @@ def _split_form(module, query, key, value, plan, *, dropout=0.0, scaling=None, s
     return _MergeAncestors.apply(out, lse, out_anc, lse_anc, index).unsqueeze(0), None
 
 
-def _prompt_states_attention(fn, module, query, key, value, attention_mask, plan, **kwargs):
-    """A recording forward keeps its prompts' keys and values and attends as it would; a resuming one places them
-    before its own keys, each continuation reading its prompt's."""
-    states = plan[PROMPT_STATES_KEY]
-    if "full" not in plan:
-        if states.recording:
-            states.record_keys(module.layer_idx, key, value)
-        return fn(module, query, key, value, attention_mask, **kwargs)
-    recorded_key, recorded_value = states.keys[module.layer_idx]
-    key, value = torch.cat([recorded_key, key], dim=2), torch.cat([recorded_value, value], dim=2)
-    part = plan["sliding"] if kwargs.get("sliding_window") is not None else plan["full"]
-    return _gather_form(fn, module, query, key, value, plan, part, **kwargs)
-
-
 class TreeAttentionRegistry(FlashInterfaceViewBase):
     """A plan without attention parts describes plain documents, which the stock interface isolates by itself."""
 
@@ -323,8 +282,6 @@ class TreeAttentionRegistry(FlashInterfaceViewBase):
                 raise ValueError(
                     f"a sparse-attention tree plan reached the flash interface of {type(module).__name__}"
                 )
-            if plan is not None and PROMPT_STATES_KEY in plan:
-                return _prompt_states_attention(fn, module, query, key, value, attention_mask, plan, **kwargs)
             if plan is None or "full" not in plan:
                 return fn(module, query, key, value, attention_mask, **kwargs)
             if kwargs.get("sliding_window") is not None:
@@ -344,13 +301,6 @@ def _tree_conv(conv):
         plan = kwargs.pop(TREE_ATTENTION_KEY, None)
         if plan is None:
             return conv(hidden_states, *args, **kwargs)
-        if PROMPT_STATES_KEY in plan:
-            states = plan[PROMPT_STATES_KEY]
-            if "conv" not in plan:
-                if states.recording:
-                    states.record_conv_inputs(hidden_states)
-                return conv(hidden_states, *args, **kwargs)
-            hidden_states = torch.cat([states.next_conv_inputs(plan), hidden_states], dim=2)
         part = plan["conv"]
         # The CUDA kernel reads seq_idx from channel-last memory only, hence the [B, T, C] view.
         behind = _GatherTokens.apply(hidden_states.transpose(1, 2), part["index"], 1).transpose(1, 2)
@@ -366,31 +316,6 @@ def _host_bounds(bounds: tuple[int, ...]) -> torch.Tensor:
     return torch.tensor(bounds)
 
 
-def _prompt_states_recurrence(recurrence, plan, query, key, value, g, beta, kwargs):
-    """A recording forward scans as it would and keeps each prompt's end state; a resuming one starts each continuation
-    from its prompt's."""
-    states = plan[PROMPT_STATES_KEY]
-    if "conv" not in plan:
-        out = recurrence(query, key, value, g=g, beta=beta, **kwargs)
-        if states.recording:
-            states.record_scan_state(recurrence, query, key, value, g, beta, kwargs)
-        return out
-    kwargs = {name: arg for name, arg in kwargs.items() if name not in _RECURRENCE_STATE_ARGS}
-    out, _ = recurrence(
-        query,
-        key,
-        value,
-        g=g,
-        beta=beta,
-        initial_state=states.next_initial_state(plan, len(plan["cu_seqlens_host"]) - 1),
-        output_final_state=False,
-        cu_seqlens=plan["cu_seqlens_q"],
-        cu_seqlens_cpu=_host_bounds(plan["cu_seqlens_host"]),
-        **kwargs,
-    )
-    return out, None
-
-
 def _tree_recurrence(recurrence):
     """A delta-rule scan that runs a tree row one depth at a time, each node from its parent's final state."""
 
@@ -399,8 +324,6 @@ def _tree_recurrence(recurrence):
         plan = kwargs.pop(TREE_ATTENTION_KEY, None)
         if plan is None:
             return recurrence(query, key, value, g=g, beta=beta, **kwargs)
-        if PROMPT_STATES_KEY in plan:
-            return _prompt_states_recurrence(recurrence, plan, query, key, value, g, beta, kwargs)
         kwargs = {name: arg for name, arg in kwargs.items() if name not in _RECURRENCE_STATE_ARGS}
         if kwargs.get(_RECURRENCE_L2NORM_FLAG):
             # Per token, so once over the row is what every depth would compute. The kernel keys a
@@ -603,11 +526,8 @@ def warm_tree_kernels(model, *, dtype: torch.dtype, full_form: FullAttentionForm
     """Rank-local, best-effort. Left to the first batch that holds a branch, each compile stalls that rank alone, so
     the caller runs this on every rank behind one fence."""
     try:
-        if _require_tree_family(model.config).sparse is None:
-            if full_form == "split":
-                warm_split_form_kernels(model.config, dtype=dtype)
-            else:
-                warm_fa4_kernels(model, dtype=dtype, behind_prefix=True)
+        if full_form == "split" and _require_tree_family(model.config).sparse is None:
+            warm_split_form_kernels(model.config, dtype=dtype)
         warm_recurrent_mixer_kernels(model, dtype=dtype)
         if is_global_main_process():
             logger.info(f"Tree attention kernel warmup done (full layers: {full_form}, dtype={dtype})")
