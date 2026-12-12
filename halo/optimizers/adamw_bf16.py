@@ -396,7 +396,7 @@ class _StaticLaunches:
         return pointers, grad_scale is not None, skip is not None
 
     def run(self, grad_scale: Tensor | None, skip: Tensor | None, table_size: int) -> None:
-        if torch.cuda.is_current_stream_capturing():
+        if self._index is not None and self._index.is_cuda and torch.cuda.is_current_stream_capturing():
             self._captured = self._signature(grad_scale, skip)
         for updates, index, hparams, num_programs in self._launches:
             _launch_fused(updates, index, hparams, num_programs, grad_scale, skip, table_size)
