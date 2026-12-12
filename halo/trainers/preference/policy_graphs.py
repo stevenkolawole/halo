@@ -230,10 +230,12 @@ class CapturedTrainingForwards:
         gradients add zero, the incoming gradient being zero), then the forward and the backward captured on tensors of
         their own. The caller then replays the new pair on its own tensors, so the call returns its real output and its
         backward its real gradients."""
-        if self._stream is None:
-            self._pool, self._stream = torch.cuda.graph_pool_handle(), torch.cuda.Stream()
+        stream = self._stream
+        if stream is None:
+            stream = torch.cuda.Stream()
+            self._pool, self._stream = torch.cuda.graph_pool_handle(), stream
         current = torch.cuda.current_stream()
-        self._stream.wait_stream(current)
+        stream.wait_stream(current)
         given = distinct_tensors((), kwargs)
         # Tensors of their own, as CapturedForwards: fla memoizes its chunk offsets by the identity of cu_seqlens.
         inputs = [tensor.detach().clone() for tensor in given]

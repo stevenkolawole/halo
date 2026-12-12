@@ -45,13 +45,14 @@ def _chunk_layout(
         ends = (rows - starts[None, :] + length).flatten()
         starts = rows.flatten()
     else:
-        if chunk_indices is None:
+        indices = chunk_indices
+        if indices is None:
             lengths = cu_seqlens[1:] - cu_seqlens[:-1]
             counts = (lengths + chunk_size - 1) // chunk_size
             segments = torch.repeat_interleave(torch.arange(len(counts), device=device), counts)
             first = torch.repeat_interleave(torch.cumsum(counts, 0) - counts, counts)
-            chunk_indices = torch.stack((segments, torch.arange(len(segments), device=device) - first), dim=1)
-        segment, chunk = chunk_indices[:, 0].long(), chunk_indices[:, 1].long()
+            indices = torch.stack((segments, torch.arange(len(segments), device=device) - first), dim=1)
+        segment, chunk = indices[:, 0].long(), indices[:, 1].long()
         starts = cu_seqlens[segment].long() + chunk * chunk_size
         ends = cu_seqlens[segment + 1].long()
     index = starts[:, None] + offsets[None, :]
@@ -222,7 +223,7 @@ def chunk_bwd_dqkwg_pinned(
     BT = chunk_size
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
-    NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
+    NT = triton.cdiv(T, BT) if cu_seqlens is None or chunk_indices is None else len(chunk_indices)
     BK = min(max(triton.next_power_of_2(K), 16), 128)  # fla's Hopper tiling
     BV = min(max(triton.next_power_of_2(V), 16), 128)
     NK = triton.cdiv(K, BK)

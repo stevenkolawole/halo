@@ -132,6 +132,7 @@ class KeptLayers:
             trained = [parameter for parameter in self.model.parameters() if parameter.requires_grad]
             local = [p.to_local() if hasattr(p, "to_local") else p for p in trained]
             self.gradient_bytes = sum(parameter.numel() * parameter.element_size() for parameter in local)
+        self._gradient_bytes: int = self.gradient_bytes
 
     @property
     def has_measured_step(self) -> bool:
@@ -144,7 +145,7 @@ class KeptLayers:
             first = next(n for n in range(1, count + 1) if set(self._kinds[-n:]) == set(self._kinds))
             return StepForecast(first, 0)
         grow = 1 + self.margin_share
-        peak = self.memory.allocated() + self.gradient_bytes + math.ceil(grow * _bound_with_fixed(self._rest, sizes))
+        peak = self.memory.allocated() + self._gradient_bytes + math.ceil(grow * _bound_with_fixed(self._rest, sizes))
         limit = self.memory.usable() - int(self.reserved_share * self.memory.total())
         kept = 0
         for kind in reversed(self._kinds):
