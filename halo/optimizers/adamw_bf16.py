@@ -15,6 +15,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from halo.env import env_flag
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -32,6 +33,7 @@ logger = logging.getLogger(__name__)
 
 # Key of this optimizer's rounding noise; Muon keys its own, so the two never share a stream.
 _SR_KEY = 0xB165EED
+ADAMW_STATIC_TABLES_ENV = "HALO_ADAMW_STATIC_TABLES"
 # One thread per Philox lane of four elements, which beats Triton's default 4 warps on a memory-bound step.
 _ADAM_NUM_WARPS = SR_BLOCK_SIZE // 4 // 32
 # Rows of the int64 index table (_launch_tables): first program, element count, seed, each role's element offset.
@@ -342,6 +344,27 @@ def _fused_adam_bf16_step(updates: Sequence[_FusedUpdate], grad_scale: Tensor | 
     _launch_fused(updates, index, hparams, num_programs, grad_scale, skip, _tensors_per_launch(device))
 
 
+class _StaticLaunches:
+    """Fused launches whose index and scalar tables sit at fixed device addresses, refreshed in place each step from the
+    host-built tables (one copy each), so the launches can be captured once in a CUDA graph and replayed every step.
+    A launch is keyed by its group key and its parameters; its program count depends on their sizes alone."""
+
+    def __init__(self) -> None:
+        self._tables: dict[tuple, tuple[Tensor, Tensor]] = {}
+
+    def launch(self, updates: Sequence[_FusedUpdate], grad_scale: Tensor | None, skip: Tensor | None, table_size: int):
+        index, hparams, num_programs = _launch_tables(updates)
+        device = updates[0].tensors[0].device
+        key = (updates[0].group_key, tuple(id(update.param) for update in updates))
+        if key not in self._tables:
+            self._tables[key] = (torch.empty_like(index, device=device), torch.empty_like(hparams, device=device))
+        held_index, held_hparams = self._tables[key]
+        pinned = device.type == "cuda"
+        held_index.copy_(index.pin_memory() if pinned else index, non_blocking=pinned)
+        held_hparams.copy_(hparams.pin_memory() if pinned else hparams, non_blocking=pinned)
+        _launch_fused(updates, held_index, held_hparams, num_programs, grad_scale, skip, table_size)
+
+
 def _scaled_grad(grad: Tensor, grad_scale: Tensor | None) -> Tensor:
     return grad if grad_scale is None else grad * grad_scale
 
@@ -390,7 +413,9 @@ def _eager_adam_bf16_step(
 
 class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
     """bf16 params take the fused Triton step (eager with ``use_triton=False`` or off CUDA), many per launch on
-    sm_100/103 and one elsewhere; fp32 params (``fp32_router`` / ``fp32_experts``) take plain AdamW."""
+    sm_100/103 and one elsewhere; fp32 params (``fp32_router`` / ``fp32_experts``) take plain AdamW. With
+    ``static_tables`` the fused launches read tables and the deferred clip scale at fixed addresses, which a CUDA graph
+    of the step needs; the update is the same bit for bit."""
 
     def __init__(
         self,
@@ -400,6 +425,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         eps: float = 1e-8,
         weight_decay: float = 0.01,
         use_triton: bool = True,
+        static_tables: bool = False,
     ):
         if lr < 0.0:
             raise ValueError(f"Invalid learning rate: {lr}")
@@ -414,12 +440,20 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         require_param_names(self.param_groups, type(self).__name__)
         self._use_triton = use_triton
         self._grad_scale: Tensor | None = None
+        self._static = _StaticLaunches() if static_tables else None
+        self._held_scale: Tensor | None = None
 
     def defer_grad_scale(self, scale: Tensor) -> None:
         """Multiply every gradient by ``scale`` (a device fp32 scalar) once, inside the next :meth:`step`. Each is
         scaled exactly as ``grad.mul_(scale)`` would, product rounded to its dtype, so the step matches clip-then-step
         bit for bit and bf16 rounding absorbs the coefficient's last-bit run-to-run noise as the in-place clip does."""
-        self._grad_scale = scale.detach().to(dtype=torch.float32).reshape(())
+        scale = scale.detach().to(dtype=torch.float32).reshape(())
+        if self._static is not None:
+            if self._held_scale is None:
+                self._held_scale = torch.empty_like(scale)
+            self._held_scale.copy_(scale)
+            scale = self._held_scale
+        self._grad_scale = scale
 
     def zero_grad(self, set_to_none: bool = True) -> None:
         # A scale deferred for gradients that are being discarded must not reach the next step's.
@@ -460,7 +494,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     launch = pending[update.group_key]
                     launch.append(update)
                     if len(launch) == _tensors_per_launch(update.tensors[0].device):
-                        _fused_adam_bf16_step(launch, grad_scale, skip)
+                        self._launch(launch, grad_scale, skip)
                         launch.clear()
                     continue
                 beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(group, state["step"])
@@ -506,10 +540,16 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
 
         for launch in pending.values():
             if launch:
-                _fused_adam_bf16_step(launch, grad_scale, skip)
+                self._launch(launch, grad_scale, skip)
         if fused_params:
             torch.autograd.graph.increment_version(fused_params)
         return loss
+
+    def _launch(self, updates: Sequence[_FusedUpdate], grad_scale: Tensor | None, skip: Tensor | None) -> None:
+        if self._static is None:
+            _fused_adam_bf16_step(updates, grad_scale, skip)
+        else:
+            self._static.launch(updates, grad_scale, skip, _tensors_per_launch(updates[0].tensors[0].device))
 
 
 def adamw_bf16_optimizer_from_args(model: torch.nn.Module, args: Any, decay_parameters: Sequence[str]):
@@ -521,6 +561,7 @@ def adamw_bf16_optimizer_from_args(model: torch.nn.Module, args: Any, decay_para
         betas=(args.adam_beta1, args.adam_beta2),
         eps=args.adam_epsilon,
         weight_decay=args.weight_decay,
+        static_tables=env_flag(ADAMW_STATIC_TABLES_ENV),
     )
     if is_global_main_process():
         bf16_params = [p for g in grouped for p in g["params"] if p.dtype == torch.bfloat16]
