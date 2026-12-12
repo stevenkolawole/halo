@@ -1,7 +1,6 @@
 """Qwen3.5's plain norm leaves upstream Liger for quack's fused RMSNorm, with Qwen3.5's ``(1 + w)`` as quack's weight
 offset."""
 
-
 import pytest
 import torch
 

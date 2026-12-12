@@ -25,8 +25,8 @@ logger = logging.getLogger(__name__)
 
 # A bucket's tokens are a multiple of this, itself a multiple of the gated delta chunk.
 BUCKET_TOKENS = 512
-# Rows of more real tokens than this run eagerly and unpadded.
-GRAPHED_TOKENS = 10240
+# Rows of more real tokens than this run eagerly and unpadded; the warm-up covers Qwen3.5 SMPO's longest row.
+GRAPHED_TOKENS = 12288
 
 
 class RowBucket(NamedTuple):

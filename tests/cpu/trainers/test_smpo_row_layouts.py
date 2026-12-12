@@ -22,6 +22,7 @@ from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models import segment_markers
 from halo.models.attention.gpt_oss_sinks import neutralized_sink_value
 from halo.models.attention.selection import effective_attn_implementation
+from halo.models.introspection.config_access import text_config
 from halo.trainers.preference.preference_rules import find_flattening_refusal
 from halo.trainers.preference.smpo import SMPOTrainer
 from scripts.benchmarks.reference.recording import batch_digest, count_batch, layout_digest
@@ -30,6 +31,7 @@ from tests.common.packed_flash_varlen import flash_here, install_reference_flash
 from tests.common.tiny_models import (
     TINY_DENSE_ATTENTION_FAMILIES,
     TINY_DENSE_FAMILIES,
+    TINY_MINISTRAL3_VLM_FAMILY,
     TINY_MOE_FAMILIES,
     TINY_SLIDING_DENSE_FAMILIES,
     tiny_family_model,
@@ -189,6 +191,19 @@ def test_a_batch_without_padding_trains_the_padded_step(tmp_path, clips, sinks):
         for step in (on_shared, on_flat):
             _assert_same_step(step, on_padded)
             _assert_same_step(step, on_eager)
+
+
+def query_scaling_model(name: str):
+    """A tiny tower with a llama-4 query scale that starts at its release's position, past every row here."""
+    torch.manual_seed(1234)
+    families = {"ministral3": (TINY_MINISTRAL3_VLM_FAMILY, 16384), "mistral4": (TINY_MOE_FAMILIES["mistral4"], 8192)}
+    family, start = families[name]
+    model = tiny_family_model(family, overrides={"vocab_size": VOCAB})
+    for module in model.modules():
+        rope = getattr(text_config(module.config), "rope_parameters", None) if hasattr(module, "config") else None
+        if rope and "llama_4_scaling_beta" in rope:
+            rope["original_max_position_embeddings"] = start
+    return model
 
 
 @pytest.mark.parametrize("name", ["ministral3", "mistral4"])
