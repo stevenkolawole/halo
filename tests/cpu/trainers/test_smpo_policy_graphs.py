@@ -10,6 +10,7 @@ import torch
 from halo.models import segment_markers
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.trainers.preference import policy_graphs
+from halo.trainers.preference.prepared_rows import PreparedRowCollator
 from tests.common.gated_delta_segments import install_segment_kernel_stand_in
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, TINY_MOE_FAMILIES, tiny_family_model
 from tests.cpu.trainers.test_smpo_row_layouts import VOCAB, _assert_same_step, _step, _trainer
@@ -45,6 +46,28 @@ def test_rows_padded_to_a_graph_bucket_train_the_flattened_step(tmp_path, monkey
         flat.model.zero_grad(set_to_none=True)
         padded.model.zero_grad(set_to_none=True)
     assert seen and all(tokens % 64 == 0 for tokens in seen)
+
+
+def test_rows_built_by_the_collator_train_as_the_rows_built_on_the_step(tmp_path, monkeypatch):
+    """HALO_SMPO_WORKER_ROWS: the padded row the collator builds trains what the step's own build trains (loss, logps
+    and every gradient), and the step takes that row in place of building one."""
+    install_segment_kernel_stand_in(monkeypatch)
+    monkeypatch.setenv("HALO_KTO_REFERENCE_GRAPH_BUCKET", "64")
+    monkeypatch.setenv("HALO_SMPO_POLICY_GRAPHS", "padded")
+    torch.manual_seed(1234)
+    model = tiny_family_model(TINY_DENSE_FAMILIES["qwen3_5"]).double()
+    on_step = _trainer(model, f"{tmp_path}/on_step", "sdpa")
+    monkeypatch.setenv("HALO_SMPO_WORKER_ROWS", "1")
+    worker = _trainer(model, f"{tmp_path}/worker", "sdpa")
+    assert isinstance(worker.data_collator, PreparedRowCollator)
+    assert not isinstance(on_step.data_collator, PreparedRowCollator)
+    for trainer in (on_step, worker):
+        trainer.model.train()
+    for rows in (range(4), range(4, 8)):
+        _assert_same_step(_step(worker, rows), _step(on_step, rows))
+        on_step.model.zero_grad(set_to_none=True)
+        worker.model.zero_grad(set_to_none=True)
+    assert worker._stepped_on_worker_row and not on_step._stepped_on_worker_row
 
 
 def test_policy_graphs_refuse_a_model_that_routes_to_experts(tmp_path, monkeypatch):
