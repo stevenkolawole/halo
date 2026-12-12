@@ -7,10 +7,8 @@ logits, language-model loss and gradients it gets when packed flat, at fewer tok
 
 ![Three rows that share a prefix, packed flat with the prefix repeated per row and packed as a tree with the prefix once and one branch per row, each branch continuing the prefix's positions; in the tree row a token attends the prefix and its own branch, never a sibling](../assets/diagrams/tree_packing_layout.png)
 
-`tree_packing` is SFT only (`scripts/training/sft.py`; [SMPO](../training-methods/preference/smpo.md#flattened-batches) and
-[DPO](../training-methods/preference/dpo.md#flattened-batches) share a pair's prompt on their own), raw (not pre-processed) text datasets: GPT-OSS, Qwen2, Qwen3 and
-Qwen3.5/3.6 (dense and MoE), Llama, Mistral, Ministral 3, Mistral 4, Mixtral, `olmo3`, `cohere2`, Cohere2 MoE, GLM-4 MoE Lite,
-Laguna, Muse Glimmer and Muse Spark Open on `flash_attention_4` or `flash_attention_2`, and GLM-5 Next on its SDPA
+SFT only (`scripts/training/sft.py`), raw (not pre-processed) text datasets: GPT-OSS, Qwen3 and
+Qwen3.5/3.6 (dense and MoE) on `flash_attention_4` or `flash_attention_2`, and GLM-5 Next on its SDPA
 backend.
 
 ```yaml
@@ -186,7 +184,6 @@ EP+ETP. Qwen3.5-35B-A3B ran 5 steps of tree rows at `ep8` on FA2 (`gather`).
 
 Families are admitted one by one (`TREE_FAMILIES` in `halo/models/attention/tree.py`), each by passing
 the per-example oracle test; every other family is refused before the model loads. Backends are admitted
-the same way, by the GPU kernel test: `flash_attention_3` is refused. That test runs GPT-OSS, Qwen3 and Qwen3.5; the
-other softmax families have passed the CPU oracle and have not run on a GPU. GLM-5 Next also refuses an
+the same way, by the GPU kernel test: `flash_attention_3` is refused. GLM-5 Next also refuses an
 adapter on `kv_b_proj`, a quantized load and a training-time `attention_dropout`, before the model loads (see
 [Attention](#attention)).

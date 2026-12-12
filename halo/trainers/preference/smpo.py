@@ -645,8 +645,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         elif args.gradient_accumulation_steps > 1:
             why = "a replay hands its gradients over whole, so none accumulate"
         else:
-            # SMPO has no reference pass, so none can replay the policy's graphs.
-            why = policy_graph_refusal(self.model, self.parallelism_config, args, multi_rank=False, has_reference=True)
+            why = policy_graph_refusal(self.model, self.parallelism_config, args)
         if why is None and not torch.cuda.is_available():
             why = "no GPU"
         if why is not None:

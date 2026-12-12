@@ -13,7 +13,6 @@ from typing import Any, Literal
 import torch
 import torch.nn as nn
 
-from halo.runtime.ranks import get_local_world_size
 from halo.trainers.preference.reference_graphs import CapturedForwards, call_signature, distinct_tensors
 
 logger = logging.getLogger(__name__)
@@ -293,11 +292,8 @@ def install_policy_graphs(module: nn.Module, layers: list[nn.Module]) -> Capture
     return forwards
 
 
-def policy_graph_refusal(
-    model: nn.Module, parallelism_config: Any, args: Any, *, multi_rank: bool, has_reference: bool
-) -> str | None:
-    """Why the policy's passes cannot replay from graphs here, or ``None``. Dense models, on one card or on plain FSDP2
-    within one node, where the weights stay gathered at fixed addresses (``halo.distributed.kept_gathers``)."""
+def policy_graph_refusal(model: nn.Module, parallelism_config: Any, args: Any) -> str | None:
+    """Why the policy's passes cannot replay from graphs on one card, or ``None``: the kernel shapes must stay fixed."""
     config = model.config.get_text_config() if hasattr(model.config, "get_text_config") else model.config
     for name in ("num_experts", "num_local_experts", "n_routed_experts", "moe_num_experts"):
         if getattr(config, name, None):
@@ -306,14 +302,6 @@ def policy_graph_refusal(
         size = getattr(parallelism_config, name, 1) or 1
         if size > 1:
             return f"{name}={size}: only plain data parallelism keeps the policy's kernels fixed"
-    if multi_rank and torch.distributed.get_world_size() != get_local_world_size():
-        return "several nodes: the gathered weights are kept only on plain FSDP2 within one node"
-    if multi_rank and getattr(args, "gradient_accumulation_steps", 1) > 1:
-        return (
-            "gradient accumulation: FSDP2 holds the unreduced gradients outside the fixed buffers between micro-steps"
-        )
     if getattr(args, "use_peft", False) or hasattr(model, "peft_config"):
         return "an adapter model switches adapters between passes"
-    if not has_reference:
-        return "the reference pass is the policy's own, which the policy's graphs would replay with its gradients"
     return None

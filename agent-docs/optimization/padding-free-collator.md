@@ -2,7 +2,7 @@
 
 The padding-free collators concatenate variable-length sequences into one flattened row and emit `cu_seq_lens`, so a varlen Flash Attention kernel skips padding compute. They are SFT-only: `select_data_collator` (`halo/data/collators/factory.py`) picks them when `padding_free: true`. `padding_free` is mutually exclusive with `packing` and does not run under Context or Pipeline Parallelism.
 
-SMPO flattens the batch itself in `_forward_padding_free` (`halo/trainers/preference/smpo.py`): by default where that is verified, or on `padding_free: true` (not under CP or PP, nor in VLM runs). DPO flattens through the same functions (`halo/trainers/preference/pair_rows.py`). Pad tokens go through every GEMM like real ones; the M-dimension argument is in [GPU Training Theory → Padding and packing](../reference/gpu-training-theory.md#padding-and-packing).
+SMPO also accepts `padding_free` (not under CP or PP, nor in VLM runs) and flattens the batch itself in `_forward_padding_free` (`halo/trainers/preference/smpo.py`). Pad tokens go through every GEMM like real ones; the M-dimension argument is in [GPU Training Theory → Padding and packing](../reference/gpu-training-theory.md#padding-and-packing).
 
 SMPO's flattened row isolates its documents too: attention through `position_ids`, and LFM-2, GatedDeltaNet and Nemotron-H's Mamba through `seq_idx` / `cu_seq_lens` segment markers built by the same gate these collators use (`halo/models/segment_markers.py`).
 
