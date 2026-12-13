@@ -34,6 +34,10 @@ Qwen3.5's SMPO step is on by default with: quack's RMSNorm, the split causal con
 ## What it builds on
 
 - quack-kernels (in both Halo images): fused cross-entropy log-probs and RMSNorm, called, not copied
+- fla 0.6.0 (fla-org, MIT): gated chunk backward and gated output norm kernels, called at pinned configs
+- Liger kernels (in the Halo image): the decoder parts Halo leaves to them, called, not copied
+- Droptops/halo opt-nemotron, first packing commit 99f1ac37 (6 December 2026): default packing and answer-only log-probs in a preference trainer, an earlier public instance of the idea; no code read or copied
+- MagellaX/halo, branch codex/issue-102-memory-bounded-dpo: preference log-probs scored without full-vocabulary logits, the same idea; no code copied
 
 ## Limits
 
