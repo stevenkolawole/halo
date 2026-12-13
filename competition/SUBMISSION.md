@@ -19,7 +19,7 @@ Offline GRPO's rows are packed without padding, each group's prompt is forwarded
 
 ## Result
 
-930.8 without and 6244.8 with the change, in tokens/s/GPU, on 8 B300, 3 launches a side. Reference row mistral-small-4-offline-grpo-ep8: its config and data, base d18283633f241412d888c2d9a3c3858698be38bd against 2e1b194e, 3 launches a side, medians of the launches. Median step 4.1501 s on the base against 0.6186 s, 6.709 times. Measured 10 December 2026 on a rented 8x B300 node with our own launcher around scripts/benchmarks/reference/recording.py, not compare.py run, so no compare.py result block exists for this tree. 36 of 36 layers. Kit checks step1_loss and loss_mean pass. The row's unit is samples/s/GPU; the ratio is the same in tokens.
+930.8 without and 6244.8 with the change, in tokens/s/GPU, on 8 B300, 3 launches a side. Reference row mistral-small-4-offline-grpo-ep8: its config and data, base d18283633f241412d888c2d9a3c3858698be38bd against 2e1b194e, 3 launches a side, medians of the launches. Median step 4.1501 s on the base against 0.6186 s, 6.709 times. Measured 10 December 2026 on a rented 8x B300 node with our own launcher around scripts/benchmarks/reference/recording.py, not compare.py run, so no compare.py result block exists for this tree. 50 steps per launch, against the row's 100. 36 of 36 layers. Kit checks step1_loss and loss_mean pass. The row's unit is samples/s/GPU; the ratio is the same in tokens.
 
 - seq 6k, batch 8: 930.8 without, 6244.8 with (tokens/s/GPU).
 
@@ -34,6 +34,8 @@ python scripts/benchmarks/reference/compare.py measure mistral-small-4-offline-g
 ## What it builds on
 
 - arXiv 2410.20305, cited in the SMPO layout docs: forwarding a preference pair's shared prompt once, the rejected answer reading the prompt from the chosen row
+- Droptops/halo opt-nemotron, first packing commit 99f1ac37 (6 December 2026): default packing and answer-only log-probs in a preference trainer, an earlier public instance of the idea; no code read or copied
+- LLEP (arXiv 2601.17111) and DeepSeek's EPLB: published ways to even out expert load, the idea behind seating experts by counted load; no code copied
 
 ## Limits
 
