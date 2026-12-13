@@ -37,6 +37,8 @@ python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-smpo-ep8 -
 - Microck/halo, branch opt/meta-glimmer-fused-kernels, commit 9fbbff38 (https://github.com/Microck/halo, Apache-2.0): the muse_glimmer_ops fused decoder kernels, adapted so the norm weights take gradients
 - quack-kernels (in both Halo images): fused cross-entropy log-probs and RMSNorm, called, not copied
 - arXiv 2410.20305, cited in the SMPO layout docs: forwarding a preference pair's shared prompt once, the rejected answer reading the prompt from the chosen row
+- Droptops/halo opt-nemotron, first packing commit 99f1ac37 (6 December 2026): default packing and answer-only log-probs in a preference trainer, an earlier public instance of the idea; no code read or copied
+- MagellaX/halo, branch codex/issue-102-memory-bounded-dpo: preference log-probs scored without full-vocabulary logits, the same idea; no code copied
 
 ## Limits
 
