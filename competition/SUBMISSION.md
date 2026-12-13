@@ -5,41 +5,42 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## Track
 
-- Track: <!-- for example opt-gemma or ft-gpt-oss -->
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
-- Team lead: <!-- @github-handle -->
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Track: opt-gpt-oss
+- Model: openai/gpt-oss-20b
+- Category (optimization tracks): other
+- Reference row (optimization tracks): gpt-oss-20b-smpo-ep8
+- Best-use tracks: none
+- Team lead: @stevenkolawole
+- Branch of the public fork that holds the final code: <!-- set when the branch is pushed to the public fork -->
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+SMPO's preference pairs are forwarded without padding, and each pair's prompt is forwarded once through Halo's tree attention; log-probs are taken only at answer positions, with the answer log-probs, the expert-bias gradients and the expert gradient divide fused into fewer passes. Under expert parallelism the experts are seated on ranks by counted load and pairs move to the rank with room, so no rank waits on the busiest one. Expert outputs and the dispatch's input gradients go straight into DeepEP's padded wire rows, a step moves only the embedding rows it uses, and AdamWBF16 steps up to 256 parameters per launch. The changes sit in halo/trainers (the SMPO layout), halo/distributed (seats, moved pairs, transfers) and halo/kernels; every switch is on by default and the row config is unchanged.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+2874.5 without and 12569.6 with the change, in tokens/s/GPU, on 8 H200, 3 launches a side. Reference row gpt-oss-20b-smpo-ep8: its config and data, base d18283633f241412d888c2d9a3c3858698be38bd against 40245385, 3 launches a side, medians of the launches. Median step 1.1874 s on the base against 0.2715 s, 4.373 times. Measured 10 December 2026 with our own launcher around scripts/benchmarks/reference/recording.py, not compare.py run, so no compare.py result block exists for this tree. Signals logps/chosen and logps/rejected inside the kit's 1.25% margin on every launch.
+
+- seq 4k, batch 4: 2874.5 without, 12569.6 with (tokens/s/GPU).
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+python scripts/benchmarks/reference/compare.py measure gpt-oss-20b-smpo-ep8 --point 4096x4
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+8 H200 GPUs on one node, the GPU type we measured on. Minutes from an empty cache: not measured yet.
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+- arXiv 2410.20305, cited in the SMPO layout docs: forwarding a preference pair's shared prompt once, the rejected answer reading the prompt from the chosen row
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+Measured at the row's one point only (seq 4k, batch 4). Packing saves fewer tokens at 1 or 2 pairs per GPU, so smaller batches gain less (not measured). Not timed on B200 or B300.
 
 ## Acknowledgment
 
 <!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
 
-- Rules read and accepted by: <!-- @github-handle, YYYY-MM-DD -->
+- Rules read and accepted by: @stevenkolawole, 2026-12-06
