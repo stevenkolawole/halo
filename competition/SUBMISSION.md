@@ -34,6 +34,9 @@ python scripts/benchmarks/reference/compare.py measure gpt-oss-20b-smpo-ep8 --po
 ## What it builds on
 
 - arXiv 2410.20305, cited in the SMPO layout docs: forwarding a preference pair's shared prompt once, the rejected answer reading the prompt from the chosen row
+- Droptops/halo opt-nemotron, first packing commit 99f1ac37 (6 December 2026): default packing and answer-only log-probs in a preference trainer, an earlier public instance of the idea; no code read or copied
+- MagellaX/halo, branch codex/issue-102-memory-bounded-dpo: preference log-probs scored without full-vocabulary logits, the same idea; no code copied
+- LLEP (arXiv 2601.17111) and DeepSeek's EPLB: published ways to even out expert load, the idea behind seating experts by counted load; no code copied
 
 ## Limits
 
