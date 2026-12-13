@@ -11,7 +11,7 @@ update this file in the same commit as the manifest, and state no number here th
 - Reference row (optimization tracks): none: measured with a command of our own
 - Best-use tracks: none
 - Team lead: @stevenkolawole
-- Branch of the public fork that holds the final code: <!-- set when the branch is pushed to the public fork -->
+- Branch of the public fork that holds the final code: opt-hf
 
 ## What changed and why
 
