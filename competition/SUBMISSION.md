@@ -34,6 +34,7 @@ python scripts/benchmarks/reference/compare.py measure muse-glimmer-30b-offline-
 ## What it builds on
 
 - Microck/halo, branch opt/meta-glimmer-fused-kernels, commit 9fbbff38 (https://github.com/Microck/halo, Apache-2.0): the muse_glimmer_ops fused decoder kernels, adapted so the norm weights take gradients
+- Droptops/halo opt-nemotron, first packing commit 99f1ac37 (6 December 2026): default packing and answer-only log-probs in a preference trainer, an earlier public instance of the idea; no code read or copied
 
 ## Limits
 
