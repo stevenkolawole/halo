@@ -5,41 +5,42 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## Track
 
-- Track: <!-- for example opt-gemma or ft-gpt-oss -->
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
-- Team lead: <!-- @github-handle -->
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Track: opt-mistral
+- Model: mistralai/Mistral-Small-4-119B-2603
+- Category (optimization tracks): async-rl
+- Reference row (optimization tracks): mistral-small-4-offline-grpo-ep8
+- Best-use tracks: none
+- Team lead: @stevenkolawole
+- Branch of the public fork that holds the final code: <!-- set when the branch is pushed to the public fork -->
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+Offline GRPO's rows are packed without padding, each group's prompt is forwarded once, and rows move to the rank with room. Experts are seated on ranks by counted load, with swaps off the busiest rank. AdamWBF16 steps its fp32 parameters in one fused pass that rounds as the eager step does, expert outputs and the dispatch's input gradients go straight into DeepEP's padded wire rows, and the expert gradient divide is deferred and fused. The changes sit in halo/trainers (offline GRPO), halo/distributed and halo/optimizers.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+930.8 without and 6244.8 with the change, in tokens/s/GPU, on 8 B300, 3 launches a side. Reference row mistral-small-4-offline-grpo-ep8: its config and data, base d18283633f241412d888c2d9a3c3858698be38bd against 2e1b194e, 3 launches a side, medians of the launches. Median step 4.1501 s on the base against 0.6186 s, 6.709 times. Measured 10 December 2026 on a rented 8x B300 node with our own launcher around scripts/benchmarks/reference/recording.py, not compare.py run, so no compare.py result block exists for this tree. 36 of 36 layers. Kit checks step1_loss and loss_mean pass. The row's unit is samples/s/GPU; the ratio is the same in tokens.
+
+- seq 6k, batch 8: 930.8 without, 6244.8 with (tokens/s/GPU).
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+python scripts/benchmarks/reference/compare.py measure mistral-small-4-offline-grpo-ep8 --point 6144x8
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+8 B300 GPUs on one node, the GPU type we measured on. Minutes from an empty cache: not measured yet.
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+- arXiv 2410.20305, cited in the SMPO layout docs: forwarding a preference pair's shared prompt once, the rejected answer reading the prompt from the chosen row
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+Measured on B300 only: the row does not fit 8 H200 at 36 layers (4.87 times at 18 of 36 layers on H200). Not timed on B200.
 
 ## Acknowledgment
 
 <!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
 
-- Rules read and accepted by: <!-- @github-handle, YYYY-MM-DD -->
+- Rules read and accepted by: @stevenkolawole, 2026-12-06
