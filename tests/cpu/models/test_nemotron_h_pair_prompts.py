@@ -133,3 +133,7 @@ def test_each_prompt_forwarded_once_matches_each_prompt_forwarded_with_its_answe
     assert grads_once.keys() == grads_twice.keys()
     assert logp_gap < 1e-5
     assert grad_gap < 1e-5
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
