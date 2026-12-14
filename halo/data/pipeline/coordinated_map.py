@@ -1,6 +1,8 @@
 """Rank-coordinated dataset map, filter, whole-dataset transform and pack: the load rank runs each operation to a
 deterministic cache file and the others load it back. Set ``HF_DATASETS_CACHE`` to a directory all ranks share."""
 
+import bisect
+import collections
 import contextlib
 import copy
 import dataclasses
@@ -12,6 +14,7 @@ import shutil
 import types
 import uuid
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import datasets
@@ -44,7 +47,7 @@ from halo.hardware import available_cpu_count
 from halo.runtime.collectives import broadcast_from_rank0
 from halo.runtime.consensus import store_join_recorded_failure
 from halo.runtime.filesystem import fs_aware_makedirs, is_fs_load_rank
-from halo.runtime.ranks import get_global_rank, get_local_world_size, is_local_main_process
+from halo.runtime.ranks import get_global_rank, get_local_world_size, is_local_main_process, launcher_global_world_size
 
 logger = logging.getLogger(__name__)
 
@@ -527,6 +530,92 @@ def _pack_batches(batch_starts: pa.Table, rows: Dataset, seq_length: int, strate
     return pa.concat_tables([packer(rows[start : start + _PACK_BATCH_ROWS], seq_length) for start in starts])
 
 
+def _bfd_bins(lengths: np.ndarray, seq_length: int) -> tuple[list[int], list[int]]:
+    """TRL's best-fit-decreasing bins of one batch's (non-empty, truncated) ``lengths``, as ``(order, sizes)``: the
+    rows in bin order and each bin's row count. A sorted list of the open spaces stands in for TRL's segment tree: both
+    give the smallest open space that fits, and its bins first in, first out."""
+    spaces, space_to_bins, bins = [seq_length], {}, []
+    for index in np.argsort(-lengths, kind="stable").tolist():
+        length = int(lengths[index])
+        space = spaces[bisect.bisect_left(spaces, length)]
+        if space < seq_length:
+            bin_ = space_to_bins[space].popleft()
+            if not space_to_bins[space]:
+                spaces.remove(space)
+        else:
+            bin_ = [[], 0]
+            bins.append(bin_)
+        bin_[0].append(index)
+        bin_[1] += length
+        space -= length
+        waiting = space_to_bins.setdefault(space, collections.deque())
+        if space > 0 and not waiting:
+            bisect.insort(spaces, space)
+        waiting.append(bin_)
+    return [index for rows, _ in bins for index in rows], [len(rows) for rows, _ in bins]
+
+
+def _copy_rows(values: np.ndarray, starts: list[int], sizes: list[int], out: np.ndarray, threads: int) -> None:
+    """``values[start : start + size]`` for each row, end to end into ``out``, in blocks of rows on ``threads``
+    threads (numpy's concatenate releases the GIL)."""
+    ends = np.cumsum(sizes).tolist()
+
+    def copy_block(first: int) -> None:
+        last = min(first + _PACK_BATCH_ROWS, len(sizes))
+        begin = ends[first - 1] if first else 0
+        np.concatenate(
+            [values[start : start + size] for start, size in zip(starts[first:last], sizes[first:last], strict=True)],
+            out=out[begin : ends[last - 1]],
+        )
+
+    with ThreadPoolExecutor(threads) as pool:
+        list(pool.map(copy_block, range(0, len(sizes), _PACK_BATCH_ROWS)))
+
+
+def resolve_bfd_layout(lengths: np.ndarray, seq_length: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """The layout ``_pack_batches`` under ``bfd`` gives rows of ``lengths`` in batches of ``_PACK_BATCH_ROWS``:
+    ``(order, documents, bounds, offsets)``, the rows in packed order, each one's kept (truncated) length, each packed
+    row's first document and each packed row's first value. Empty rows are left out, as TRL drops them."""
+    order, sizes = [], []
+    for start in range(0, len(lengths), _PACK_BATCH_ROWS):
+        kept = np.flatnonzero(lengths[start : start + _PACK_BATCH_ROWS] > 0)
+        batch_order, batch_sizes = _bfd_bins(np.minimum(lengths[start + kept], seq_length), seq_length)
+        order.append(start + kept[batch_order])
+        sizes.extend(batch_sizes)
+    order = np.concatenate(order)
+    documents = np.minimum(lengths[order], seq_length).astype(np.int32)
+    bounds = np.zeros(len(sizes) + 1, dtype=np.int64)
+    np.cumsum(sizes, out=bounds[1:])
+    offsets = np.zeros(len(sizes) + 1, dtype=np.int64)
+    np.cumsum(np.add.reduceat(documents.astype(np.int64), bounds[:-1]), out=offsets[1:])
+    return order, documents, bounds, offsets
+
+
+def build_packed_table(columns: dict[str, pa.Array], documents: np.ndarray, bounds: np.ndarray) -> pa.Table:
+    """The packed table of ``columns`` (each a list column already in packed rows) and their ``seq_lengths``."""
+    document_lengths = pa.ListArray.from_arrays(bounds.astype(np.int32), pa.array(documents))
+    return pa.Table.from_arrays([*columns.values(), document_lengths], names=[*columns, "seq_lengths"])
+
+
+def _pack_bfd_rows(table: pa.Table, seq_length: int, threads: int) -> pa.Table:
+    """``_pack_batches`` under ``bfd`` over every batch of ``table``, with the bins found from the lengths alone and
+    each row's first ``seq_length`` values copied once into place: the same rows, in the same order."""
+    lengths = pc.list_value_length(table.column(0)).to_numpy(zero_copy_only=False)
+    order, documents, bounds, offsets = resolve_bfd_layout(lengths, seq_length)
+    columns = {}
+    for name, column in zip(table.column_names, table.columns, strict=True):
+        rows = column.combine_chunks()
+        starts = rows.offsets.to_numpy()[order]
+        values = rows.values.to_numpy(zero_copy_only=False)
+        packed = np.empty(int(offsets[-1]), dtype=values.dtype)
+        _copy_rows(values, starts.tolist(), documents.tolist(), packed, threads)
+        offset_type = rows.offsets.type.to_pandas_dtype()
+        columns[name] = type(rows).from_arrays(
+            pa.array(offsets.astype(offset_type)), pa.array(packed, type=rows.type.value_type)
+        )
+    return build_packed_table(columns, documents, bounds)
+
+
 def coordinated_pack(
     dataset: Dataset,
     seq_length: int,
@@ -560,9 +649,25 @@ def coordinated_pack(
             pack, batched=True, batch_size=1, remove_columns=["batch_start"], desc=operation_name, **operation_kwargs
         )
 
-    packed = coordinated_dataset_operation(
-        pack_rows, dataset=dataset, operation_name=operation_name, num_proc=num_proc, cache_file_name=cache_file_name
-    )
+    if not dataset.cache_files and launcher_global_world_size() == 1:
+        # Rows held in memory pack in this process: each worker would otherwise receive a pickled copy of every row.
+        if not len(dataset):
+            raise ValueError(f"Cannot pack the {split} split: it has no rows.")
+        if strategy == "bfd":
+            table = _pack_bfd_rows(documents.with_format("arrow")[:], seq_length, num_proc or 1)
+        else:
+            table = _pack_batches(batch_starts.data.table, documents.with_format("arrow"), seq_length, strategy)
+        # A fingerprint of its own: datasets would otherwise hash every packed row to name the table.
+        packed = Dataset(table, fingerprint=hf_fingerprint.generate_random_fingerprint())
+    else:
+        packed = coordinated_dataset_operation(
+            pack_rows,
+            dataset=dataset,
+            operation_name=operation_name,
+            num_proc=num_proc,
+            cache_file_name=cache_file_name,
+        )
+
     # TRL's own restore: the input's format, its format columns joined by the ones the packer added.
     source_format = documents.format
     added = [name for name in packed.column_names if name not in documents.column_names]

@@ -3,9 +3,13 @@
 import hashlib
 import os
 import pickle
+import threading
 from collections.abc import Mapping
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 from datasets import Dataset, DatasetDict, concatenate_datasets, load_dataset, load_from_disk
+from datasets.fingerprint import generate_random_fingerprint
 
 from halo.data.pipeline.coordinated_map import datasets_cache_dir, run_load_rank_first
 from halo.data.pipeline.map_cache_key import stamp_cache_key
@@ -18,6 +22,7 @@ from halo.data.render_columns import (
     resolve_declared_render_columns,
 )
 from halo.data.sources.corpus import build_corpus, placeholder_test_split, resolve_dataset_ratios, subset_dataset_dict
+from halo.data.sources.parquet_pages import read_parquet_pages
 from halo.data.sources.paths import (
     DATA_FILE_BUILDERS,
     METADATA_FILE,
@@ -44,7 +49,7 @@ from halo.runtime.consensus import (
     store_join_recorded_failure,
 )
 from halo.runtime.filesystem import agree_input_probe_across_ranks, is_fs_load_rank, is_input_shared_filesystem
-from halo.runtime.ranks import get_node_rank, is_global_main_process
+from halo.runtime.ranks import get_node_rank, is_global_main_process, launcher_global_world_size
 
 # INFO: this module's lines are the run's only record of what data actually loaded.
 logger = info_logger(__name__)
@@ -56,6 +61,24 @@ _DEFAULT_DATA_SEED = 42
 
 # Separates the ``conversation`` fallback from a declared column, the only one worth failing on.
 _UNDECLARED = object()
+
+
+# Set once the native decode of a local Parquet file is under way, with every page's decompression begun. The tokenizer load that follows holds the GIL for a second in
+# one call, and a thread that has not reached its own native call by then cannot start it until the load ends.
+local_read_started = threading.Event()
+
+
+def _load_local_parquet(path: str) -> DatasetDict:
+    """A single local Parquet file read by pyarrow, one row group at a time and outside the GIL, and held in memory
+    (writing it to an Arrow file of the datasets cache and mapping that back costs a copy of every text)."""
+    parquet = pq.ParquetFile(path)
+    # The large string columns' pages are decoded side by side; ``local_read_started`` is set once every page has begun.
+    table = read_parquet_pages(path, os.cpu_count() or 1, local_read_started)
+    if table is None:
+        local_read_started.set()
+        table = pa.concat_tables([parquet.read_row_group(group) for group in range(parquet.num_row_groups)])
+    local_read_started.set()
+    return DatasetDict({"train": Dataset(table, fingerprint=generate_random_fingerprint())})
 
 
 def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
@@ -90,6 +113,8 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
         if is_global_main_process():
             logger.info(f"Loading dataset from local {'file' if builder else 'path'}: {key}")
         try:
+            if builder == "parquet" and os.path.isfile(key) and launcher_global_world_size() == 1:
+                return _load_local_parquet(key)
             if builder is not None:
                 return load_dataset(builder, data_files=key, keep_in_memory=False)
             return load_from_disk(key, keep_in_memory=False)
