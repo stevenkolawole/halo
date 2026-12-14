@@ -128,6 +128,7 @@ def _liger_rms_norm_class(original: type, *, offset: float, casting_mode: str) -
 def quack_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
     """``(offset + w) * x * rsqrt(mean(x²) + eps)`` in fp32, cast back to the activations' dtype (Liger's gemma mode),
     forward and backward in quack's fused kernels."""
+    assert quack_rmsnorm is not None  # _reject_missing_quack ran before this forward was bound
     shape = hidden_states.shape
     rows = hidden_states.reshape(-1, shape[-1])
     out = quack_rmsnorm(

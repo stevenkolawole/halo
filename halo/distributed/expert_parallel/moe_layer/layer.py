@@ -340,7 +340,7 @@ class EPMoELayerBase(
                 flat, experts, weights, owner=self
             )
 
-        if self.expert_seats is not None and self.training:
+        if self.expert_seats is not None and self.training and recv_counts is not None:
             self.expert_seats.record(recv_counts)
 
         with self._perf("ep.expert_compute"):

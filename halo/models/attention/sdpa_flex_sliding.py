@@ -721,7 +721,7 @@ def _tree_attention(
     q_len = query.shape[-2]
     scale = query.shape[-1] ** -0.5 if scaling is None else scaling
     flash = _flash_sliding_kernel(query, value, sliding_window)
-    if flash is not None:
+    if flash is not None and sliding_window is not None:
         return _flash_sliding_attention(flash, query, key, value, plan, part, sliding_window, scale)
     if sliding_window is None and _folded_tree_runs(query, key, value):
         masks = _tree_masks(plan, part, None, q_len)

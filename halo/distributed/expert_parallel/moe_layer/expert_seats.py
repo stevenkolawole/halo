@@ -83,6 +83,14 @@ class ExpertSeats:
         self.received = [a + b for a, b in zip(self.received or [0] * len(recv_counts), recv_counts, strict=True)]
 
 
+def _seats_of(layer: EPMoELayerBase) -> ExpertSeats:
+    """The seats :class:`ExpertPlacement` gave ``layer`` at construction."""
+    seats = layer.expert_seats
+    if seats is None:
+        raise RuntimeError(f"{type(layer).__name__} has no expert seats: ExpertPlacement seats every layer it holds.")
+    return seats
+
+
 class ExpertPlacement:
     """The seating of every MoE layer of a model on one EP group. Everything it moves, it moves between optimizer steps:
     a collective of another kind within a forward or backward would stall DeepEP's barrier."""
@@ -93,14 +101,14 @@ class ExpertPlacement:
         self.layers, self.optimizer = list(layers), optimizer
         for layer in self.layers:
             layer.expert_seats = ExpertSeats(layer.num_experts, layer.expert_named_params()[0][1].device)
-        self._plan = [layer.expert_seats.home for layer in self.layers]
+        self._plan = [_seats_of(layer).home for layer in self.layers]
         self._steps = 0
 
     def before_step(self) -> None:
         """Give a moved layer's unused experts the zero gradient they have beside a used one. Without it a rank whose
         seats all stayed empty would skip the step, and its experts would come home with another step count."""
         for layer, seating in zip(self.layers, self._plan, strict=True):
-            if seating != layer.expert_seats.home:
+            if seating != _seats_of(layer).home:
                 for _, param in layer.expert_named_params():
                     if param.grad is None:
                         param.grad = torch.zeros_like(param)
@@ -114,18 +122,18 @@ class ExpertPlacement:
 
     def go_home(self) -> None:
         """COLLECTIVE. Every expert back on the rank a checkpoint expects it on, until the next optimizer step."""
-        self._seat([layer.expert_seats.home for layer in self.layers])
+        self._seat([_seats_of(layer).home for layer in self.layers])
 
     def _replan(self) -> None:
         mine = torch.zeros(len(self.layers), self.layers[0].num_experts + 1, dtype=torch.int64)
         for row, layer in zip(mine, self.layers, strict=True):
-            seats, first = layer.expert_seats, self.rank * layer.experts_per_rank
+            seats, first = _seats_of(layer), self.rank * layer.experts_per_rank
             if seats.received is not None:
                 row[seats.seating[first : first + layer.experts_per_rank]] = torch.tensor(seats.received)
                 seats.received = None
             # Rows can change ranks only where these agree: the optimizer keeps one count for all of a rank's experts.
             row[-1] = int(self.optimizer.state.get(layer.expert_named_params()[0][1], {}).get("step", 0))
-        mine = mine.to(self.layers[0].expert_seats.device)
+        mine = mine.to(_seats_of(self.layers[0]).device)
         every = [torch.empty_like(mine) for _ in range(self.ranks)]
         dist.all_gather(every, mine, group=self.group)
         every = torch.stack(every).cpu()
@@ -144,14 +152,14 @@ class ExpertPlacement:
     @torch.no_grad()
     def _seat(self, plan: Sequence[Sequence[int]]) -> None:
         for layer, seating in zip(self.layers, plan, strict=True):
-            if layer.expert_seats.seating == seating:
+            if _seats_of(layer).seating == seating:
                 continue
             for _, param in layer.expert_named_params():
                 state = self.optimizer.state.get(param, {})
                 per_row = [value for value in state.values() if torch.is_tensor(value) and value.shape == param.shape]
                 for tensor in [param, *per_row]:
-                    self._move_rows(tensor, layer.expert_seats.seating, seating)
-            layer.expert_seats.assign(seating)
+                    self._move_rows(tensor, _seats_of(layer).seating, seating)
+            _seats_of(layer).assign(seating)
 
     def _move_rows(self, tensor: torch.Tensor, now: Sequence[int], then: Sequence[int]) -> None:
         """Rearrange the group's rows of ``tensor`` from seating ``now`` to ``then``, in place."""
