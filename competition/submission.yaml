@@ -31,7 +31,7 @@ track: "opt-hf"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Qwen3.5-0.8B SMPO on one H200: graphed rows, fused conv and norms; 7.13x"
+title: "Qwen3.5-0.8B SMPO on one H200: graphed rows, fused conv and norms; 6.99x"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
 description: "Qwen3.5's SMPO step is on by default with: quack's RMSNorm, DaoAILab's causal conv (causal_conv1d) in place of the PyTorch conv, GatedDeltaNet input gradients summed inside the projection products, and SMPO rows of up to 12,288 tokens built in the dataloader workers and replayed from CUDA graphs. Host time is cut by skipping the train() walk when every module already trains and by unwrapping the model once per wrapper. quack's fused log-probs and the multi-tensor AdamW launch run on Hopper and Blackwell, the RTX PRO 6000 (sm_120) included. The changes sit in halo/model_loading, halo/kernels, halo/optimizers and halo/trainers."
@@ -70,11 +70,11 @@ run:
 result:
   metric: "tokens per second per GPU, recorded by the kit's recording.py under our own launcher"
   unit: "tokens/s/GPU"
-  baseline: 6683.4
-  value: 47642.9
-  repeats: 2
+  baseline: 6837.1
+  value: 47810.4
+  repeats: 3
   seed: 42
-  conditions: "Reference row none (no kit row for Qwen3.5-0.8B SMPO; a row config of our own): its config and data, base d18283633f241412d888c2d9a3c3858698be38bd against bc62b8e9, 2 launches a side, medians of the launches. Median step 0.5219 s on the base against 0.0732 s, 7.129 times. Measured 12 December 2026 with our own launcher around scripts/benchmarks/reference/recording.py, not compare.py run, so no compare.py result block exists for this tree. Signals logps/chosen and logps/rejected inside the kit's margin. 2 launches a side, under the 3 the rules ask for."
+  conditions: "Reference row none (no kit row for Qwen3.5-0.8B SMPO; a row config of our own): its config and data, base d18283633f241412d888c2d9a3c3858698be38bd against d150f4c1, 3 launches a side in alternating order on one H200 (uk-p5), 100 steps each, medians of the launches, 14 December 2026 06:38 to 06:46 UTC, our kit3_job.py around scripts/benchmarks/reference/recording.py (not compare.py run). Base 6,601.0, 6,848.8 and 6,837.1 tokens/s (median step 0.5101 s); ours 47,851.1, 47,810.4 and 47,494.0 (0.0729 s): 6.99 times (lowest over highest 6.93, highest over lowest 7.25). Signals logps/chosen and logps/rejected inside the kit's margin; no loss gap. On one RTX PRO 6000 (sm_120) the same tree measured 4.60 times (30,478 against 6,620 tokens/s, 3 launches a side, the same job)."
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
@@ -169,7 +169,7 @@ agents:
   - {name: "Claude Code", model: "claude-haiku-5-5"}
   - {name: "Codex CLI", model: "gpt-6.2-sol"}
 notes: "No reference row covers Qwen3.5-0.8B SMPO, so this is a benchmark of our own (README, Dec 1 12:29). run.command builds the 400 pairs once with the kit's builder (scripts/benchmarks/reference/data.py: the pinned Tulu-3 file and pair rules of the gpt-oss-20b-smpo-ep8 row, tokenized by Qwen/Qwen3.5-0.8B at revision 2fc06364715b967f1860aea9cf38778875588b17; seq 4096 sha256 e50eed400207171d8cca7f1209aae28080dc1417abee30ccc45b890196cfcf03) and runs one launch under the kit's recording.py, which writes /tmp/qwen35_smpo/recording.json. The base commit has no competition/qwen35_smpo, so measure it from this checkout: bash competition/qwen35_smpo/run.sh <checkout of base_commit>. The same config and rows then train in the given checkout. Both sides log the same batch digests."           # free form: anything else the judges should know
-limitations: "One H200 and one model size only. The row config used for the timing is not in the tree yet. 2 launches a side."
+limitations: "One model size only, measured on one H200 and on one RTX PRO 6000; untested on B200 and B300. The row config used for the timing is not in the tree yet."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
