@@ -64,11 +64,10 @@ class KernelKey(NamedTuple):
     deterministic: bool  # read by the backward's key alone
     # Read by the backward's key alone: a backward that packs the query heads of each KV head keys on the KV head count
     # (FA4's preprocess), one that does not on 0; the preprocess on whether the LSE took a gradient; the kernel on
-    # whether the longest query row, and the longest key row, fit one 128-row tile.
+    # whether the longest row fits one 128-row tile.
     packed_kv_heads: int
     dlse: bool
     single_block: bool
-    single_key_block: bool
 
 
 # The stub packs a backward of this many query rows or more, a shape the warm-up's rows stay below; FA4's heuristic
@@ -120,7 +119,7 @@ class CompileCountingCute(types.ModuleType):
                 varlen=False,
                 deterministic=deterministic,
                 return_lse=return_lse,
-                max_rows=(q.shape[-3], k.shape[-3]),
+                max_rows=q.shape[-3],
             )
 
         def flash_attn_varlen_func(
@@ -151,7 +150,7 @@ class CompileCountingCute(types.ModuleType):
                 varlen=varlen,
                 deterministic=deterministic,
                 return_lse=return_lse,
-                max_rows=(max_seqlen_q, max_seqlen_k) if varlen else (q.shape[-3], k.shape[-3]),
+                max_rows=max_seqlen_q if varlen else q.shape[-3],
             )
 
         self.flash_attn_func = flash_attn_func
@@ -177,7 +176,6 @@ class CompileCountingCute(types.ModuleType):
             packed_kv_heads=0,
             dlse=False,
             single_block=False,
-            single_key_block=False,
         )
         self.calls.append(key)
         if varlen and softcap:
@@ -190,10 +188,8 @@ class CompileCountingCute(types.ModuleType):
         # A 128-row query tile holding whole groups, no sink, and not the head_dim-256 backward, which never packs.
         packable = key.head_ratio > 1 and 128 % key.head_ratio == 0 and not key.sink and key.qk_dim != 256
         # FA4 specializes on one block only for a host-int bound.
-        single_block, single_key_block = (not torch.is_tensor(rows) and rows <= 128 for rows in max_rows)
-        backward_key = key._replace(
-            backward=True, deterministic=deterministic, single_block=single_block, single_key_block=single_key_block
-        )
+        single_block = not torch.is_tensor(max_rows) and max_rows <= 128
+        backward_key = key._replace(backward=True, deterministic=deterministic, single_block=single_block)
         rows = q.shape[:-2].numel() if packable else 0
         record = partial(self._dispatch_backward, backward_key, rows, k.shape[-2])
         out, lse = _RecordedBackward.apply(q, k, v, lse, record)

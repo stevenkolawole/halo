@@ -11,25 +11,14 @@ import numpy as np
 import torch
 from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.integrations.flash_attention import get_target_dtype
-from transformers.models.cohere2 import modeling_cohere2
-from transformers.models.cohere2_moe import modeling_cohere2_moe
-from transformers.models.glm4_moe_lite import modeling_glm4_moe_lite
 from transformers.models.glm5_next import modeling_glm5_next
 from transformers.models.gpt_oss import modeling_gpt_oss
-from transformers.models.laguna import modeling_laguna
-from transformers.models.llama import modeling_llama
-from transformers.models.mistral import modeling_mistral
-from transformers.models.mixtral import modeling_mixtral
-from transformers.models.muse_glimmer import modeling_muse_glimmer
-from transformers.models.muse_spark import modeling_muse_spark
-from transformers.models.olmo3 import modeling_olmo3
-from transformers.models.qwen2 import modeling_qwen2
 from transformers.models.qwen3 import modeling_qwen3
 from transformers.models.qwen3_5 import modeling_qwen3_5
 from transformers.models.qwen3_5_moe import modeling_qwen3_5_moe
 from transformers.models.qwen3_moe import modeling_qwen3_moe
 
-from halo.models.attention.backend_setup import WARMUP_MIN_SEQ_LEN, warm_fa4_kernels
+from halo.models.attention.backend_setup import WARMUP_MIN_SEQ_LEN
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
 from halo.models.attention.layout import resolve_head_dim, resolve_num_key_value_heads
 from halo.models.attention.packed_position_ids import FlashInterfaceViewBase
@@ -109,21 +98,10 @@ _KIMI_DELTA_ATTENTION = _StatefulMixer(
 
 # Verified against every example run alone; the CPU tree-attention oracle and the sparse-attention test sweep it.
 TREE_FAMILIES = {
-    "cohere2": TreeFamily(modeling_cohere2),
-    "cohere2_moe": TreeFamily(modeling_cohere2_moe),
-    "glm4_moe_lite": TreeFamily(modeling_glm4_moe_lite),
     "glm5_next_text": TreeFamily(
         modeling_glm5_next, _KIMI_DELTA_ATTENTION, sparse=modeling_glm5_next.Glm5NextTextAttention
     ),
     "gpt_oss": TreeFamily(modeling_gpt_oss),
-    "laguna": TreeFamily(modeling_laguna),
-    "llama": TreeFamily(modeling_llama),
-    "mistral": TreeFamily(modeling_mistral),
-    "mixtral": TreeFamily(modeling_mixtral),
-    "muse_glimmer_text": TreeFamily(modeling_muse_glimmer),
-    "muse_spark_text": TreeFamily(modeling_muse_spark),
-    "olmo3": TreeFamily(modeling_olmo3),
-    "qwen2": TreeFamily(modeling_qwen2),
     "qwen3": TreeFamily(modeling_qwen3),
     "qwen3_moe": TreeFamily(modeling_qwen3_moe),
     "qwen3_5_text": TreeFamily(modeling_qwen3_5, _GATED_DELTA_NET),
@@ -548,11 +526,8 @@ def warm_tree_kernels(model, *, dtype: torch.dtype, full_form: FullAttentionForm
     """Rank-local, best-effort. Left to the first batch that holds a branch, each compile stalls that rank alone, so
     the caller runs this on every rank behind one fence."""
     try:
-        if _require_tree_family(model.config).sparse is None:
-            if full_form == "split":
-                warm_split_form_kernels(model.config, dtype=dtype)
-            else:
-                warm_fa4_kernels(model, dtype=dtype, behind_prefix=True)
+        if full_form == "split" and _require_tree_family(model.config).sparse is None:
+            warm_split_form_kernels(model.config, dtype=dtype)
         warm_recurrent_mixer_kernels(model, dtype=dtype)
         if is_global_main_process():
             logger.info(f"Tree attention kernel warmup done (full layers: {full_form}, dtype={dtype})")

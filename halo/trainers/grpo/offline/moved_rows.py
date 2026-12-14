@@ -6,14 +6,23 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 from halo.runtime.collectives import all_gather_cat
-from halo.trainers.preference.moved_pairs import plan_pairs
 
 _PROMPT_PREFIX = "prompt_"
+# A plan that takes a smaller share off the slowest rank's tokens is not worth its collectives.
+MIN_SHARE_SAVED = 0.05
 
 
-def move_rows(batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-    """COLLECTIVE. :func:`moved_rows` without the lengths."""
-    return moved_rows(batch)[0]
+def plan_rows(costs: list[int], ranks: int) -> list[list[int]] | None:
+    """Per rank, the rows it trains, numbered across ranks in rank order: longest first, each to the least loaded rank.
+    ``None`` keeps every row at home: too little to save, or a short batch, whose missing rows cost 0."""
+    per_rank = len(costs) // ranks
+    load, plan = [0] * ranks, [[] for _ in range(ranks)]
+    for row in sorted(range(len(costs)), key=lambda row: -costs[row]):
+        rank = min(range(ranks), key=load.__getitem__)
+        load[rank] += costs[row]
+        plan[rank].append(row)
+    slowest = max(sum(costs[start : start + per_rank]) for start in range(0, len(costs), per_rank))
+    return None if 0 in costs or max(load) > (1 - MIN_SHARE_SAVED) * slowest else plan
 
 
 def moved_rows(batch: dict[str, torch.Tensor]) -> tuple[dict[str, torch.Tensor], list[tuple[int, int]]]:
@@ -23,7 +32,7 @@ def moved_rows(batch: dict[str, torch.Tensor]) -> tuple[dict[str, torch.Tensor],
     ranks = dist.get_world_size()
     masks = batch["prompt_attention_mask"], batch["completion_attention_mask"]
     lengths = all_gather_cat(torch.stack([mask.sum(dim=1) for mask in masks], dim=1), 0, None, ranks).tolist()
-    plan = plan_pairs([prompt + completion for prompt, completion in lengths], ranks)
+    plan = plan_rows([prompt + completion for prompt, completion in lengths], ranks)
     if plan is None:
         own = masks[0].size(0)
         start = dist.get_rank() * own

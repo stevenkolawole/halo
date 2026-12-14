@@ -26,15 +26,10 @@ from halo.models.attention.tree import (
     resolve_tree_plan_options,
 )
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY, build_node_table, build_tree_attention_plan
-from halo.models.introspection.config_access import text_config
 from tests.common.tiny_models import (
-    TINY_DENSE_ATTENTION_FAMILIES,
     TINY_DENSE_FAMILY,
     TINY_MOE_FAMILIES,
-    TINY_MUSE_GLIMMER_FAMILY,
     TINY_QWEN35_DENSE_FAMILY,
-    TINY_SLIDING_DENSE_FAMILIES,
-    TINY_UNWRAPPED_MOE_FAMILY,
     tiny_family_model,
 )
 from tests.common.trees import (
@@ -52,17 +47,6 @@ VOCAB = 1024
 # GPT-OSS gets a window that crosses node boundaries; the Qwen3.5 pair one period of its layer pattern (three
 # GatedDeltaNet layers, one attention layer).
 FAMILIES = {
-    "cohere2": (TINY_SLIDING_DENSE_FAMILIES["cohere2"], {"sliding_window": WINDOW, "vocab_size": VOCAB}),
-    "cohere2_moe": (TINY_MOE_FAMILIES["cohere2_moe"], {"sliding_window": WINDOW}),
-    "glm4_moe_lite": (TINY_MOE_FAMILIES["glm4_moe_lite"], {}),
-    "laguna": (TINY_MOE_FAMILIES["laguna"], {"sliding_window": WINDOW}),
-    "llama": (TINY_DENSE_ATTENTION_FAMILIES["llama"], {}),
-    "mistral": (TINY_DENSE_ATTENTION_FAMILIES["mistral"], {"sliding_window": WINDOW}),
-    "mixtral": (TINY_UNWRAPPED_MOE_FAMILY, {"sliding_window": WINDOW}),
-    "muse_glimmer_text": (TINY_MUSE_GLIMMER_FAMILY, {"sliding_window": WINDOW}),
-    "muse_spark_text": (TINY_MOE_FAMILIES["muse_spark"], {"sliding_window": WINDOW}),
-    "olmo3": (TINY_SLIDING_DENSE_FAMILIES["olmo3"], {"sliding_window": WINDOW, "vocab_size": VOCAB}),
-    "qwen2": (TINY_DENSE_ATTENTION_FAMILIES["qwen2"], {}),
     "gpt_oss": (TINY_MOE_FAMILIES["gpt_oss"], {"sliding_window": WINDOW, "num_hidden_layers": 4}),
     "qwen3": (TINY_DENSE_FAMILY, {"num_hidden_layers": 3}),
     "qwen3_moe": (TINY_MOE_FAMILIES["qwen3_moe"], {"num_hidden_layers": 3}),
@@ -122,26 +106,19 @@ def model(request):
     torch.manual_seed(0)
     family, overrides = FAMILIES[request.param]
     model = tiny_family_model(family, overrides=overrides).eval()
-    assert text_config(model.config).model_type == request.param
+    assert model.config.model_type == request.param
     randomize_sinks(model)
     return model
 
 
 def _window(model) -> int | None:
-    return getattr(text_config(model.config), "sliding_window", None)
-
-
-def _windows_every_layer(model) -> bool:
-    """Mistral and Mixtral read one window off the config, for all their layers."""
-    return _window(model) is not None and getattr(text_config(model.config), "layer_types", None) is None
+    return getattr(model.config, "sliding_window", None)
 
 
 def _oracle_masks(model, columns) -> dict[str, torch.Tensor] | torch.Tensor:
     full, sliding = tree_attention_masks(columns[POSITION_COLUMN], columns[DEPTH_COLUMN], _window(model))
     if sliding is None:
         return additive_mask(full)
-    if _windows_every_layer(model):
-        return additive_mask(sliding)
     return {"full_attention": additive_mask(full), "sliding_attention": additive_mask(sliding)}
 
 
@@ -172,7 +149,7 @@ def _install_reference_flash_kernel(monkeypatch, calls: list[dict]) -> None:
 
 
 def _install(model, monkeypatch, form: str) -> TreeFamily:
-    family = TREE_FAMILIES[text_config(model.config).model_type]
+    family = TREE_FAMILIES[model.config.model_type]
     replaced = ["ALL_ATTENTION_FUNCTIONS"]
     if family.stateful is not None:
         replaced += [family.stateful.conv, family.stateful.recurrence]
@@ -237,12 +214,10 @@ def test_the_dense_tree_masks_reproduce_every_example_alone(model, tree, alone, 
         return
     full, _ = tree_attention_masks(columns[POSITION_COLUMN], columns[DEPTH_COLUMN], WINDOW)
     order = torch.arange(len(full))
-    windowed = additive_mask(full & (order[:, None] - order[None, :] < WINDOW))
-    row_window = (
-        windowed
-        if _windows_every_layer(model)
-        else {"full_attention": additive_mask(full), "sliding_attention": windowed}
-    )
+    row_window = {
+        "full_attention": additive_mask(full),
+        "sliding_attention": additive_mask(full & (order[:, None] - order[None, :] < WINDOW)),
+    }
     assert (_tree_forward(model, columns, attention_mask=row_window) - tree_logits).abs().max() > 1e-2
 
 
@@ -267,8 +242,7 @@ def test_the_kernel_plans_reproduce_every_example_alone_through_the_flash_path(m
     assert all(call["keys"] <= tokens + (WINDOW - 1) * nodes for call in sliding)
     assert all(isinstance(length, int) for call in calls for length in call["max_seqlen"])
     full = [call for call in calls if call["window"][0] is None]
-    assert bool(full) != _windows_every_layer(model)
-    if form == "split" and full:
+    if form == "split":
         # Per layer: the stock packed call (with the family's sink), then the sink-less rectangular ancestor pass.
         assert [(call["causal"], call["sink"], call["queries"]) for call in full[:2]] == [
             (True, has_sinks, tokens),
@@ -296,9 +270,8 @@ def test_a_gather_over_the_call_budget_gives_the_one_call_logits_and_gradients(m
 
     one_logits, one_grads = run()
     one_calls = len(calls)
-    part = "sliding" if _windows_every_layer(model) else "full"
     budget = max(call["keys"] for call in calls) // 3
-    longest_node = int(_plan(model, columns, "gather")[TREE_ATTENTION_KEY][part]["max_seqlen_k"])
+    longest_node = int(_plan(model, columns, "gather")[TREE_ATTENTION_KEY]["full"]["max_seqlen_k"])
     assert longest_node <= budget, "the tree must leave room for whole nodes under the budget"
     for module in (tree_plan, tree_attention):
         monkeypatch.setattr(module, "GATHER_KEYS_PER_CALL", budget)
