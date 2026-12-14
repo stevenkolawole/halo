@@ -11,6 +11,7 @@ from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor, Shard
 
+from halo.models.mtp.head import find_mtp_head
 from halo.runtime.dtensor import to_local
 
 
@@ -153,9 +154,13 @@ def keep_embedding_rows_on_their_owners(
 
 def output_layer_for_its_own_group(model: nn.Module, savings: TransferSavings) -> nn.Module | None:
     """The output layer to shard apart from the root, or ``None`` with the saving off, where the model has no output
-    layer of its own, where it shares a parameter with the input embedding, or where it is not a plain ``nn.Linear`` (an
-    adapted head stays in the root group)."""
+    layer of its own, where it shares a parameter with the input embedding, where it is not a plain ``nn.Linear`` (an adapted
+    head stays in the root group), or where the model carries an MTP head."""
     if not savings.early_output_layer:
+        return None
+    # An MTP head's scope-detached term reads the weight outside the layer's call, in the backbone's forward and in a
+    # checkpointed recompute during backward; only the root group holds it gathered across both.
+    if find_mtp_head(model) is not None:
         return None
     head = _embeddings(model, "get_output_embeddings")
     embedding = _embeddings(model, "get_input_embeddings")
