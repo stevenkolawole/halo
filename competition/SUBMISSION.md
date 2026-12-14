@@ -15,7 +15,7 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-SMPO's preference pairs are forwarded as one row per batch without padding, through FlashAttention 2's varlen kernel, on Nemotron-H, which Halo kept padded. Its Mamba layers keep documents apart through seq_idx: causal_conv1d reads the markers, and the chunked SSD scan runs the whole row at its own shapes with the state masked at each document boundary (inside a chunk, into a chunk's state and between chunks), so it reads no host copy of the layout. The router's bias update counts trained tokens only. The changes sit in halo/trainers/preference (the row layout and the refusal rules), halo/models/families/nemotron_h.py (the masked scan) and halo/models/segment_markers.py; every change is on by default and the row config is unchanged.
+SMPO's preference pairs are forwarded as one row per batch without padding, through FlashAttention 2's varlen kernel, on Nemotron-H, which Halo kept padded. Its Mamba layers keep documents apart through seq_idx: causal_conv1d reads the markers, and on CUDA the chunked SSD scan runs through mamba_ssm's Triton kernels with seq_idx, vendored under halo/kernels/mamba_ssd (Apache-2.0) with only the code the scan runs; on CPU the torch scan runs the whole row at its own shapes with the state masked at each document boundary. The router's bias update counts trained tokens only. The changes sit in halo/trainers/preference (the row layout and the refusal rules), halo/models/families/nemotron_h.py (the scan), halo/kernels/mamba_ssd and halo/models/segment_markers.py; every change is on by default and the row config is unchanged.
 
 ## Result
 
@@ -34,11 +34,12 @@ python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-sm
 ## What it builds on
 
 - Droptops/halo opt-nemotron, first packing commit 99f1ac37 (6 December 2026): default packing and answer-only log-probs in a preference trainer, an earlier public instance of the idea; no code read or copied
-- Mamba-2's SSD chunked scan (Dao and Gu, arXiv 2405.21060) and mamba_ssm's seq_idx argument: documents kept apart inside one packed row, the same idea; the masked scan extends Halo's torch port of the chunked scan, no code copied
+- Mamba-2's SSD chunked scan (Dao and Gu, arXiv 2405.21060) and mamba_ssm's seq_idx argument: documents kept apart inside one packed row, the same idea; the masked scan extends Halo's torch port of the chunked scan, no code copied for the CPU path
+- state-spaces/mamba (mamba_ssm), commit e9594ce1c732d97440f0332fdc43170a2294dbfa, Apache-2.0, Tri Dao and Albert Gu: the Triton SSD chunked-scan kernels (ssd_bmm, ssd_chunk_state, ssd_state_passing, ssd_chunk_scan, ssd_combined), vendored in halo/kernels/mamba_ssd with their LICENSE; imports renamed and code the scan never runs removed
 
 ## Limits
 
-Measured at the row's one point only (seq 4k, batch 4). Each pair's prompt is still forwarded twice (no Mamba state fork). Not timed on B200 or B300.
+Measured at the row's one point only (seq 4k, batch 4). Each pair's prompt is still forwarded twice (no Mamba state fork). Not timed on B200 or B300. The vendored Triton kernels add about 2,500 lines of code.
 
 ## Acknowledgment
 
