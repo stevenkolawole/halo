@@ -133,6 +133,50 @@ def _behind_tail(
     )
 
 
+def prefix_tree_tokens(tree: NodeTable) -> tuple[torch.Tensor, NodeTable]:
+    """The token indices a tree row of ``tree``'s runs forwards, its nodes laid end to end, and its node table with
+    offsets in that row."""
+    tokens = torch.from_numpy(_expand(list(zip(tree.starts.tolist(), tree.lengths.tolist(), strict=True))))
+    starts = np.concatenate([[0], np.cumsum(tree.lengths)[:-1]]).astype(np.int64)
+    return tokens, NodeTable(starts, tree.lengths, tree.parents)
+
+
+def build_prompt_resume_plan(
+    lengths: list[int],
+    keys: list[tuple[int, int] | None],
+    conv_inputs: list[tuple[int, int] | None],
+    *,
+    recorded_keys: int,
+    recorded_conv_inputs: int,
+    sliding_window: int | None,
+    conv_kernel: int | None,
+) -> dict:
+    """The plan of a row of continuations ``lengths`` long, each running after a prompt another forward recorded.
+    Continuation ``i`` reads the run ``keys[i]`` of the ``recorded_keys`` recorded keys, which its layers place before
+    the row's own, and the run ``conv_inputs[i]`` of the ``recorded_conv_inputs`` recorded conv inputs; ``None`` reads
+    no prompt. ``cu_seqlens_host`` bounds the continuations for the delta rule, which starts each from its prompt's
+    state."""
+    starts = np.concatenate([[0], np.cumsum(lengths)[:-1]]).astype(np.int64).tolist()
+    bounds = (0, *np.cumsum(lengths).tolist())
+
+    def behind(recorded: list[tuple[int, int] | None], count: int, budget: int | None) -> dict:
+        runs = [(count + start, length) for start, length in zip(starts, lengths, strict=True)]
+        return _behind_tail([[] if run is None else [run] for run in recorded], runs, budget)
+
+    plan: dict = {
+        "cu_seqlens_q": torch.tensor(bounds, dtype=torch.int32),
+        "max_seqlen_q": max(lengths),
+        "full": behind(keys, recorded_keys, None),
+        "cu_seqlens_host": bounds,
+    }
+    if sliding_window is not None:
+        plan["sliding"] = behind(keys, recorded_keys, sliding_window - 1)
+    if conv_kernel is not None:
+        runs = [(recorded_conv_inputs + start, length) for start, length in zip(starts, lengths, strict=True)]
+        plan["conv"] = _conv_part([[] if run is None else [run] for run in conv_inputs], runs, conv_kernel)
+    return plan
+
+
 def _conv_part(ancestors: list[list[tuple[int, int]]], runs: list[tuple[int, int]], conv_kernel: int) -> dict:
     """Each node's last ``conv_kernel - 1`` path tokens and its own, one conv document each, and where its own sit."""
     behind = _behind_tail(ancestors, runs, conv_kernel - 1)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""KTO's prompt fork (``HALO_KTO_PROMPT_FORK``): the reference runs answer row j and KL row j from one copy of prompt j,
+"""KTO's prompt fork (the trainer's ``prompt_fork``): the reference runs answer row j and KL row j from one copy of prompt j,
 and the policy's KL rows resume from the prompt states its answer forward records. Loss, metrics, both models' KL
 log-probs and every gradient equal the unforked step's, a KL row resumed from the wrong prompt or from a stale record
 is caught, and the fork refuses what it cannot serve."""
@@ -14,8 +14,6 @@ from transformers.models.qwen3_5 import modeling_qwen3_5
 from halo.models import segment_markers
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
 from halo.trainers.preference import flat_kto, trl_preference
-from halo.trainers.preference.kto_prompt_fork import PROMPT_FORK_ENV
-from halo.trainers.preference.policy_graphs import POLICY_GRAPHS_ENV
 from tests.cpu.trainers.test_kto_row_layouts import FA2, _batch, _step, _trainer
 
 # Float64 end to end with the scan in float64 too; the CPU attention stand-in runs in float32, which is what is left. A
@@ -55,8 +53,7 @@ def segment_aware_cpu_kernels(monkeypatch):
 
 
 def _fork_trainer(tmp_path, monkeypatch, mode="both", *, batch=4, dtype=torch.float64, family="qwen3_5", **args):
-    monkeypatch.setenv(PROMPT_FORK_ENV, mode)
-    trainer = _trainer(tmp_path, family, FA2, per_device_train_batch_size=batch, **args)
+    trainer = _trainer(tmp_path, family, FA2, per_device_train_batch_size=batch, prompt_fork=mode, **args)
     assert trainer._prompt_fork == mode
     for model in (trainer.model, trainer.ref_model):
         model.to(dtype)
@@ -222,8 +219,7 @@ def test_a_kl_row_resumed_from_a_stale_record_is_caught(tmp_path, monkeypatch):
 
 
 def test_padded_policy_rows_record_and_resume(tmp_path, monkeypatch):
-    monkeypatch.setenv(POLICY_GRAPHS_ENV, "padded")
-    trainer = _fork_trainer(tmp_path, monkeypatch)
+    trainer = _fork_trainer(tmp_path, monkeypatch, policy_graphs="padded")
     batch = _batch(trainer, range(4))
     forked, forked_kl, _ = _scored_step(trainer, batch, monkeypatch)
     flat, flat_kl, _ = _unforked(trainer, batch, monkeypatch)
@@ -243,25 +239,17 @@ def test_the_policy_fork_refuses_captured_policy_graphs(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("mode", "args", "environment", "match"),
-    [
-        ("both", {"loss_type": "apo_zero_unpaired"}, {}, "no KL rows"),
-        ("both", {}, {flat_kto.HOST_LAYOUT_ENV: "0"}, "on the host"),
-        ("tree", {}, {}, "none of"),
-    ],
+    ("mode", "args", "match"),
+    [("both", {"loss_type": "apo_zero_unpaired"}, "no KL rows"), ("tree", {}, "none of")],
 )
-def test_the_fork_refuses_what_it_cannot_serve(tmp_path, monkeypatch, mode, args, environment, match):
-    for name, value in environment.items():
-        monkeypatch.setenv(name, value)
-    monkeypatch.setenv(PROMPT_FORK_ENV, mode)
+def test_the_fork_refuses_what_it_cannot_serve(tmp_path, mode, args, match):
     with pytest.raises(ValueError, match=match):
-        _trainer(tmp_path, "qwen3_5", FA2, **args)
+        _trainer(tmp_path, "qwen3_5", FA2, prompt_fork=mode, **args)
 
 
-def test_the_fork_is_off_unless_set(tmp_path, monkeypatch):
-    monkeypatch.delenv(PROMPT_FORK_ENV, raising=False)
+def test_the_fork_is_off_unless_set(tmp_path):
     assert _trainer(tmp_path, "qwen3_5", FA2)._prompt_fork == "off"
 
 
 if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v", "-s"]))
+    raise SystemExit(pytest.main([__file__, "-v"]))

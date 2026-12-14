@@ -9,9 +9,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from halo.trainers.preference import flat_kto, policy_graphs
-from halo.trainers.preference.policy_graphs import POLICY_GRAPHS_ENV, CapturedTrainingForwards
-from halo.trainers.preference.reference_graphs import REFERENCE_GRAPHS_ENV, resolve_row_bucket
+from halo.models.gradient_checkpointing_plan import plan_layers
+from halo.trainers.preference import kto_graphs
+from halo.trainers.preference.kto_graphs import KTOTrainingForwards
+from halo.trainers.preference.reference_graphs import resolve_row_bucket
 from tests.cpu.trainers.test_kto_reference_graphs import _SignatureRecorder
 from tests.cpu.trainers.test_kto_row_layouts import FA2, _batch, _install_segment_kernels, _step, _trainer
 
@@ -26,8 +27,7 @@ def segment_kernels(monkeypatch) -> None:
     [("qwen3_5", "sdpa", "kto"), ("qwen3_5_composite", "sdpa", "kto"), ("qwen3_5", FA2, "apo_zero_unpaired")],
 )
 def test_padded_policy_rows_train_the_unpadded_step(tmp_path, monkeypatch, family, attn, loss_type):
-    monkeypatch.setenv(POLICY_GRAPHS_ENV, "padded")
-    trainer = _trainer(tmp_path, family, attn, loss_type=loss_type)
+    trainer = _trainer(tmp_path, family, attn, loss_type=loss_type, policy_graphs="padded")
     assert trainer._policy_graph_mode == "padded"
     seen = []
     trainer.model.get_decoder().embed_tokens.register_forward_pre_hook(lambda _, args: seen.append(args[0].shape[1]))
@@ -62,8 +62,7 @@ def test_padded_policy_rows_train_the_unpadded_step(tmp_path, monkeypatch, famil
 
 
 def test_a_step_starting_with_foreign_gradients_is_refused(tmp_path, monkeypatch):
-    monkeypatch.setenv(POLICY_GRAPHS_ENV, "padded")
-    trainer = _trainer(tmp_path)
+    trainer = _trainer(tmp_path, policy_graphs="padded")
     batch = _batch(trainer, range(4))
     _step(trainer, batch)
     trainer.model.zero_grad(set_to_none=True)
@@ -75,24 +74,19 @@ def test_a_step_starting_with_foreign_gradients_is_refused(tmp_path, monkeypatch
 
 @pytest.mark.parametrize(("mode", "match"), [("captured", "need a GPU"), ("on", "none of")])
 def test_policy_graphs_refuse_a_run_they_cannot_serve(tmp_path, monkeypatch, mode, match):
-    monkeypatch.setenv(POLICY_GRAPHS_ENV, mode)
     with pytest.raises(ValueError, match=match):
-        _trainer(tmp_path)
+        _trainer(tmp_path, policy_graphs=mode)
 
 
-@pytest.mark.parametrize(("given", "mode"), [(None, "off"), ("0", "off"), ("padded", "padded")])
-def test_the_flag_is_off_unless_set(tmp_path, monkeypatch, given, mode):
-    if given is None:
-        monkeypatch.delenv(POLICY_GRAPHS_ENV, raising=False)
-    else:
-        monkeypatch.setenv(POLICY_GRAPHS_ENV, given)
-    trainer = _trainer(tmp_path)
+@pytest.mark.parametrize(("given", "mode"), [(None, "off"), ("off", "off"), ("padded", "padded")])
+def test_the_mode_is_off_unless_set(tmp_path, given, mode):
+    trainer = _trainer(tmp_path, **({} if given is None else {"policy_graphs": given}))
     assert trainer._policy_graph_mode == mode
     _step(trainer, _batch(trainer, range(4)))
     assert (trainer._gradient_buffers is None) == (mode == "off")
 
 
-class _TrainedRecorder(CapturedTrainingForwards):
+class _TrainedRecorder(KTOTrainingForwards):
     """Stands in for the captured pairs on CPU: records the warm-up's trained signatures and counts a step's hits."""
 
     hits = misses = 0
@@ -112,13 +106,11 @@ class _TrainedRecorder(CapturedTrainingForwards):
 
 @pytest.mark.parametrize("family", ["qwen3_5", "qwen3_5_composite"])
 def test_a_steps_policy_passes_select_warmed_signatures(tmp_path, monkeypatch, family):
-    monkeypatch.setenv(POLICY_GRAPHS_ENV, "padded")
-    monkeypatch.setenv(REFERENCE_GRAPHS_ENV, "0")
-    monkeypatch.setattr(policy_graphs, "CapturedForwards", _SignatureRecorder)
-    monkeypatch.setattr(policy_graphs, "CapturedTrainingForwards", _TrainedRecorder)
-    trainer = _trainer(tmp_path, family)
+    monkeypatch.setattr(kto_graphs, "CapturedForwards", _SignatureRecorder)
+    monkeypatch.setattr(kto_graphs, "KTOTrainingForwards", _TrainedRecorder)
+    trainer = _trainer(tmp_path, family, policy_graphs="padded", reference_graphs="off")
     trainer._policy_graph_mode = "captured"
-    for layer in flat_kto.plan_layers(trainer.model):
+    for layer in plan_layers(trainer.model):
         layer.gradient_checkpointing = False
     trainer.kept_layers_per_step = False
     batch = _batch(trainer, [0, 1])

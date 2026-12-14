@@ -102,6 +102,9 @@ _EXPECTED = {
         "images_field": "None",
         "kept_layers_per_step": "None",
         "label_field": "'label'",
+        "reference_graphs": "None",
+        "policy_graphs": "'off'",
+        "prompt_fork": "'off'",
     },
     "OfflineGRPOScriptArguments": {
         "freeze_vision_tower": "False",

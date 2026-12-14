@@ -5,6 +5,7 @@ CUDA-graph capture runs) reduces nothing and leaves the attached gradients in pl
 
 import json
 
+import pytest
 import torch
 import torch.distributed as dist
 
@@ -100,3 +101,7 @@ def test_kept_gathers_train_as_plain_fsdp2_bitwise(tmp_path):
     assert len({tuple(addresses) for addresses in kept["addresses"] if addresses}) == 1 and kept["addresses"][-1]
     # Without the in-place gather the kept copy goes stale from the second step.
     assert stale["losses"][0] == plain["losses"][0] and stale["losses"][1:] != plain["losses"][1:]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

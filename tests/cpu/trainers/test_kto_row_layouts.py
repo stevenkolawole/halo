@@ -85,6 +85,7 @@ def _trainer(path, family: str = "qwen3_5", attn: str = "sdpa", **args) -> Distr
     for model in (policy, reference):
         set_attn_implementation(model.config, attn)
     kept = args.pop("kept_layers_per_step", False)
+    modes = {name: args.pop(name) for name in ("reference_graphs", "policy_graphs", "prompt_fork") if name in args}
     stored = args.get("precompute_ref_log_probs", False)
     defaults = {
         "per_device_train_batch_size": BATCH,
@@ -104,6 +105,7 @@ def _trainer(path, family: str = "qwen3_5", attn: str = "sdpa", **args) -> Distr
         processing_class=_tokenizer(),
         parallelism_config=ParallelismConfig(),
         kept_layers_per_step=kept,
+        **modes,
     )
 
 
@@ -262,10 +264,10 @@ def test_kept_layers_are_on_by_default_where_they_can_run(tmp_path, checkpointin
 
 @pytest.mark.parametrize("family", ["qwen3_5", "qwen3"])
 def test_joined_rows_run_varlen_where_the_config_asks_for_sdpa(tmp_path, monkeypatch, family):
-    plain = _trainer(tmp_path / "sdpa", family, "sdpa")
+    plain = _trainer(tmp_path / "sdpa", family, "sdpa", reference_graphs="off")
     assert plain.model.config._attn_implementation == "sdpa"
     patched = flash_here(monkeypatch)
-    varlen = _trainer(tmp_path / "varlen", family, "sdpa")
+    varlen = _trainer(tmp_path / "varlen", family, "sdpa", reference_graphs="off")  # flash_here fakes a CUDA host
     assert varlen._flattens_rows and effective_attn_implementation(varlen.model.config) == FA2
     assert patched and set(patched) == {FA2}
     if (

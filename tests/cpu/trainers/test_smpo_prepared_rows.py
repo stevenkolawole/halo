@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""HALO_SMPO_WORKER_ROWS: the graphed row a dataloader worker builds for SMPO, carried through pinning-free collation in
+"""Worker rows: the graphed row a dataloader worker builds for SMPO, carried through pinning-free collation in
 worker processes, equals the row SMPO built on the step (masks read on the host, the pairs flattened, the tail padded
 to the bucket) tensor for tensor, with the varlen set one tensor again and the same replay signature."""
 
@@ -28,7 +28,7 @@ from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
 found = []
 config = tiny_family_model(TINY_DENSE_FAMILIES["qwen3_5"]).config
 markers = dataclasses.replace(flat_row_markers(config), chunk_indices=has_gated_delta_net_layers(config))
-plan = GraphedRowPlan(0, config, markers, True)
+plan = GraphedRowPlan(0, config, markers)
 if not markers.chunk_indices:
     found.append("tiny qwen3_5 has no gated delta layers")
 
@@ -67,6 +67,8 @@ def compare(label, got, want):
         elif other != value:
             found.append(f"{{label}} {{key}} {{other}} != {{value}}")
     for name in ("targets", "sequence", "column"):
+        if name == "column" and got.column is None:  # a worker's row carries no column
+            continue
         if not torch.equal(getattr(got, name), getattr(want, name)):
             found.append(f"{{label}} {{name}}")
     if got.forward_kwargs.get("cu_seq_lens_k") is not got.forward_kwargs.get("cu_seq_lens_q"):
