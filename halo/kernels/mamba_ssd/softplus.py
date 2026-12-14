@@ -1,5 +1,5 @@
 # Vendored from state-spaces/mamba (mamba_ssm), commit e9594ce1c732d97440f0332fdc43170a2294dbfa, Apache-2.0,
-# Copyright (c) 2024, Tri Dao, Albert Gu. Imports renamed to this package; otherwise unchanged except where noted.
+# Copyright (c) 2024, Tri Dao, Albert Gu. Imports renamed; code the scan never runs removed; otherwise unchanged.
 import triton
 import triton.language as tl
 from packaging import version

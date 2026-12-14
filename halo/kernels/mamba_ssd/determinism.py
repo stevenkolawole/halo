@@ -1,5 +1,5 @@
 # Vendored from state-spaces/mamba (mamba_ssm), commit e9594ce1c732d97440f0332fdc43170a2294dbfa, Apache-2.0,
-# Copyright (c) 2024, Tri Dao, Albert Gu. Imports renamed to this package; otherwise unchanged except where noted.
+# Copyright (c) 2024, Tri Dao, Albert Gu. Imports renamed; code the scan never runs removed; otherwise unchanged.
 # Copyright (c) 2024, Tri Dao, Albert Gu.
 
 import os
@@ -27,11 +27,6 @@ def use_deterministic_mode():
     if env:
         return env[0] == '1'
     return torch.are_deterministic_algorithms_enabled()
-
-
-def set_deterministic_mode(value):
-    global _deterministic_override
-    _deterministic_override = value
 
 
 def _estimate_config_cost(cfg):

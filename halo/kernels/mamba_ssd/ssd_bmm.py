@@ -1,5 +1,5 @@
 # Vendored from state-spaces/mamba (mamba_ssm), commit e9594ce1c732d97440f0332fdc43170a2294dbfa, Apache-2.0,
-# Copyright (c) 2024, Tri Dao, Albert Gu. Imports renamed to this package; otherwise unchanged except where noted.
+# Copyright (c) 2024, Tri Dao, Albert Gu. Imports renamed; code the scan never runs removed; otherwise unchanged.
 # Copyright (c) 2024, Tri Dao, Albert Gu.
 
 """We want triton==2.1.0 or 2.2.0 for this
@@ -7,18 +7,12 @@
 
 import math
 import torch
-import torch.nn.functional as F
 
 import triton
 import triton.language as tl
 
-from einops import rearrange, repeat
 
 from halo.kernels.mamba_ssd.determinism import autotune_configs
-
-
-def init_to_zero(names):
-    return lambda nargs: [nargs[name].zero_() for name in names if nargs[name] is not None]
 
 
 @triton.autotune(

@@ -1,40 +1,30 @@
 # Vendored from state-spaces/mamba (mamba_ssm), commit e9594ce1c732d97440f0332fdc43170a2294dbfa, Apache-2.0,
-# Copyright (c) 2024, Tri Dao, Albert Gu. Imports renamed to this package; otherwise unchanged except where noted.
+# Copyright (c) 2024, Tri Dao, Albert Gu. Imports renamed; code the scan never runs removed; otherwise unchanged.
 # Trimmed after mamba_chunk_scan_combined: the conv-fused and reference paths are not vendored.
 # Copyright (c) 2024, Tri Dao, Albert Gu.
 
 """We want triton==2.1.0 or 2.2.0 for this
 """
 
-from typing import Optional
 
 import math
 from packaging import version
 
 import torch
-import torch.nn.functional as F
-from torch import Tensor
-from halo.kernels.mamba_ssd.torch_amp import custom_bwd, custom_fwd
 
 import triton
 import triton.language as tl
 
-from einops import rearrange, repeat
+from einops import rearrange
 
 
 from halo.kernels.mamba_ssd.ssd_bmm import _bmm_chunk_fwd, _bmm_chunk_bwd
 from halo.kernels.mamba_ssd.ssd_chunk_state import _chunk_cumsum_fwd, _chunk_cumsum_bwd
 from halo.kernels.mamba_ssd.ssd_chunk_state import _chunk_state_fwd, _chunk_state_bwd_db
-from halo.kernels.mamba_ssd.ssd_chunk_state import _chunk_state_bwd_ddAcs_stable
-from halo.kernels.mamba_ssd.ssd_chunk_state import chunk_state, chunk_state_ref
-from halo.kernels.mamba_ssd.ssd_chunk_state import chunk_state_varlen
 from halo.kernels.mamba_ssd.ssd_state_passing import _state_passing_fwd, _state_passing_bwd
-from halo.kernels.mamba_ssd.ssd_state_passing import state_passing, state_passing_ref
-from halo.kernels.mamba_ssd.ssd_chunk_scan import _chunk_scan_fwd, _chunk_scan_bwd_dz, _chunk_scan_bwd_dstates
+from halo.kernels.mamba_ssd.ssd_chunk_scan import _chunk_scan_fwd, _chunk_scan_bwd_dstates
 from halo.kernels.mamba_ssd.ssd_chunk_scan import _chunk_scan_bwd_dC, _chunk_scan_bwd_dcb
 from halo.kernels.mamba_ssd.ssd_chunk_scan import _chunk_scan_bwd_ddAcs_stable
-from halo.kernels.mamba_ssd.ssd_chunk_scan import chunk_scan, chunk_scan_ref
-from halo.kernels.mamba_ssd.ssd_chunk_scan import _chunk_scan_bwd_ddAcs_prev
 from halo.kernels.mamba_ssd.determinism import (
     alloc_tile_workspace,
     autotune_configs,
@@ -47,25 +37,6 @@ TRITON_22 = version.parse(triton.__version__) >= version.parse('2.2.0')
 
 def init_to_zero(names):
     return lambda nargs: [nargs[name].zero_() for name in names if nargs[name] is not None]
-
-
-def ensure_stride(inp):
-    """
-    Return inp, while ensuring that stride(1) of the returned tensor is a multiple of 8.
-
-    The inp tensor is of shape [batch, length, channels], where channels is assumed, and tested, to be
-    a multiple of 8. If it is contiguous, inp will have strides [length*channels, channels, 1]. The
-    output of this function will be rearranged to shape [batch, channels, length] before being passed to
-    causal_conv1d. That rearranged tensor will have strides [length*channels, 1, channels].
-    causal_conv1d handles this stride configuration (which it calls channels_last) directly and
-    efficiently, after first recognizing it (when stride[1]==1 and stride[2]>1). causal_conv1d cannot
-    operate on a channels_last tensor for which stride[2] is not a multiple of 8, and in that case will
-    raise an exception. This function prevents the aforementioned exception by returning a tensor with
-    stride(1) equal to channels, by making the returned tensor contiguous, if inp.stride(1) is not
-    already a multiple of 8.
-    """
-    assert inp.shape[2] % 8 == 0, "Number of convolution channels is required to be a multiple of 8."
-    return inp if inp.stride(1) % 8 == 0 else inp.contiguous()
 
 
 @triton.autotune(
@@ -378,13 +349,8 @@ def _mamba_chunk_scan_combined_fwd(x, dt, A, B, C, chunk_size, D=None, z=None, d
     # states_tmp1 = rearrange(_state_passing_fwd(rearrange(states_tmp1, "... p n -> ... (p n)"), dA_cumsum_tmp1[:, :, :, -1], chunk_size=chunk_size), "... (p n) -> ... p n", n=dstate)
     CB = _bmm_chunk_fwd(C, B, chunk_size, seq_idx=seq_idx, output_dtype=torch.float32)
     out, out_x = _chunk_scan_fwd(CB, x, dt, dA_cumsum, C, states, D=D, z=z, seq_idx=seq_idx)
-    if cu_seqlens is None:
-        return out, out_x, dt, dA_cumsum, states, final_states
-    else:
-        assert batch == 1, "passing cu_seqlens to get the varlen states is only supported if batch dimension is 1"
-        varlen_states = chunk_state_varlen(B.squeeze(0), x.squeeze(0), dt.squeeze(0), dA_cumsum.squeeze(0),
-                                           cu_seqlens, states.squeeze(0))
-        return out, out_x, dt, dA_cumsum, states, final_states, varlen_states
+    assert cu_seqlens is None, "varlen states removed from this copy"
+    return out, out_x, dt, dA_cumsum, states, final_states
 
 
 def _mamba_chunk_scan_combined_bwd(dout, x, dt, A, B, C, out, chunk_size, D=None, z=None,
@@ -439,12 +405,9 @@ def _mamba_chunk_scan_combined_bwd(dout, x, dt, A, B, C, out, chunk_size, D=None
                                    initial_states=rearrange(initial_states, "... p n -> ... (p n)") if initial_states is not None else None,
                                    seq_idx=seq_idx, chunk_size=chunk_size)
     states = rearrange(states, "... (p n) -> ... p n", n=dstate)
-    if z is not None:
-        dz, dout, dD, *rest = _chunk_scan_bwd_dz(x, z, out, dout, chunk_size=chunk_size, has_ddAcs=False, D=D, dz=dz, recompute_output=recompute_output)
-        outz = rest[0] if recompute_output else out
-    else:
-        dz = None
-        outz = out
+    assert z is None, "the backward through z removed from this copy"
+    dz = None
+    outz = out
     dstates = _chunk_scan_bwd_dstates(C, dA_cumsum, dout, seq_idx=seq_idx, dtype=states.dtype)
     # dstates has length nchunks, containing the gradient to initial states at index 0 and
     # gradient to the states of chunk (nchunks - 2) at index (nchunks - 1)
@@ -509,83 +472,6 @@ def _mamba_chunk_scan_combined_bwd(dout, x, dt, A, B, C, out, chunk_size, D=None
     return return_vals if not recompute_output else (*return_vals, outz)
 
 
-def selective_scan_bwd(dout, x, dt, A, B, C, D=None, z=None):
-    """
-    Argument:
-        dout: (batch, seqlen, nheads, headdim)
-        x: (batch, seqlen, nheads, headdim)
-        dt: (batch, nheads, nchunks, chunk_size) or (batch, nheads, headdim, nchunks, chunk_size)
-        A: (nheads) or (dim, dstate)
-        B: (batch, seqlen, ngroups, dstate)
-        C: (batch, seqlen, ngroups, dstate)
-        D: (nheads, headdim) or (nheads,)
-        z: (batch, seqlen, nheads, headdim)
-    Return:
-        out: (batch, seqlen, nheads, headdim)
-    """
-    import selective_scan
-
-    batch, seqlen, nheads, headdim = x.shape
-    chunk_size = dt.shape[-1]
-    _, _, ngroups, dstate = B.shape
-    assert nheads % ngroups == 0
-    x = rearrange(x, "b l h p -> b (h p) l")
-    squeeze_dt = dt.dim() == 4
-    if dt.dim() == 4:
-        dt = repeat(dt, "b h c l -> b h p c l", p=headdim)
-    dt = rearrange(dt, "b h p c l -> b (h p) (c l)", p=headdim)
-    squeeze_A = A.dim() == 1
-    if A.dim() == 1:
-        A = repeat(A, "h -> (h p) n", p=headdim, n=dstate).to(dtype=torch.float32)
-    else:
-        A = A.to(dtype=torch.float32)
-    B = rearrange(B, "b l g n -> b g n l")
-    C = rearrange(C, "b l g n -> b g n l")
-    if D is not None:
-        if D.dim() == 2:
-            D = rearrange(D, "h p -> (h p)")
-        else:
-            D = repeat(D, "h -> (h p)", p=headdim)
-    if z is not None:
-        z = rearrange(z, "b l h p -> b (h p) l")
-
-    if x.stride(-1) != 1:
-        x = x.contiguous()
-    if dt.stride(-1) != 1:
-        dt = dt.contiguous()
-    if D is not None:
-        D = D.contiguous()
-    if B.stride(-1) != 1:
-        B = B.contiguous()
-    if C.stride(-1) != 1:
-        C = C.contiguous()
-    if z is not None and z.stride(-1) != 1:
-        z = z.contiguous()
-    _, intermediate, *rest = selective_scan.fwd(x, dt.to(dtype=x.dtype), A, B, C, D, z, None, False)
-    if z is not None:
-        out = rest[0]
-    else:
-        out = None
-
-    dout = rearrange(dout, "b l h p -> b (h p) l")
-
-    if dout.stride(-1) != 1:
-        dout = dout.contiguous()
-    # The kernel supports passing in a pre-allocated dz (e.g., in case we want to fuse the
-    # backward of selective_scan with the backward of chunk).
-    # Here we just pass in None and dz will be allocated in the C++ code.
-    _, ddt, dA, *rest = selective_scan.bwd(
-        x, dt.to(dtype=x.dtype), A, B, C, D, z, None, dout, intermediate, out, None, False,
-        False  # option to recompute out_z, not used here
-    )
-    ddt = rearrange(ddt, "b (h p) (c l) -> b h p c l", p=headdim, l=chunk_size)
-    if squeeze_dt:
-        ddt = ddt.float().sum(dim=2)
-    if squeeze_A:
-        dA = rearrange(dA, "(h p) n -> h p n", p=headdim).sum(dim=(1, 2))
-    return ddt, dA
-
-
 class MambaChunkScanCombinedFn(torch.autograd.Function):
 
     @staticmethod
@@ -639,5 +525,3 @@ def mamba_chunk_scan_combined(x, dt, A, B, C, chunk_size, D=None, z=None, dt_bia
         out: (batch, seqlen, nheads, headdim)
     """
     return MambaChunkScanCombinedFn.apply(x, dt, A, B, C, chunk_size, D, z, dt_bias, initial_states, seq_idx, cu_seqlens, dt_softplus, dt_limit, return_final_states, return_varlen_states, state_dtype)
-
-
