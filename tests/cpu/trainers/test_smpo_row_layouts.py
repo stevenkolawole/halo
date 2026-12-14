@@ -18,10 +18,10 @@ from transformers import PreTrainedTokenizerFast, TrainerCallback
 from transformers import modeling_flash_attention_utils as flash_utils
 
 from halo.callbacks.moe_metrics import MoEMetricsCallback
-from halo.models import segment_markers
 from halo.configs.preference import SMPOConfig
 from halo.data.collators.smpo import DataCollatorForSMPO
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.models import segment_markers
 from halo.models.attention.gpt_oss_sinks import neutralized_sink_value
 from halo.models.attention.selection import effective_attn_implementation
 from halo.models.introspection.config_access import text_config
