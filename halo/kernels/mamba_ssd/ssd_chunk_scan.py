@@ -118,7 +118,6 @@ def _chunk_scan_fwd_kernel(
         else:
             for k in range(0, dstate, BLOCK_SIZE_K):
                 C = tl.load(C_ptrs, mask=(offs_m[:, None] < chunk_size_limit) & (offs_k_dstate[None, :] < dstate - k), other=0.0)
-                # C = (C * scale_m[:, None]).to(C_ptr.dtype.element_ty)
                 prev_states = tl.load(prev_states_ptrs, mask=(offs_k_dstate[:, None] < dstate - k) & (offs_n[None, :] < hdim), other=0.0)
                 prev_states = prev_states.to(C_ptr.dtype.element_ty)
                 acc += tl.dot(C, prev_states)
@@ -137,7 +136,6 @@ def _chunk_scan_fwd_kernel(
         dA_cs_k = tl.load(dA_cumsum_ptrs, mask=offs_k < chunk_size - k, other=0.0).to(tl.float32)
         # If there's seq_idx, we already set cb[i, j] = 0 for seq_idx[i] != seq_idx[j].
         # So we don't need masking wrt seq_idx here.
-        # cb *= tl.exp((dA_cs_m[:, None] - dA_cs_k[None, :]))
         cb *= tl.exp(tl.minimum((dA_cs_m[:, None] - dA_cs_k[None, :]), 0.0))
         dt_k = tl.load(dt_ptrs, mask=offs_k < chunk_size - k, other=0.0).to(tl.float32)
         cb *= dt_k
@@ -356,10 +354,6 @@ def _chunk_scan_bwd_dc_kernel(
         dA_cumsum_ptrs += stride_dA_cs_head
         if HAS_DDA_CS:
             ddA_cumsum_ptrs += stride_ddA_cs_head
-    # if HAS_SEQ_IDX:
-    #     seq_idx_prev = tl.load(seq_idx_ptr - stride_seq_idx_seqlen, mask=pid_c >= 1, other=0)
-    #     seq_idx_m = tl.load(seq_idx_ptr + offs_m * stride_seq_idx_seqlen, mask=offs_m < chunk_size_limit, other=-1)
-    #     acc = tl.where(seq_idx_m[:, None] == seq_idx_prev, acc, 0.0)
     offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
     offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
     dc_ptrs = dc_ptr + (offs_m[:, None] * stride_dc_seqlen + offs_n[None, :] * stride_dc_dstate)
@@ -422,8 +416,6 @@ def _chunk_scan_bwd_dx_kernel(
     dt_ptr += pid_b * stride_dt_batch + pid_c * stride_dt_chunk + pid_h * stride_dt_head
     ddt_ptr += pid_b * stride_ddt_batch + pid_c * stride_ddt_chunk + pid_h * stride_ddt_head + pid_n * stride_ddt_tile
     dA_cumsum_ptr += pid_b * stride_dA_cs_batch + pid_c * stride_dA_cs_chunk + pid_h * stride_dA_cs_head
-    # if HAS_D:
-    #     dD_ptr += pid_b * stride_dD_batch + pid_c * stride_dD_chunk + pid_h * stride_dD_head + pid_m * stride_dD_csize
 
     offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
     offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
@@ -437,14 +429,12 @@ def _chunk_scan_bwd_dx_kernel(
 
     acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
     # Idk why limiting K_MAX gives wrong results, is it a Triton bug?
-    # K_MAX = min((pid_m + 1) * BLOCK_SIZE_M, chunk_size_limit)
     K_MAX = chunk_size_limit
     for k in range(0, K_MAX, BLOCK_SIZE_K):
         # For some reason setting mask to (offs_m[:, None] < chunk_size_limit) is much slower
         cb = tl.load(cb_ptrs, mask=(offs_m[:, None] < chunk_size) & (offs_k[None, :] < K_MAX - k), other=0.0)
         dout = tl.load(dout_ptrs, mask=(offs_k[:, None] < K_MAX - k) & (offs_n[None, :] < hdim), other=0.0)
         dA_cs_k = tl.load(dA_cumsum_ptrs, mask=offs_k < K_MAX - k, other=0.0).to(tl.float32)
-        # cb *= tl.exp(dA_cs_k[None, :] - dA_cs_m[:, None])
         cb *= tl.exp(tl.minimum((dA_cs_k[None, :] - dA_cs_m[:, None]), 0.0))
         # If we don't have the (k + offs_k[None, :] < K_MAX) mask, for indices outside this range,
         # we might have dA_cs_m = 0.0 and dA_cs_k very negative, and tl.exp will return inf.
@@ -484,11 +474,6 @@ def _chunk_scan_bwd_dx_kernel(
     else:
         tl.atomic_add(ddt_ptrs, ddt, mask=offs_m < chunk_size)
 
-    # if HAS_D:
-    #     dout_new_ptrs = dout_ptr + (offs_m[:, None] * stride_dout_csize + offs_n[None, :] * stride_dout_hdim)
-    #     dout = tl.load(dout_new_ptrs, mask=(offs_m[:, None] < M) & (offs_n[None, :] < N), other=0.0).to(tl.float32)
-    #     dD = tl.sum(x * dout, axis=0)
-    #     tl.store(dD_ptr + offs_n * stride_dD_hdim, dD, mask=offs_n < N)
 
 
 _CHUNK_SCAN_BWD_DX_MIN_BLOCK_N = min(
@@ -505,14 +490,6 @@ _CHUNK_SCAN_BWD_DX_MIN_BLOCK_N = min(
         triton.Config({'BLOCK_SIZE_M': 64, 'BLOCK_SIZE_N': 32}, num_stages=3, num_warps=4),
         triton.Config({'BLOCK_SIZE_M': 32, 'BLOCK_SIZE_N': 64}, num_stages=3, num_warps=4),
         triton.Config({'BLOCK_SIZE_M': 32, 'BLOCK_SIZE_N': 32}, num_stages=3, num_warps=4),
-        # triton.Config({'BLOCK_SIZE_M': 16}, num_stages=3, num_warps=4),
-        # triton.Config({'BLOCK_SIZE_M': 32}, num_stages=3, num_warps=4),
-        # triton.Config({'BLOCK_SIZE_M': 64}, num_stages=3, num_warps=4),
-        # triton.Config({'BLOCK_SIZE_M': 128}, num_stages=3, num_warps=4),
-        # triton.Config({'BLOCK_SIZE_M': 16}, num_stages=4, num_warps=8),
-        # triton.Config({'BLOCK_SIZE_M': 32}, num_stages=4, num_warps=8),
-        # triton.Config({'BLOCK_SIZE_M': 64}, num_stages=4, num_warps=8),
-        # triton.Config({'BLOCK_SIZE_M': 128}, num_stages=4, num_warps=8),
     ]),
     key=['chunk_size', 'hdim'],
 )
@@ -590,7 +567,6 @@ def _chunk_scan_bwd_dcb_kernel(
         dcb *= dt_n
         dA_cs_m = tl.load(dA_cumsum_ptr + offs_m * stride_dA_cs_csize, mask=offs_m < chunk_size_limit, other=0.0).to(tl.float32)
         dA_cs_n = tl.load(dA_cumsum_ptr + offs_n * stride_dA_cs_csize, mask=offs_n < chunk_size_limit, other=0.0).to(tl.float32)
-        # dcb *= tl.exp(dA_cs_m[:, None] - dA_cs_n[None, :])
         dcb *= tl.exp(tl.minimum((dA_cs_m[:, None] - dA_cs_n[None, :]), 0.0))
         if HAS_DDA_CS:
             tl.static_assert(not HAS_SEQ_IDX, "HAS_SEQ_IDX not supported with HAS_DDA_CS yet")
@@ -626,46 +602,14 @@ def _chunk_scan_bwd_dcb_kernel(
 # Not numerically stable and should not be used. Leaving here for reference.
 
 
-    # offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, 64)
-    # offs_k = tl.arange(0, BLOCK_SIZE_K)
-    # dout_ptrs = dout_ptr + (offs_m[:, None] * stride_dout_seqlen + offs_k[None, :] * stride_dout_hdim)
-    # x_ptrs = x_ptr + (offs_n[None, :] * stride_x_seqlen + offs_k[:, None] * stride_x_hdim)
-    # dt_ptrs = dt_ptr + offs_n * stride_dt_csize
-    # cb_ptrs = cb_ptr + (offs_m[:, None] * stride_cb_csize_m + offs_n[None, :] * stride_cb_csize_n)
 
-    # chunk_size_limit = min(chunk_size, seqlen - pid_c * chunk_size)
-    # chunk_size_limit_n = min(chunk_size_limit, (pid_m + 1) * BLOCK_SIZE_M)
-    # rowsum = tl.zeros((BLOCK_SIZE_M,), dtype=tl.float32)
-    # dout = tl.load(dout_ptrs, mask=(offs_m[:, None] < chunk_size_limit) & (offs_k[None, :] < hdim), other=0.0)
-    # dA_cs_m = tl.load(dA_cumsum_ptr + offs_m * stride_dA_cs_csize, mask=offs_m < chunk_size, other=0.0).to(tl.float32)
-    # ddAcs_ptr += pid_b * stride_ddAcs_batch + pid_c * stride_ddAcs_chunk + pid_h * stride_ddAcs_head + pid_m * stride_ddAcs_csize_m
-    # ddAcs_ptrs = ddAcs_ptr + offs_n * stride_ddAcs_csize_n
-    # for n in range(0, chunk_size_limit_n, 64):
-    #     x = tl.load(x_ptrs, mask=(offs_k[:, None] < hdim) & (offs_n[None, :] < chunk_size_limit_n - n), other=0.0)
-    #     acc = tl.dot(dout, x)
-    #     cb = tl.load(cb_ptrs, mask=(offs_m[:, None] < chunk_size) & (offs_n[None, :] < chunk_size - n), other=0.0).to(tl.float32)
-    #     acc *= cb
-    #     dt_n = tl.load(dt_ptrs, mask=offs_n < chunk_size - n, other=0.0).to(tl.float32)
-    #     acc *= dt_n
-    #     dA_cs_n = tl.load(dA_cumsum_ptr + offs_n * stride_dA_cs_csize, mask=offs_n < chunk_size - n, other=0.0).to(tl.float32)
-    #     acc *= tl.exp(dA_cs_m[:, None] - dA_cs_n[None, :])
-    #     mask = offs_m[:, None] >= offs_n[None, :] + 1 + n
-    #     acc = tl.where(mask, acc, 0.0)
-    #     acc = tl.cumsum(acc, axis=1)
-    #     acc = tl.where(mask, acc, 0.0)
-    #     ddA_cs = tl.sum(acc, axis=0)
-    #     tl.store(ddAcs_ptrs, ddA_cs, mask=offs_n < chunk_size - 1 - n)
-    # # tl.store(ddAcs_ptr, 0.0)
 
 
 @triton.autotune(
     configs=autotune_configs([
         triton.Config({'BLOCK_SIZE_M': 32, 'BLOCK_SIZE_N': 32}, num_stages=3, num_warps=4),
-        # triton.Config({'BLOCK_SIZE_M': 32, 'BLOCK_SIZE_N': 64}, num_stages=3, num_warps=4),
-        # triton.Config({'BLOCK_SIZE_M': 32, 'BLOCK_SIZE_N': 128}, num_stages=3, num_warps=4),
         triton.Config({'BLOCK_SIZE_M': 64, 'BLOCK_SIZE_N': 32}, num_stages=3, num_warps=4),
         triton.Config({'BLOCK_SIZE_M': 64, 'BLOCK_SIZE_N': 64}, num_stages=3, num_warps=4),
-        # triton.Config({'BLOCK_SIZE_M': 64, 'BLOCK_SIZE_N': 128}, num_stages=3, num_warps=4),
         triton.Config({'BLOCK_SIZE_M': 128, 'BLOCK_SIZE_N': 32}, num_stages=3, num_warps=4),
         triton.Config({'BLOCK_SIZE_M': 128, 'BLOCK_SIZE_N': 64}, num_stages=3, num_warps=4),
         triton.Config({'BLOCK_SIZE_M': 128, 'BLOCK_SIZE_N': 128}, num_stages=3, num_warps=4),
@@ -719,19 +663,11 @@ def _chunk_scan_bwd_ddAcs_stable_kernel(
     dA_cs_m = tl.load(dA_cumsum_ptr + offs_m * stride_dA_cs_csize, mask=offs_m < chunk_size, other=0.0).to(tl.float32)
     # Actually hi is (pid_m + 1) * BLOCK_SIZE_M - 1 but subtracting 1 makes it slower
     lo, hi = 0, (pid_m + 1) * BLOCK_SIZE_M
-    # lo, hi = 0, chunk_size
     for start_n in range(lo, hi, BLOCK_SIZE_N):
         start_n = tl.multiple_of(start_n, BLOCK_SIZE_N)
         # Doing a matmul loop with cumsum later on will cause Triton to crash
         # Instead we do just one big matmul
-        # acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
         # for k in range(0, hdim, BLOCK_SIZE_K):
-        #     dout = tl.load(dout_ptrs, mask=(offs_m[:, None] < chunk_size_limit) & (offs_k[None, :] < hdim - k), other=0.0)
-        #     x = tl.load(x_ptrs, mask=(offs_k[:, None] < hdim - k) & (offs_n[None, :] < chunk_size_limit), other=0.0)
-        #     acc += tl.dot(dout, x)
-        #     dout_ptrs += BLOCK_SIZE_K * stride_dout_hdim
-        #     x_ptrs += BLOCK_SIZE_K * stride_x_hdim
-        # x = tl.load(x_ptrs, mask=(offs_k[:, None] < hdim) & (offs_n[None, :] < chunk_size_limit_n), other=0.0)
         x = tl.load(x_ptrs, mask=(offs_k[:, None] < hdim) & (offs_n[None, :] < chunk_size_limit - start_n), other=0.0)
         acc = tl.dot(dout, x)
         dt_n = tl.load(dt_ptrs, mask=offs_n < chunk_size - start_n, other=0.0).to(tl.float32)
@@ -740,7 +676,6 @@ def _chunk_scan_bwd_ddAcs_stable_kernel(
         cb = tl.load(cb_ptrs, mask=(offs_m[:, None] < chunk_size) & (offs_n[None, :] < chunk_size - start_n), other=0.0).to(tl.float32)
         acc *= cb
         dA_cs_n = tl.load(dA_cumsum_ptr + (start_n + offs_n) * stride_dA_cs_csize, mask=offs_n < chunk_size - start_n, other=0.0).to(tl.float32)
-        # acc *= tl.exp(dA_cs_m[:, None] - dA_cs_n[None, :])
         acc *= tl.exp(tl.minimum((dA_cs_m[:, None] - dA_cs_n[None, :]), 0.0))
         mask = offs_m[:, None] >= start_n + offs_n[None, :] + 1
         acc = tl.where(mask, acc, 0.0)
