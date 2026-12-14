@@ -707,10 +707,6 @@ def test_the_plan_takes_the_longest_pairs_first():
     assert plan is None or all(plan)
 
 
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))
-
-
 @pytest.mark.parametrize(
     ("family", "built_as"), [("qwen3", "sdpa"), ("llama", "sdpa"), ("olmo3", "sdpa_flex_sliding")]
 )
@@ -772,3 +768,7 @@ def test_mamba_hybrids_flatten_where_their_segment_conv_is_installed(tmp_path, m
     _assert_same_step(_step(flat), _step(padded))
     monkeypatch.setattr(segment_markers, "SEQ_IDX_CONV_BACKEND", ("stand-in", lambda: False))
     assert not _trainer(model, f"{tmp_path}/no_conv", attn)._flattens_rows
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
