@@ -292,7 +292,7 @@ class GradientSyncMixin:
         of two, else ``None``. A gradient divided in its step saves a read and a write of every expert gradient."""
         optimizer = getattr(self, "optimizer", None)
         optimizer = getattr(optimizer, "optimizer", optimizer)  # accelerate's AcceleratedOptimizer wrapper
-        if not params or divisor.bit_count() != 1 or not hasattr(optimizer, "defer_grad_divide"):
+        if not params or divisor.bit_count() != 1 or optimizer is None or not hasattr(optimizer, "defer_grad_divide"):
             return None
         return optimizer if optimizer.steps_params(params) else None
 

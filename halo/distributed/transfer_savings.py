@@ -123,7 +123,7 @@ def keep_embedding_rows_on_their_owners(
         return None
     embedding = _embeddings(model, "get_input_embeddings")
     head = _embeddings(model, "get_output_embeddings")
-    if type(embedding) is not nn.Embedding or embedding.max_norm is not None:
+    if embedding is None or type(embedding) is not nn.Embedding or embedding.max_norm is not None:
         reason = f"needs a plain nn.Embedding as the input embedding, got {embedding}."
     elif head is not None and getattr(head, "weight", None) is embedding.weight:
         reason = "does not cover an embedding tied to the output layer."
@@ -139,6 +139,7 @@ def keep_embedding_rows_on_their_owners(
     if reason is not None:
         _refuse(savings.embedding_rows, "fsdp_embedding_rows", reason)
         return None
+    assert embedding is not None, "reason is None only past the embedding is None check"
     rows = _EmbeddingRows(embedding, dp_mesh)
     module = embedding  # an instance patch: only this embedding fetches by rows
     module.forward = rows.forward

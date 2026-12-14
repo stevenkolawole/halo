@@ -67,7 +67,8 @@ def _decoder_layers(model: nn.Module) -> list[nn.Module]:
 
 def _compiled_layer_family(model: nn.Module) -> CompiledLayerFamily | None:
     config = text_config(model.config) if hasattr(model, "config") else None
-    return COMPILED_LAYER_FAMILIES.get(getattr(config, "model_type", None))
+    model_type = getattr(config, "model_type", None)
+    return COMPILED_LAYER_FAMILIES.get(model_type) if model_type is not None else None
 
 
 def _is_liger_part(part: nn.Module) -> bool:

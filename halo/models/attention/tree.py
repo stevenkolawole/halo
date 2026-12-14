@@ -464,7 +464,9 @@ _RECURRENCE_WRAPS = {"mamba2_chunk_scan": _tree_mamba_scan}
 def _require_tree_family(model_config, *, prefix: bool = False) -> TreeFamily:
     """``prefix`` admits the families verified for prefix plans only."""
     model_type = getattr(text_config(model_config), "model_type", None)
-    family = TREE_FAMILIES.get(model_type) or (PREFIX_FAMILIES.get(model_type) if prefix else None)
+    family = None
+    if model_type is not None:
+        family = TREE_FAMILIES.get(model_type) or (PREFIX_FAMILIES.get(model_type) if prefix else None)
     if family is None:
         raise ValueError(
             f"tree packing is not available for model_type={model_type!r}: only {sorted(TREE_FAMILIES)} "

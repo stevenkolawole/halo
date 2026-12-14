@@ -296,11 +296,11 @@ def _launch_tables(updates: Sequence[_FusedUpdate]) -> tuple[Tensor, Tensor, int
             column.append(byte_offset // size)
         num_programs += (n + per_program - 1) // per_program
     index = torch.tensor(rows, dtype=torch.int64)
-    rows = [
+    hparam_rows = [
         (*update.hparams, update.grad_multiplier) if update.grad_multiplier != 1.0 else update.hparams
         for update in updates
     ]
-    hparams = torch.tensor(list(zip(*rows, strict=True)), dtype=torch.float32)
+    hparams = torch.tensor(list(zip(*hparam_rows, strict=True)), dtype=torch.float32)
     return index, hparams, num_programs
 
 
