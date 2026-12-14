@@ -8,12 +8,13 @@ import triton
 from fla import backends as fla_backends
 
 from halo.kernels.fla_launch import apply_fla_launch_options, warm_fla_l2norm
-from halo.kernels.gated_delta_backward import uses_torch_gated_backward
+from halo.kernels.gated_delta_backward import uses_pinned_gated_backward, uses_torch_gated_backward
 from halo.log import warn_once
 from halo.model_loading.buffer_repair import apply_buffer_repairs, is_lightning_attention
 from halo.model_loading.external_tables import attach_external_tables
 from halo.model_loading.lazy_safetensors.conversion import dequantizes_loop_experts
 from halo.models.attention.layout import has_gated_delta_net_layers
+from halo.models.compiled_layers import compile_dense_layers
 from halo.models.introspection.config_access import text_config
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers, embedding_module
 from halo.models.kernel_warmups import warm_registered_kernels
@@ -79,7 +80,7 @@ def _warn_on_torch_gated_backward(model: nn.Module) -> None:
     a model whose linear-attention layers call it trains that kernel in torch: slower, and worth naming once per run.
     With fla's dispatch disabled at its import the torch kernel cannot run, and the warning says the backward will
     raise."""
-    if not uses_torch_gated_backward() or not _has_gated_chunk_backward_layers(model):
+    if not uses_torch_gated_backward() or uses_pinned_gated_backward() or not _has_gated_chunk_backward_layers(model):
         return
     if is_global_main_process():
         outcome = (
@@ -128,7 +129,8 @@ def finalize_loaded_model(
     degenerates RoPE to NoPE at a plausible loss. Also sets FLA launch options (naming a torch gated backward on rank
     0), attaches external tables and warms the kernels the model's family registered and the q/k norm of its
     gated-delta-rule layers (rank-local, unfenced). A config claiming experts the load dequantized loses its
-    ``quantization_config``."""
+    ``quantization_config``. On Hopper or newer, the measured dense families compile each layer's MLP and norms
+    (``halo/models/compiled_layers.py``)."""
     apply_buffer_repairs(model)
     drop_dequantized_quantization_config(model)
     _retie_shared_weights(model)
@@ -138,3 +140,4 @@ def finalize_loaded_model(
     attach_external_tables(model, weights_dir, checkpoint_name)
     warm_registered_kernels(model)
     warm_fla_l2norm(model)
+    compile_dense_layers(model)

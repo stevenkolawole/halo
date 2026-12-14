@@ -15,6 +15,7 @@ import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_mode
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
+from halo.kernels.mamba_ssd.ssd_combined import mamba_chunk_scan_combined
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.row_documents import row_documents
@@ -75,10 +76,57 @@ def _resolve_row_layout(seq_idx: torch.Tensor) -> _RowLayout:
 _row_layout = TensorMemo(_resolve_row_layout)
 
 
-def _grouped_chunk_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initial_states, dt_softplus, dt_limit):
+class _DocumentMasks(NamedTuple):
+    """Where a state may pass, as 0 or 1 in the scan's dtype, from each position's document id (padded with the
+    last). ``within`` [b, c, l, s]: s to l inside a chunk; ``to_end`` [b, c, l]: l into its chunk's final state;
+    ``across`` [b, c + 1, c + 1]: the state past chunk j - 1 into the state past chunk i - 1 (index 0 the initial one);
+    ``from_start`` [b, c, l]: the state entering the chunk into position l."""
+
+    within: torch.Tensor
+    to_end: torch.Tensor
+    across: torch.Tensor
+    from_start: torch.Tensor
+
+
+def _document_masks(seq_idx: torch.Tensor, pad_size: int, chunk_size: int) -> _DocumentMasks:
+    """Documents are contiguous, so two positions share a document exactly when their ids are equal, and a chunk's
+    state holds only the document its last position belongs to."""
+    ids = torch.cat([seq_idx, seq_idx[:, -1:].expand(-1, pad_size)], dim=1) if pad_size else seq_idx
+    ids = ids.reshape(ids.shape[0], -1, chunk_size)
+    ends = torch.cat([ids[:, :1, 0], ids[:, :, -1]], dim=1)
+    return _DocumentMasks(
+        within=(ids[..., :, None] == ids[..., None, :]).float(),
+        to_end=(ids == ids[..., -1:]).float(),
+        across=(ends[:, :, None] == ends[:, None, :]).float(),
+        from_start=(ids == ends[:, :-1, None]).float(),
+    )
+
+
+def _masked_diagonal_blocks(A_cumsum, B, C, x, within, groups: int) -> torch.Tensor:
+    """The scan's in-chunk part with documents kept apart, its [chunk, head, l, s] tensors laid out for one batched
+    matmul, so no pass reads them strided: decay from position s to l as the difference of the chunk's cumulative sums,
+    and the zeros where s follows l or sits in another document on the per-group product of C and B, a heads-per-group
+    times smaller tensor. Same letters as :func:`_grouped_chunk_scan`."""
+    batch, chunks, chunk_size, heads, head_dim = x.shape
+    cumsum = A_cumsum.permute(0, 2, 1, 3)  # b c h l
+    causal = torch.ones(chunk_size, chunk_size, dtype=within.dtype, device=x.device).tril()
+    # A <= 0, so the decay from s to l <= s is at most 1 and the clamp leaves it; it only keeps the zeroed entries finite.
+    decay = torch.exp((cumsum[..., :, None] - cumsum[..., None, :]).clamp(max=0))
+    G = torch.einsum("bclgn,bcsgn->bcgls", C, B) * (within * causal)[:, :, None]
+    M = decay.view(batch, chunks, groups, heads // groups, chunk_size, chunk_size) * G[:, :, :, None]
+    del decay, G
+    x_heads = x.permute(0, 1, 3, 2, 4).reshape(-1, chunk_size, head_dim)
+    y = torch.bmm(M.reshape(-1, chunk_size, chunk_size), x_heads)
+    return y.view(batch, chunks, heads, chunk_size, head_dim).permute(0, 1, 3, 2, 4)
+
+
+def _grouped_chunk_scan(
+    hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initial_states, dt_softplus, dt_limit, seq_idx=None
+):
     """Upstream's chunk scan, with the state contractions per group, as a group's heads share B and C and upstream
     copies them per head. Letters as upstream's: batch, chunk, l and s positions in a chunk, head, p head_dim, n state;
-    g a group and q a head within it. Returns the output and the state past the last chunk."""
+    g a group and q a head within it. Returns the output and the state past the last chunk. With ``seq_idx``, no state
+    crosses a document boundary (:func:`_document_masks`), at the row's own shapes."""
     batch, length, heads, head_dim = hidden_states.shape
     groups, state_size = B.shape[2:]
     heads_per_group = heads // groups
@@ -100,15 +148,22 @@ def _grouped_chunk_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, init
     A = A.permute(0, 3, 1, 2)
     A_cumsum = torch.cumsum(A, dim=-1)
 
-    L = torch.exp(nemotron_modeling.segment_sum(A))
-    G = torch.einsum("bclgn,bcsgn->bclsg", C, B)
-    M = G.repeat_interleave(heads_per_group, dim=-1) * L.permute(0, 2, 3, 4, 1)
-    del G, L
-    y_diag = torch.einsum("bclsh,bcshp->bclhp", M, x)
-    del M
+    masks = None if seq_idx is None else _document_masks(seq_idx, pad_size, chunk_size)
+    if masks is None:
+        L = torch.exp(nemotron_modeling.segment_sum(A))
+        G = torch.einsum("bclgn,bcsgn->bclsg", C, B)
+        M = G.repeat_interleave(heads_per_group, dim=-1) * L.permute(0, 2, 3, 4, 1)
+        del G, L
+        y_diag = torch.einsum("bclsh,bcshp->bclhp", M, x)
+        del M
+    else:
+        y_diag = _masked_diagonal_blocks(A_cumsum, B, C, x, masks.within, groups)
 
-    decay = torch.exp(A_cumsum[:, :, :, -1:] - A_cumsum).permute(0, 2, 3, 1)[..., None]
-    x_decay = (x * decay).reshape(batch, chunks, chunk_size, groups, heads_per_group, head_dim)
+    decay = torch.exp(A_cumsum[:, :, :, -1:] - A_cumsum).permute(0, 2, 3, 1)
+    if masks is not None:
+        decay = decay * masks.to_end[..., None]  # on the [b, c, l, h] factor, not the row-sized product
+    x_decay = x * decay[..., None]
+    x_decay = x_decay.reshape(batch, chunks, chunk_size, groups, heads_per_group, head_dim)
     states = torch.einsum("bclgn,bclgqp->bcgqpn", B, x_decay).reshape(batch, chunks, heads, head_dim, state_size)
     del x_decay
 
@@ -119,13 +174,19 @@ def _grouped_chunk_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, init
     )
     decay_chunk = nemotron_modeling.segment_sum(F.pad(A_cumsum[:, :, :, -1], (1, 0)))
     joined = torch.cat([previous, states], dim=1)
-    new_states = torch.einsum("bzch,bzhpn->bchpn", torch.exp(decay_chunk).transpose(1, 3), joined)
+    decay_chunk = torch.exp(decay_chunk)
+    if masks is not None:
+        decay_chunk = decay_chunk * masks.across[:, None]
+    new_states = torch.einsum("bzch,bzhpn->bchpn", decay_chunk.transpose(1, 3), joined)
     states, final_state = new_states[:, :-1], new_states[:, -1]
 
     grouped_states = states.reshape(batch, chunks, groups, heads_per_group, head_dim, state_size)
+    entry_decay = torch.exp(A_cumsum).permute(0, 2, 3, 1)
+    if masks is not None:
+        entry_decay = entry_decay * masks.from_start[..., None]
     y_off = (
         torch.einsum("bclgn,bcgqpn->bclgqp", C, grouped_states).reshape(batch, chunks, chunk_size, heads, head_dim)
-        * torch.exp(A_cumsum).permute(0, 2, 3, 1)[..., None]
+        * entry_decay[..., None]
     )
 
     output = (y_diag + y_off).reshape(batch, -1, heads, head_dim) + residual
@@ -190,6 +251,29 @@ def _document_chunk_scan(
         "dt_limit": dt_limit,
     }
     with torch.autocast(hidden_states.device.type, enabled=False):
+        # A training row of documents scans at its own shapes, its states masked at each boundary: no host copy of the
+        # layout, and shapes that depend only on the row's length.
+        if seq_idx is not None and initial_states is None and not return_final_states:
+            if hidden_states.is_cuda:
+                # mamba_ssm's fused Triton SSD scan, documents kept apart by seq_idx, on the fp32 inputs the torch body
+                # reads; the torch body below stays for CPU.
+                return mamba_chunk_scan_combined(
+                    hidden_states.float(),
+                    dt,
+                    A,
+                    B.float(),
+                    C.float(),
+                    chunk_size,
+                    D=D,
+                    dt_bias=dt_bias,
+                    seq_idx=seq_idx.to(torch.int32),
+                    dt_softplus=dt_softplus,
+                    dt_limit=dt_limit,
+                )
+            output, _ = _grouped_chunk_scan(
+                hidden_states, dt, A, B, C, initial_states=None, seq_idx=seq_idx, **scan_arguments
+            )
+            return output
         layout = None if seq_idx is None else _row_layout(seq_idx)
         if layout is not None and sum(map(len, layout.lengths_per_row)) > hidden_states.shape[0]:
             if initial_states is not None or return_final_states:

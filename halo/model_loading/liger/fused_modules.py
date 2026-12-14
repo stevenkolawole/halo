@@ -11,11 +11,14 @@ import torch.nn as nn
 from fla.modules import FusedRMSNormGated
 from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
+from quack.rmsnorm import rmsnorm as quack_rmsnorm
 
+from halo.kernels.fla_launch import warm_fla_gated_norm
 from halo.kernels.fused_glu import resolve_fused_glu_mul
 from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
 from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.kernel_warmups import register_kernel_warmup
 
 # Marks a class a role swap produced, so a second application (TRL re-applies after the load) is a no-op
 # instead of stacking subclasses.
@@ -118,7 +121,36 @@ def _liger_rms_norm_class(original: type, *, offset: float, casting_mode: str) -
     return _rebrand(_LigerRMSNorm, original, "rms_norm")
 
 
+def quack_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    """``(offset + w) * x * rsqrt(mean(x²) + eps)`` in fp32, cast back to the activations' dtype (Liger's gemma mode),
+    forward and backward in quack's fused kernels."""
+    shape = hidden_states.shape
+    rows = hidden_states.reshape(-1, shape[-1])
+    out = quack_rmsnorm(
+        rows if rows.is_contiguous() else rows.contiguous(),
+        self.weight,
+        eps=self.variance_epsilon,
+        weight_offset=self.offset,
+    )
+    return out.view(shape)
+
+
+def _quack_rms_norm_class(original: type, *, offset: float) -> type:
+    class _QuackRMSNorm(original):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.variance_epsilon, self.offset = _norm_epsilon(self), offset
+
+        forward = quack_rms_norm_forward
+
+    return _rebrand(_QuackRMSNorm, original, "rms_norm")
+
+
 def _rms_norm_class(original: type, spec: LigerFamilySpec) -> type:
+    if spec.rms_norm_kernel == "quack":
+        if spec.rms_norm_casting_mode != "gemma":
+            raise ValueError(f"LigerFamilySpec for {spec.model_types}: quack's RMSNorm runs in gemma mode only.")
+        return _quack_rms_norm_class(original, offset=spec.rms_norm_offset)
     if spec.rms_norm_kernel == "native":
         return _native_rms_norm_class(original, casting_mode=spec.rms_norm_casting_mode)
     return _liger_rms_norm_class(original, offset=spec.rms_norm_offset, casting_mode=spec.rms_norm_casting_mode)
@@ -144,6 +176,18 @@ def _bridge_gated_norm(module: nn.Module) -> None:
 def fused_gated_rms_norm_forward(self, hidden_states: torch.Tensor, gate: torch.Tensor | None = None) -> torch.Tensor:
     """``fla``'s fused gated RMSNorm under the family's parameter names, for a keyword caller."""
     return FusedRMSNormGated.forward(self, hidden_states, gate)
+
+
+def _runs_fused_gated_rms_norm(module: nn.Module) -> bool:
+    bound = module.__dict__.get("forward")
+    if isinstance(bound, functools.partial):
+        return bound.func is fused_gated_rms_norm_forward
+    return getattr(type(module), _PATCHED_MARKER, None) == "gated_rms_norm"
+
+
+def warm_fused_gated_rms_norms(model: nn.Module) -> None:
+    """Rank-local: tune fla's gated norm at the layouts of ``model``'s fused gated norms, under its fixed-NB knob."""
+    warm_fla_gated_norm(module for module in model.modules() if _runs_fused_gated_rms_norm(module))
 
 
 def _fused_gated_rms_norm_class(original: type) -> type:
@@ -199,6 +243,8 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
             original = _named_class(module, name, spec)
             if getattr(original, _PATCHED_MARKER, None) != "gated_rms_norm":
                 setattr(module, name, _fused_gated_rms_norm_class(original))
+        if spec.gated_rms_norm:
+            register_kernel_warmup(warm_fused_gated_rms_norms)
         patched.append(f"RMSNorm({', '.join(spec.rms_norm + spec.gated_rms_norm)})")
 
     if _glu_flag_on(flags) and spec.glu_mlp:
@@ -238,6 +284,9 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
                 if spec.rms_norm_kernel == "native":
                     module.native_rms_casting_mode = spec.rms_norm_casting_mode
                     _bind_forward(module, native_rms_norm_forward)
+                elif spec.rms_norm_kernel == "quack":
+                    module.variance_epsilon, module.offset = _norm_epsilon(module), spec.rms_norm_offset
+                    _bind_forward(module, quack_rms_norm_forward)
                 else:
                     _configure_liger_rms_norm(
                         module, offset=spec.rms_norm_offset, casting_mode=spec.rms_norm_casting_mode
@@ -246,6 +295,7 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
             elif name in spec.gated_rms_norm and getattr(type(module), _PATCHED_MARKER, None) != "gated_rms_norm":
                 _bridge_gated_norm(module)
                 _bind_forward(module, fused_gated_rms_norm_forward)
+                register_kernel_warmup(warm_fused_gated_rms_norms)
     if _glu_flag_on(flags):
         for module in model.modules():
             if type(module).__name__ not in spec.glu_mlp:
