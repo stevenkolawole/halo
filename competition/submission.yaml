@@ -70,17 +70,17 @@ run:
 result:
   metric: "tokens per second per GPU, from compare.py run"
   unit: "tokens/s/GPU"
-  baseline: null
-  value: null
+  baseline: 1434.4
+  value: 6758.5
   repeats: 3
-  seed: null
-  conditions: "PENDING: compare.py run nemotron-3.5-lightning-smpo-ep8 --base d18283633f241412d888c2d9a3c3858698be38bd --repeats 3 on 8 H200 (final window, 14 December). Before it, our own launcher around recording.py at 60 steps measured 2.70 times (0.931 against 2.517 s per step, 3 launches a side, logps inside the kit margin) with the masked scan behind a switch that this tree turns on by default."
+  seed: 42
+  conditions: "reference row nemotron-3.5-lightning-smpo-ep8 (scripts/benchmarks/reference/rows.yaml), 100 steps, head tree 58eaea5f8c4df3dd0ed4231d912a3a73b8c6025c on 8 H200 (uk-p5, 14 December), one discarded warm-up launch per side per point, 3 interleaved repeats per side, base d18283633f241412d888c2d9a3c3858698be38bd, gain 4.7118 (+371.18%): the geometric mean of the speedups of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every repeat: finite_loss, batch_digests, order, data, signals. None of these checks can see the optimizer update, so read the diff for any change to what a training step computes after step 1. Peak allocated GiB, base/head: seq 4k, batch 4 75.5/37.7. Median seconds from launch to the end of step 1, base/head: seq 4k, batch 4 61.5/73.5. Median seconds from launch to the start of the measured window, base/head: seq 4k, batch 4 72.4/75.7. Step-1 gradient norm, the base's median and range and the head's median, printed and not judged: seq 4k, batch 4 29.1 (29.1 to 29.1)/29.4. The update record, printed and not judged: the fewest parameters an optimizer step ran over while they held a gradient, base/head, and whether every repeat's optimizer steps matched the first base repeat's: seq 4k, batch 4 378/378, as the first base repeat."
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
   points:
-    - {label: "seq 4k, batch 4", baseline: null, value: null}
+    - {label: "seq 4k, batch 4", baseline: 1434.4, value: 6758.5}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
