@@ -231,6 +231,14 @@ def _pad_keys(part: dict, keys: int) -> dict:
     return {**part, "k_index": padded, "k_live": live, "max_seqlen_k": keys}
 
 
+def prefix_tree_tokens(tree: NodeTable) -> tuple[torch.Tensor, NodeTable]:
+    """The token indices a tree row of ``tree``'s runs forwards, its nodes laid end to end, and its node table with
+    offsets in that row."""
+    tokens = torch.from_numpy(_expand(list(zip(tree.starts.tolist(), tree.lengths.tolist(), strict=True))))
+    starts = np.concatenate([[0], np.cumsum(tree.lengths)[:-1]]).astype(np.int64)
+    return tokens, NodeTable(starts, tree.lengths, tree.parents)
+
+
 def build_prompt_resume_plan(
     lengths: list[int],
     keys: list[tuple[int, int] | None],
