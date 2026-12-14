@@ -53,6 +53,7 @@ from halo.models.attention.backend_setup import WARMUP_MIN_SEQ_LEN, tree_kernel_
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
 from halo.models.attention.layout import resolve_head_dim, resolve_num_key_value_heads
 from halo.models.attention.packed_position_ids import FlashInterfaceViewBase
+from halo.models.attention.prompt_states import PROMPT_STATES_KEY
 from halo.models.attention.sdpa_flex_sliding import SDPA_FLEX_SLIDING
 from halo.models.attention.selection import (
     FA4_DEDICATED_HEAD_DIM,
@@ -383,6 +384,20 @@ def _split_form(module, query, key, value, plan, *, dropout=0.0, scaling=None, s
     return _MergeAncestors.apply(out, lse, out_anc, lse_anc, index).unsqueeze(0), None
 
 
+def _prompt_states_attention(fn, module, query, key, value, attention_mask, plan, **kwargs):
+    """A recording forward keeps its prompts' keys and values and attends as it would; a resuming one places them
+    before its own keys, each continuation reading its prompt's."""
+    states = plan[PROMPT_STATES_KEY]
+    if "full" not in plan:
+        if states.recording:
+            states.record_keys(module.layer_idx, key, value)
+        return fn(module, query, key, value, attention_mask, **kwargs)
+    recorded_key, recorded_value = states.keys[module.layer_idx]
+    key, value = torch.cat([recorded_key, key], dim=2), torch.cat([recorded_value, value], dim=2)
+    part = plan["sliding"] if kwargs.get("sliding_window") is not None else plan["full"]
+    return _gather_form(fn, module, query, key, value, plan, part, **kwargs)
+
+
 class TreeAttentionRegistry(FlashInterfaceViewBase):
     """A plan without attention parts describes plain documents, which the stock interface isolates by itself.
     ``sdpa_flex_sliding`` reads the plan itself."""
@@ -396,6 +411,8 @@ class TreeAttentionRegistry(FlashInterfaceViewBase):
                 raise ValueError(
                     f"a sparse-attention tree plan reached the flash interface of {type(module).__name__}"
                 )
+            if plan is not None and PROMPT_STATES_KEY in plan:
+                return _prompt_states_attention(fn, module, query, key, value, attention_mask, plan, **kwargs)
             if plan is None or "full" not in plan:
                 return fn(module, query, key, value, attention_mask, **kwargs)
             if (stash := plan.get("kv_stash")) is not None:
@@ -422,6 +439,13 @@ def _tree_conv(conv):
         plan = kwargs.pop(TREE_ATTENTION_KEY, None)
         if plan is None:
             return conv(hidden_states, *args, **kwargs)
+        if PROMPT_STATES_KEY in plan:
+            states = plan[PROMPT_STATES_KEY]
+            if "conv" not in plan:
+                if states.recording:
+                    states.record_conv_inputs(hidden_states)
+                return conv(hidden_states, *args, **kwargs)
+            hidden_states = torch.cat([states.next_conv_inputs(plan), hidden_states], dim=2)
         part = plan["conv"]
         # The CUDA kernel reads seq_idx from channel-last memory only, hence the [B, T, C] view.
         behind = GatherTokens.apply(hidden_states.transpose(1, 2), part["index"], 1).transpose(1, 2)
@@ -449,10 +473,10 @@ def _install_projection_conv(attention_class: type, projection_class: type, conv
         plan = getattr(self, _PROJECTION_PLAN_ATTR, None)
         if plan is None:
             return projection_forward(self, hidden_states, *args, **kwargs)
-        if "conv" not in plan:
+        if PROMPT_STATES_KEY in plan or "conv" not in plan:
             raise ValueError(
                 f"{projection_class.__name__} convolves along the sequence, and this plan carries no path conv part "
-                f"for it (a pair-prompt plan does not). Turn the prompt sharing off for this model."
+                f"for it (prompt-state and pair-prompt plans do not). Turn the prompt sharing off for this model."
             )
         if any(arg is not None for arg in (*args, *kwargs.values())):
             raise ValueError(
@@ -473,6 +497,31 @@ def _host_bounds(bounds: tuple[int, ...]) -> torch.Tensor:
     return torch.tensor(bounds)
 
 
+def _prompt_states_recurrence(recurrence, plan, query, key, value, g, beta, kwargs):
+    """A recording forward scans as it would and keeps each prompt's end state; a resuming one starts each continuation
+    from its prompt's."""
+    states = plan[PROMPT_STATES_KEY]
+    if "conv" not in plan:
+        out = recurrence(query, key, value, g=g, beta=beta, **kwargs)
+        if states.recording:
+            states.record_scan_state(recurrence, query, key, value, g, beta, kwargs)
+        return out
+    kwargs = {name: arg for name, arg in kwargs.items() if name not in _RECURRENCE_STATE_ARGS}
+    out, _ = recurrence(
+        query,
+        key,
+        value,
+        g=g,
+        beta=beta,
+        initial_state=states.next_initial_state(plan, len(plan["cu_seqlens_host"]) - 1),
+        output_final_state=False,
+        cu_seqlens=plan["cu_seqlens_q"],
+        cu_seqlens_cpu=_host_bounds(plan["cu_seqlens_host"]),
+        **kwargs,
+    )
+    return out, None
+
+
 def _tree_recurrence(recurrence):
     """A delta-rule scan that runs a tree row one depth at a time, each node from its parent's final state."""
 
@@ -481,6 +530,8 @@ def _tree_recurrence(recurrence):
         plan = kwargs.pop(TREE_ATTENTION_KEY, None)
         if plan is None:
             return recurrence(query, key, value, g=g, beta=beta, **kwargs)
+        if PROMPT_STATES_KEY in plan:
+            return _prompt_states_recurrence(recurrence, plan, query, key, value, g, beta, kwargs)
         kwargs = {name: arg for name, arg in kwargs.items() if name not in _RECURRENCE_STATE_ARGS}
         if kwargs.get(_RECURRENCE_L2NORM_FLAG):
             # Per token, so once over the row is what every depth would compute. The kernel keys a
@@ -597,6 +648,16 @@ def _require_tree_family(model_config, *, prefix: bool = False) -> TreeFamily:
             f"are verified against every example run alone. A family joins by passing that test."
         )
     return family
+
+
+def reject_prompt_state_plans(model_config) -> None:
+    """Refuse a family whose projection convolves along the sequence: a prompt-state plan carries no conv part for it."""
+    family = _require_tree_family(model_config)
+    if family.projection_conv is not None:
+        raise ValueError(
+            f"model_type={getattr(text_config(model_config), 'model_type', None)!r} convolves inside "
+            f"{family.projection_conv.projection_attr}, and a prompt-state plan carries no conv part for it."
+        )
 
 
 def _conv_kernel(family: TreeFamily, config) -> int | None:
