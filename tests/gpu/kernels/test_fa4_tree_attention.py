@@ -22,14 +22,18 @@ from halo.models.attention.tree import (
     TREE_ATTN_IMPLEMENTATIONS,
     TREE_FAMILIES,
     TreeFamily,
-    _GatherTokens,
     _on_device,
     install_tree_attention,
     resolve_tree_plan_options,
     warm_recurrent_mixer_kernels,
     warm_split_form_kernels,
 )
-from halo.models.attention.tree_plan import TREE_ATTENTION_KEY, build_node_table, build_tree_attention_plan
+from halo.models.attention.tree_plan import (
+    TREE_ATTENTION_KEY,
+    GatherTokens,
+    build_node_table,
+    build_tree_attention_plan,
+)
 from tests.common.attention_kernels import kernel_calls
 from tests.common.harness import gpu_test_main, skip_unless_blackwell
 from tests.common.numerics import fro_rel_err, max_abs_rel_err
@@ -195,7 +199,7 @@ def _gather_accumulation_errors() -> tuple[float, float]:
     upstream = torch.randn(len(index), 2, 64, device="cuda", dtype=torch.bfloat16, generator=generator)
     truth = torch.zeros(keys.shape, device="cuda").index_add_(0, index, upstream.float())
     errors = []
-    for gather in (lambda: keys.index_select(0, index), lambda: _GatherTokens.apply(keys, index, 0)):
+    for gather in (lambda: keys.index_select(0, index), lambda: GatherTokens.apply(keys, index, 0)):
         keys.grad = None
         gather().backward(upstream)
         errors.append(max_abs_rel_err(keys.grad, truth))

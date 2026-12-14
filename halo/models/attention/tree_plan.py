@@ -1,5 +1,6 @@
-"""The tree-attention plan of a tree-packed row: its nodes, recovered from two per-token layout columns, and the index
-tensors giving every token its own root-to-leaf path. Nodes are depth-first, so ancestors precede a node."""
+"""The tree-attention plan of a tree-packed row: its nodes, recovered from two per-token layout columns, the index
+tensors giving every token its own root-to-leaf path, and the gather that reads them. Nodes are depth-first, so ancestors
+precede a node."""
 
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -17,6 +18,27 @@ FULL_ATTENTION_FORMS = get_args(FullAttentionForm)
 # The gather form repeats a prefix once per node below it, so a wide tree gathers fan-out x prefix keys, and a GQA
 # backward expands its key and value gradients to every query head.
 GATHER_KEYS_PER_CALL = 1 << 19
+
+
+class GatherTokens(torch.autograd.Function):
+    """``index_select`` whose backward sums a token's copies in fp32. Accumulated in bf16 by the stock backward, a
+    shared token's gradient is percents off at a fan-out of fifteen."""
+
+    @staticmethod
+    def forward(ctx, states, index, dim):
+        ctx.save_for_backward(index)
+        ctx.dim, ctx.shape, ctx.dtype = dim, states.shape, states.dtype
+        return states.index_select(dim, index)
+
+    @staticmethod
+    def backward(ctx, grad):
+        (index,) = ctx.saved_tensors
+        summed = torch.zeros(ctx.shape, dtype=torch.float32, device=grad.device)
+        # A call's worth at a time, as the gathered gradient can be many times the row.
+        for start in range(0, index.numel(), GATHER_KEYS_PER_CALL):
+            piece = index[start : start + GATHER_KEYS_PER_CALL]
+            summed.index_add_(ctx.dim, piece, grad.narrow(ctx.dim, start, piece.numel()).float())
+        return summed.to(ctx.dtype), None, None
 
 
 def resolve_node_depths(parents: Iterable[int]) -> list[int]:
@@ -104,6 +126,72 @@ def _behind_tail(
             for above, run in zip(ancestors, runs, strict=True)
         ]
     )
+
+
+def _conv_part(ancestors: list[list[tuple[int, int]]], runs: list[tuple[int, int]], conv_kernel: int) -> dict:
+    """Each node's last ``conv_kernel - 1`` path tokens and its own, one conv document each, and where its own sit."""
+    behind = _behind_tail(ancestors, runs, conv_kernel - 1)
+    bounds = behind["cu_seqlens_k"].long()
+    return {
+        "index": behind["k_index"],
+        "seq_idx": torch.arange(len(runs), dtype=torch.int32).repeat_interleave(bounds.diff())[None],
+        "own": torch.from_numpy(
+            _expand([(end - length, length) for end, (_, length) in zip(bounds[1:].tolist(), runs, strict=True)])
+        ),
+    }
+
+
+def _padded_runs(runs: list[tuple[int, int]]) -> tuple[torch.Tensor, torch.Tensor]:
+    """Row positions of each run, one run per line padded with its first position, and which entries are real."""
+    width = max(length for _, length in runs)
+    steps = torch.arange(width)
+    lengths = torch.tensor([length for _, length in runs])
+    starts = torch.tensor([start for start, _ in runs])
+    real = steps[None] < lengths[:, None]
+    return torch.where(real, starts[:, None] + steps[None], starts[:, None]), real
+
+
+def _prefix_state_part(lengths: list[int], prefixes: list[tuple[int, int]]) -> dict:
+    """For a Mamba-2 scan: each sequence its own document (``seq_idx``), and for those that continue a prefix the
+    prefix's positions and their own (padded, with masks), so a scan state can be carried from one into the other."""
+    runs = [(sum(lengths[:i]), length) for i, length in enumerate(lengths)]
+    continued = [i for i, (_, length) in enumerate(prefixes) if length > 0]
+    part: dict = {
+        "seq_idx": torch.arange(len(lengths), dtype=torch.int32).repeat_interleave(torch.tensor(lengths))[None]
+    }
+    if continued:
+        part["prefix"], part["prefix_real"] = _padded_runs([prefixes[i] for i in continued])
+        part["own"], part["own_real"] = _padded_runs([runs[i] for i in continued])
+    return part
+
+
+def build_prefix_attention_plan(
+    lengths: list[int],
+    prefixes: list[tuple[int, int]],
+    *,
+    sliding_window: int | None,
+    conv_kernel: int | None = None,
+) -> dict:
+    """For a row of sequences ``lengths`` long, where sequence ``i`` continues the earlier tokens ``prefixes[i]`` names
+    as ``(start, length)``. One attention call per layer, as on a row of separate sequences. ``leaf_count`` as in
+    :func:`build_tree_attention_plan`. With ``conv_kernel``, a Mamba-2 family's ``conv`` and ``prefix_state`` parts."""
+    runs = [(sum(lengths[:i]), length) for i, length in enumerate(lengths)]
+    ancestors = [[prefix] for prefix in prefixes]
+    leaf_count = torch.ones(sum(lengths), dtype=torch.int64)
+    for start, length in prefixes:
+        leaf_count[start : start + length] += 1
+    plan = {
+        "cu_seqlens_q": torch.tensor([0, *np.cumsum(lengths)], dtype=torch.int32),
+        "max_seqlen_q": max(lengths),
+        "leaf_count": leaf_count,
+        "full": _behind_tail(ancestors, runs, None),
+    }
+    if sliding_window is not None:
+        plan["sliding"] = _behind_tail(ancestors, runs, sliding_window - 1)
+    if conv_kernel is not None:
+        plan["conv"] = _conv_part(ancestors, runs, conv_kernel)
+        plan["prefix_state"] = _prefix_state_part(lengths, prefixes)
+    return plan
 
 
 def _with_call_chunks(part: dict, node_lengths: np.ndarray) -> dict:
@@ -223,14 +311,6 @@ def build_tree_attention_plan(
                 **_varlen([[*ancestors[parent], runs[parent]] for parent in children]),
             }
     if conv_kernel is not None:
-        behind = _behind_tail(ancestors, runs, conv_kernel - 1)
-        bounds = behind["cu_seqlens_k"].long()
-        plan["conv"] = {
-            "index": behind["k_index"],
-            "seq_idx": torch.arange(len(runs), dtype=torch.int32).repeat_interleave(bounds.diff())[None],
-            "own": torch.from_numpy(
-                _expand([(end - length, length) for end, (_, length) in zip(bounds[1:].tolist(), runs, strict=True)])
-            ),
-        }
+        plan["conv"] = _conv_part(ancestors, runs, conv_kernel)
         plan["levels"], plan["depth_order"], plan["restore"] = _levels(runs, parents)
     return plan
