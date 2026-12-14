@@ -134,6 +134,24 @@ def test_the_trainer_refuses_an_image_batch_its_chunked_path_would_cut(tmp_path)
         _construct(tmp_path, model, processor, chunked=True, batch_size=2)
 
 
+def test_an_image_run_keeps_its_padded_batches(tmp_path, monkeypatch):
+    """On a backend and a family whose text rows are packed: a flattened row carries no pixels."""
+    monkeypatch.setattr(OfflineGRPOTrainer, "_precompute_reference_logps", lambda self, dataset, name: dataset)
+    processor = tiny_processor(VLM_PROCESSOR)
+    model = qwen3_vl_policy(processor, attn="flash_attention_4")
+    trainer = OfflineGRPOTrainer(
+        model=model,
+        args=_args(tmp_path, chunked=False, evaluate=False),
+        train_dataset=Dataset.from_list(_GROUPS),
+        processing_class=processor,
+        parallelism_config=ParallelismConfig(),
+        moe_balancing="none",
+        resume_checkpoint=None,
+        is_vlm=True,
+    )
+    assert trainer.args.per_device_train_batch_size > 1 and not trainer._packs_rows
+
+
 def test_the_trainer_refuses_an_image_batch_its_reference_would_cut(tmp_path):
     """The policy scores the batch whole; the reference, on another backend, would score it one row at a time."""
     processor = tiny_processor(VLM_PROCESSOR)

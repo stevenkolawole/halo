@@ -218,7 +218,7 @@ the GPU. PyTorch's NCCL flight recorder names the collective a rank missed. Both
 
 Halo refuses one class of hang up front. When the ranks disagree on an EP, timeout, save, attention,
 matmul-precision or weight-sync variable, distributed setup raises `Rank-uniform toolkit environment` before the
-weight load. The variables are `HALO_EP_CAPACITY_DEDUP`, the DeepEP wire parameters, `HALO_GRAD_BUCKET_MB`,
+weight load. The variables are `HALO_EP_CAPACITY_DEDUP`, `HALO_EP_EXPERT_PLACEMENT`, the DeepEP wire parameters, `HALO_GRAD_BUCKET_MB`,
 `HALO_CHECKPOINT_WRITE_THREADS`, `HALO_CHECKPOINT_WRITERS_PER_NODE`, `DIST_NCCL_TIMEOUT_MINUTES`, `DIST_STORE_TIMEOUT_HOURS`,
 `DIST_FS_PROBE_TIMEOUT_SECONDS`, `FLASH_ATTENTION_DETERMINISTIC`, `HALO_FLEX_SLIDING`,
 `HALO_FP32_MATMUL_PRECISION`, `HALO_WEIGHT_SYNC_GATHER_AHEAD` and `HALO_WEIGHT_SYNC_PARITY_PROBE`. Without the check, a per-node

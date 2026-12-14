@@ -888,6 +888,22 @@ TINY_MINISTRAL3_VLM_FAMILY = TinyFamily(
     load_class=AutoModelForImageTextToText,
 )
 
+# One tiny model per decoder family the rosters above build, text towers alone where a family also ships a multimodal
+# wrapper of the same tower; a composite stands in where it is the family's only class. The cross-family lever tests
+# sweep it, so a shared optimization is checked on every family it serves.
+TINY_FAMILY_ROSTER: dict[str, TinyFamily] = {
+    **TINY_DENSE_FAMILIES,
+    **TINY_SLIDING_DENSE_FAMILIES,
+    **TINY_DENSE_ATTENTION_FAMILIES,
+    "gemma": TINY_GEMMA_FAMILY,
+    "llama4": TINY_LLAMA4_FAMILY,
+    "minimax_m3_vl": TINY_UNWRAPPED_COMPOSITE_FAMILIES["minimax_m3_vl"],
+    "ministral3": TINY_MINISTRAL3_VLM_FAMILY,
+    "mixtral": TINY_UNWRAPPED_MOE_FAMILY,
+    "qwen3_vl": TINY_QWEN3_VL_FAMILY,
+    **TINY_MOE_FAMILIES,
+}
+
 
 def randomized_weights(after: Callable[[PreTrainedModel], None] | None = None) -> Callable[[PreTrainedModel], None]:
     """A checkpoint ``edit`` that widens every matrix's init, so a document leaking into the next reads well above bf16

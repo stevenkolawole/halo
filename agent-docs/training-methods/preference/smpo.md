@@ -51,9 +51,27 @@ output_dir: checkpoints/smpo-gptoss-20b-tulu3-prefmix-ep
 
 `max_length` is the total budget, and `null` or a non-positive value resolves it to the context window. [SMPOConfig](../../reference/configuration-reference.md#smpoconfig) gives how it splits into the prompt and completion shares and how each one truncates.
 
-`padding_free` is SMPO's one multi-document row, so `allow_cross_document_linear_attention` without it raises. It needs a varlen Flash Attention kernel and raises on anything else, including the `sdpa` the script defaults to off Blackwell (and for a remote-code checkpoint) under `reset_sinks: true` outside CP. It is also incompatible with CP, PP and VLM runs.
-
 Under PP the percentile clips are refused, since a quantile over the whole batch half changes with the microbatch split: set `lower_clip_percentile: null` and leave `upper_clip_percentile` unset; `min_log_prob` stays. PP also rejects VLM runs and PEFT ([Rejected combinations](../../parallelism/pipeline-parallelism.md#rejected-combinations)).
+
+### Flattened batches
+
+A padded batch sends its padding through every layer. With `padding_free` unset, the trainer flattens each batch into one row of its real tokens instead, and rank 0 logs the choice once. The batch stays padded, and the line gives the reason, for:
+
+- VLM runs, and runs under CP, PP, TP, `torch_compile` or `neftune_noise_alpha`;
+- a remote-code model, and a family outside [Document isolation under packing](../../data/collators.md#document-isolation-under-packing), one with conv or linear-attention layers, one whose attention reads a token's index in its row (Ministral 3 and Mistral 4 only when `max_length` passes the position where their query scale starts), and one `padding_free: true` refuses;
+- a caller's own `data_collator`, which may not pad prompts on the left;
+- an attention backend other than FA2, FA3 or FA4;
+- a router under the bias update, whose load counts include padding tokens.
+
+Where [tree attention](../../optimization/tree-packing.md#attention) is verified for the model, the flattened row also holds each pair's prompt once: the chosen row in full, then the rejected row from its last prompt token on, which predicts the first rejected token. The rejected part reads the rest of the prompt in the chosen row and never the chosen answer. Every layer still makes one attention call, with that prompt's keys gathered a second time in front of the rejected part (`share_pair_prompts`, `halo/data/collators/smpo.py`). Other models, and runs with `train_sinks`, repeat the prompt, and rank 0 logs why. The `moe/*` load metrics count a shared prompt once per answer, as the repeated one counts. They leave out the padding that a padded batch counts, so they differ from a `padding_free: false` run. The idea is prefix sharing for paired preference training ([arXiv 2410.20305](https://arxiv.org/abs/2410.20305)).
+
+Where the config asks for SDPA, FlashAttention 2 runs on the host and the model has no head wider than 256 and no softcap, the trainer switches the model to FlashAttention 2 before it decides, so the batch flattens and shares its prompts there too; SDPA would need a dense block mask over the whole row. A batch that stays padded keeps SDPA. KTO and DPO switch the same way (`varlen_in_place_of_sdpa`, `halo/trainers/preference/pair_rows.py`).
+
+A batch the trainer chose to flatten computes vocabulary logits only at the positions that predict an answer token, through the model's `logits_to_keep`. The loss and the logged metrics read no other logits.
+
+With several ranks and more than one pair per rank, a batch that shares its prompts is also evened out across ranks, for full weights with every expert on each rank or all ranks in one EP group, since the ranks meet in every MoE layer and the one with the longest pairs holds up the rest. Each step a plan made from the pair lengths gives every pair's forward to a rank, longest pair first. The rank that ran a pair returns its tokens' log-probs to the pair's owner, which clips and computes its loss over its own pairs as before (`halo/trainers/preference/moved_pairs.py`). The logged metrics are the owner's too. Every pair stays at home when the plan takes less than 5% off the slowest rank's tokens, when a rank's batch is short, and in evaluation.
+
+`padding_free: false` always pads. `true` flattens, with each prompt repeated per answer, or raises: it is SMPO's one explicit multi-document row, so `allow_cross_document_linear_attention` without it raises. It needs a varlen Flash Attention kernel and raises on anything else, including the `sdpa` the script defaults to off Blackwell (and for a remote-code checkpoint) under `reset_sinks: true` outside CP. It is also incompatible with CP, PP and VLM runs.
 
 Attention isolates each row of the flattened batch through `position_ids`, and so does Zaya's CCA. The LFM-2 and GatedDeltaNet (Qwen3-Next) conv / linear-attention mixers get the segment markers the SFT collators emit, and a GatedDeltaNet model is refused without the `causal_conv1d` / `fla` kernels that read them. Ring's Lightning Attention-2 layers read no marker and would carry state from each row into the next, across the chosen / rejected split too. So the trainer refuses `padding_free` on such layers unless `allow_cross_document_linear_attention: true`, as the SFT collators do. See [Document isolation under packing](../../data/collators.md#document-isolation-under-packing).
 

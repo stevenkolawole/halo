@@ -282,6 +282,16 @@ def test_every_launch_config_keeps_its_ratio_room():
             assert config.keys >= kernel.MIN_DOT_EXTENT
 
 
+@pytest.mark.parametrize(
+    ("major_minor", "tuned"), [((9, 0), False), ((10, 0), True), ((10, 3), True), ((12, 0), False)]
+)
+def test_only_sm100_and_sm103_take_the_tuned_launch_config(major_minor, tuned, monkeypatch):
+    """B200 and B300 launch the SM 10 tiles; Hopper and the RTX PRO 6000 (SM 12) launch the default ones."""
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: major_minor)
+    expected = kernel.LAUNCH_CONFIGS[10] if tuned else kernel.DEFAULT_LAUNCH_CONFIG
+    assert kernel.launch_configs(torch.device("cuda", 0)) == expected
+
+
 @pytest.mark.parametrize("groups", [1, 16, 17, 128])
 def test_group_tile_fits_the_group_in_a_dot_tile(groups):
     tile = kernel.group_tile(groups)

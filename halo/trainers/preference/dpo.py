@@ -51,6 +51,7 @@ from halo.trainers.parallelism.pipeline_rules import (
     reject_pp_ref_model,
 )
 from halo.trainers.preference.chunked_dpo import CHUNKED_DPO_SCORER, DPO_SCORER_KEY, ChunkedDPOScoringMixin
+from halo.trainers.preference.flat_dpo import FlatDPOMixin
 from halo.trainers.preference.preference_rules import reject_dpo_pp_objective
 from halo.trainers.preference.trl_preference import TRLPreferenceMixin
 from halo.trainers.trl_dataset_prep import TRLDatasetPrepMixin
@@ -116,7 +117,7 @@ def _resolve_turn_end_configs(model, args) -> tuple:
 
 
 class DistributedDPOTrainer(
-    ChunkedDPOScoringMixin, TRLPreferenceMixin, DistributedTrainerMixin, TRLDatasetPrepMixin, DPOTrainer
+    ChunkedDPOScoringMixin, FlatDPOMixin, TRLPreferenceMixin, DistributedTrainerMixin, TRLDatasetPrepMixin, DPOTrainer
 ):
     _tag_names = ["trl", "dpo"]
 

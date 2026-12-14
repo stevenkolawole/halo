@@ -18,6 +18,7 @@ from fla.ops.common.backends.tilelang import CommonTileLangBackend
 from halo.kernels import gated_delta_backward
 from halo.kernels.fla_launch import apply_fla_launch_options
 from halo.kernels.gated_delta_backward import (
+    PinnedTritonGatedBackwardBackend,
     TorchGatedBackwardBackend,
     chunk_bwd_dqkwg_torch,
     uses_torch_gated_backward,
@@ -296,6 +297,7 @@ def test_load_names_the_torch_backward_for_rings_lightning_attention(
     assert declares_linear_layer_groups(model.config) is groups
     monkeypatch.setattr(finalization, "is_global_main_process", lambda: main)
     monkeypatch.setattr(finalization, "_warned_torch_gated_backward", set())
+    monkeypatch.setattr(finalization, "uses_pinned_gated_backward", lambda: False)  # the torch backward's case
     monkeypatch.setattr(fla_backends, "_DISPATCH_DISABLED", False)
     _set_fla_flags(monkeypatch, **{**HOPPER_TRITON_3_6, "IS_NVIDIA_HOPPER": hopper})
     with caplog.at_level(logging.WARNING, logger=finalization.__name__):
@@ -531,6 +533,70 @@ def test_gradients_match_the_token_by_token_rule(batch, length, heads, value_hea
     assert set(got) == set(reference)
     for name, expected in reference.items():
         torch.testing.assert_close(got[name], expected, rtol=1e-10, atol=1e-10, msg=lambda m, n=name: f"d{n}: {m}")
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def test_the_pinned_kernel_comes_between_tilelang_and_torch():
+    apply_fla_launch_options()
+    order = [backend.backend_type for backend in fla_backends._get_operation_registry("common")._get_sorted_backends()]
+    assert (
+        order.index(CommonTileLangBackend.backend_type) < order.index("halo_triton_pinned") < order.index("halo_torch")
+    )
+
+
+class _OnCuda(torch.Tensor):
+    """A CPU tensor that answers is_cuda, for the verifier's device rule."""
+
+    @property
+    def is_cuda(self):
+        return True
+
+
+@pytest.mark.parametrize(
+    ("flags", "triton_release", "head", "on_gpu", "gated", "accepted"),
+    [
+        (HOPPER_TRITON_3_6, None, 128, True, True, True),
+        (HOPPER_TRITON_3_6, "3.5.1", 128, True, True, False),
+        (HOPPER_TRITON_3_6, None, 256, True, True, False),
+        (HOPPER_TRITON_3_6, None, 64, True, True, False),
+        (HOPPER_TRITON_3_6, None, 128, False, True, False),
+        (HOPPER_TRITON_3_6, None, 128, True, False, False),
+        ({**HOPPER_TRITON_3_6, "TRITON_ABOVE_3_7_1": True}, None, 128, True, True, False),
+    ],
+    ids=["measured_case", "other_triton", "wide_heads", "narrow_heads", "cpu", "no_gate", "triton_3_7_1"],
+)
+def test_the_pinned_kernel_takes_only_the_measured_case(
+    monkeypatch, flags, triton_release, head, on_gpu, gated, accepted
+):
+    _set_fla_flags(monkeypatch, **flags)
+    monkeypatch.setattr(
+        gated_delta_backward, "_PINNED_TRITON", triton.__version__ if triton_release is None else triton_release + "x"
+    )
+    k = torch.zeros(1, 4, 1, head)
+    call = {
+        "q": k,
+        "k": k.as_subclass(_OnCuda) if on_gpu else k,
+        "v": torch.zeros(1, 4, 1, head),
+        "do": None,
+        "h": None,
+        "dh": None,
+    }
+    call["g"] = torch.zeros(1, 4, 1) if gated else None
+    verdict, _ = PinnedTritonGatedBackwardBackend().chunk_bwd_dqkwg_verifier(**call)
+    assert verdict is accepted
+
+
+def test_no_fallback_warning_where_the_pinned_kernel_serves(monkeypatch, caplog):
+    monkeypatch.setattr(finalization, "is_global_main_process", lambda: True)
+    monkeypatch.setattr(finalization, "uses_torch_gated_backward", lambda: True)
+    monkeypatch.setattr(finalization, "uses_pinned_gated_backward", lambda: True)
+    monkeypatch.setattr(finalization, "_warned_torch_gated_backward", set())
+    with caplog.at_level(logging.WARNING, logger=finalization.__name__):
+        finalization._warn_on_torch_gated_backward(_gated_delta_model())
+    assert not caplog.records
 
 
 if __name__ == "__main__":
