@@ -706,9 +706,9 @@ def test_a_padding_free_row_takes_the_markers_on_flash(patched):
     assert batch["cu_seq_lens_q"].tolist() == [0, 3, 5, 9]
 
 
-def test_multi_document_rows_pass_the_gates_with_tree_packing_still_refused():
-    """The predicate reads any marker now, so what a marker does not open must stay shut: other Mamba families, tree
-    packing."""
+def test_multi_document_rows_pass_the_gates_and_tree_packing_reads_the_conv_width():
+    """The predicate reads any marker now, so what a marker does not open must stay shut: other Mamba families. Tree
+    packing, admitted through the tree oracle, sizes its conv context from the config."""
     config = NemotronHConfig(**TINY_NEMOTRON_H_CONFIG)
     for mode in ("packing", "padding_free"):
         reject_multi_document_rows(
@@ -720,8 +720,11 @@ def test_multi_document_rows_pass_the_gates_with_tree_packing_still_refused():
             varlen_rows=True,
         )
     reject_pipeline_packed_rows(config)
-    with pytest.raises(ValueError, match="tree packing is not available"):
-        resolve_tree_plan_options(config)
+    assert resolve_tree_plan_options(config) == {
+        "sliding_window": None,
+        "conv_kernel": config.conv_kernel,
+        "sparse_attention": False,
+    }
 
     jamba = JambaConfig()
     assert segment_markers_for(jamba).seq_idx is False

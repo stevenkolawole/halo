@@ -35,6 +35,7 @@ from halo.models.introspection.config_access import text_config
 from tests.common.tiny_models import (
     TINY_DENSE_ATTENTION_FAMILIES,
     TINY_DENSE_FAMILY,
+    TINY_FAMILY_ROSTER,
     TINY_GEMMA_FAMILY,
     TINY_LLAMA4_FAMILY,
     TINY_MINISTRAL3_VLM_FAMILY,
@@ -80,6 +81,7 @@ FAMILIES = {
     "mistral4": (TINY_MOE_FAMILIES["mistral4"], {"vocab_size": VOCAB}),
     "ministral3": (TINY_MINISTRAL3_VLM_FAMILY, {}),
     "mixtral": (TINY_UNWRAPPED_MOE_FAMILY, {"sliding_window": WINDOW}),
+    "nemotron_h": (TINY_FAMILY_ROSTER["nemotron_h"], {"vocab_size": VOCAB}),
     "muse_glimmer_text": (TINY_MUSE_GLIMMER_FAMILY, {"sliding_window": WINDOW}),
     "muse_spark_text": (TINY_MOE_FAMILIES["muse_spark"], {"sliding_window": WINDOW}),
     "olmo3": (TINY_SLIDING_DENSE_FAMILIES["olmo3"], {"sliding_window": WINDOW, "vocab_size": VOCAB}),
@@ -92,6 +94,15 @@ FAMILIES = {
     "gemma": (TINY_GEMMA_FAMILY, {}),
     "gemma2": (TINY_DENSE_ATTENTION_FAMILIES["gemma2"], {"sliding_window": WINDOW}),
     "gemma3_text": (TINY_DENSE_ATTENTION_FAMILIES["gemma3_text"], {"sliding_window": WINDOW}),
+    "gemma4_text": (
+        TINY_FAMILY_ROSTER["gemma4_text"],
+        {
+            "sliding_window": WINDOW,
+            "vocab_size": VOCAB,
+            "num_hidden_layers": 4,
+            "layer_types": ["sliding_attention", "full_attention"] * 2,
+        },
+    ),
     "llama4_text": (TINY_LLAMA4_FAMILY, {"vocab_size": VOCAB, "no_rope_layers": [1, 0]}),
     "qwen3_next": (TINY_MOE_FAMILIES["qwen3_next"], {"num_hidden_layers": 4}),
     "qwen3_vl_text": (TINY_QWEN3_VL_FAMILY, {}),
