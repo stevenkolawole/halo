@@ -61,6 +61,7 @@ FAMILIES = {
     "cohere2_moe": (TINY_MOE_FAMILIES["cohere2_moe"], {"sliding_window": WINDOW}),
     "glm4_moe_lite": (TINY_MOE_FAMILIES["glm4_moe_lite"], {}),
     "laguna": (TINY_MOE_FAMILIES["laguna"], {"sliding_window": WINDOW}),
+    "lfm2_moe": (TINY_MOE_FAMILIES["lfm2_moe"], {}),
     "llama": (TINY_DENSE_ATTENTION_FAMILIES["llama"], {}),
     "mistral": (TINY_DENSE_ATTENTION_FAMILIES["mistral"], {"sliding_window": WINDOW}),
     "mistral4": (TINY_MOE_FAMILIES["mistral4"], {"vocab_size": VOCAB}),
@@ -82,7 +83,7 @@ FAMILIES = {
     "minimax_m3_vl_text": (TINY_UNWRAPPED_COMPOSITE_FAMILIES["minimax_m3_vl"], {}),
     "qwen3_next": (TINY_MOE_FAMILIES["qwen3_next"], {"num_hidden_layers": 4}),
     "qwen3_vl_text": (TINY_QWEN3_VL_FAMILY, {}),
-    "step3p5": (TINY_MOE_FAMILIES["step3p7"], {}),
+    "step3p5": (TINY_MOE_FAMILIES["step3p7"], {"sliding_window": WINDOW}),
 }
 # Every family under the split form with a reentrant checkpoint and the gather form with a non-reentrant one, and the
 # gather form's no-grad first pass of a reentrant checkpoint once.
@@ -190,7 +191,7 @@ def _install(model, monkeypatch, form: str) -> TreeFamily:
     family = TREE_FAMILIES[text_config(model.config).model_type]
     replaced = ["ALL_ATTENTION_FUNCTIONS"]
     if family.stateful is not None:
-        replaced += [family.stateful.conv, family.stateful.recurrence]
+        replaced += [name for name in (family.stateful.conv, family.stateful.recurrence) if name is not None]
     for name in replaced:
         monkeypatch.setattr(family.module, name, getattr(family.module, name))
     # The segment-aware kernels are CUDA builds; on CPU the toolkit's own routes stand in for them.
@@ -562,7 +563,7 @@ def test_the_key_gather_sums_a_shared_tokens_gradient_in_fp32():
     ("tiny_family", "attn", "form", "match"),
     [
         pytest.param(
-            TINY_MOE_FAMILIES["lfm2_moe"], "flash_attention_4", "split", "not available for model_type", id="family"
+            TINY_MOE_FAMILIES["deepseek_v4"], "flash_attention_4", "split", "not available for model_type", id="family"
         ),
         pytest.param(TINY_MOE_FAMILIES["gpt_oss"], "eager", "split", "is verified on", id="backend"),
         pytest.param(TINY_MOE_FAMILIES["gpt_oss"], "flash_attention_3", "gather", "is verified on", id="fa3"),

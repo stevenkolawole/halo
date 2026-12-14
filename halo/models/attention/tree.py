@@ -20,6 +20,7 @@ from transformers.models.glm4_moe_lite import modeling_glm4_moe_lite
 from transformers.models.glm5_next import modeling_glm5_next
 from transformers.models.gpt_oss import modeling_gpt_oss
 from transformers.models.laguna import modeling_laguna
+from transformers.models.lfm2_moe import modeling_lfm2_moe
 from transformers.models.llama import modeling_llama
 from transformers.models.llama4 import modeling_llama4
 from transformers.models.minimax_m3_vl import modeling_minimax_m3_vl
@@ -84,11 +85,12 @@ _RECURRENCE_WARMUP_DEPTH = 3
 
 @dataclass(frozen=True)
 class _StatefulMixer:
-    """``conv`` and ``recurrence`` are module-level functions of the modeling module; ``mixer_class`` is the mixer's
-    class where ``layer_attr`` also holds the family's softmax layers."""
+    """``conv`` and ``recurrence`` are module-level functions of the modeling module, ``recurrence`` ``None`` for a
+    mixer that is a convolution alone; ``mixer_class`` is the mixer's class where ``layer_attr`` also holds the family's
+    softmax layers."""
 
     conv: str
-    recurrence: str
+    recurrence: str | None
     layer_attr: str
     conv_kernel_field: str
     mixer_class: type | None = None
@@ -118,6 +120,10 @@ _KIMI_DELTA_ATTENTION = _StatefulMixer(
     mixer_class=modeling_glm5_next.Glm5NextTextLinearAttention,
 )
 
+_SHORT_CONV = _StatefulMixer(
+    conv="causal_conv1d_fn", recurrence=None, layer_attr="conv", conv_kernel_field="conv_L_cache"
+)
+
 # Verified against every example run alone; the CPU tree-attention oracle and the sparse-attention test sweep it.
 TREE_FAMILIES = {
     "cohere2": TreeFamily(modeling_cohere2),
@@ -131,6 +137,7 @@ TREE_FAMILIES = {
     ),
     "gpt_oss": TreeFamily(modeling_gpt_oss),
     "laguna": TreeFamily(modeling_laguna),
+    "lfm2_moe": TreeFamily(modeling_lfm2_moe, _SHORT_CONV),
     "llama": TreeFamily(modeling_llama),
     "llama4_text": TreeFamily(modeling_llama4),
     "minimax_m3_vl_text": TreeFamily(modeling_minimax_m3_vl),
@@ -528,7 +535,11 @@ def reject_unsupported_tree_attention(
                 f"heads run, takes no gradient for it. Set tree_full_attention: gather."
             )
     if family.stateful is not None:
-        require_linear_attention_kernels(getattr(text_config(model_config), "model_type", None), "tree_packing")
+        require_linear_attention_kernels(
+            getattr(text_config(model_config), "model_type", None),
+            "tree_packing",
+            conv_only=family.stateful.recurrence is None,
+        )
     if family.sparse is not None:
         reject_unfoldable_tree_options(model_config, lora_target_modules, quantization_config)
 
@@ -552,7 +563,8 @@ def install_tree_attention(model, full_form: FullAttentionForm) -> None:
     module.ALL_ATTENTION_FUNCTIONS = TreeAttentionRegistry(module.ALL_ATTENTION_FUNCTIONS)
     if family.stateful is not None:
         for name, wrap in ((family.stateful.conv, _tree_conv), (family.stateful.recurrence, _tree_recurrence)):
-            setattr(module, name, wrap(getattr(module, name)))
+            if name is not None:
+                setattr(module, name, wrap(getattr(module, name)))
     if family.sparse is not None:
         patch_layer_forward(family.sparse, tree_sparse_forward(family.sparse.forward))
     if is_global_main_process():
@@ -601,7 +613,7 @@ def warm_split_form_kernels(model_config, *, dtype: torch.dtype) -> None:
 def warm_recurrent_mixer_kernels(model, *, dtype: torch.dtype) -> None:
     """Compiles the recurrence kernels that take and return a state. A no-op for a family without one."""
     stateful = _require_tree_family(model.config).stateful
-    if stateful is None:
+    if stateful is None or stateful.recurrence is None:
         return
     config = text_config(model.config)
     mixer = copy.deepcopy(_decoder_layer_modules(model, stateful.layer_attr, stateful.mixer_class)[0]).to(dtype)
