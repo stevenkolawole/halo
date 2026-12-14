@@ -21,10 +21,12 @@ from halo.callbacks.moe_metrics import MoEMetricsCallback
 from halo.configs.preference import SMPOConfig
 from halo.data.collators.smpo import DataCollatorForSMPO
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.models import segment_markers
 from halo.models.attention import sdpa_flex_sliding
 from halo.models.attention.gpt_oss_sinks import neutralized_sink_value
 from halo.models.attention.sdpa_flex_sliding import SDPA_FLEX_SLIDING
 from halo.models.attention.selection import FLASH_MAX_HEAD_DIM, effective_attn_implementation
+from halo.models.attention.tree import TREE_FAMILIES
 from halo.models.introspection.config_access import text_config
 from halo.trainers.preference import smpo as smpo_module
 from halo.trainers.preference.moved_pairs import plan_pairs
@@ -33,8 +35,9 @@ from halo.trainers.preference.smpo import SMPOTrainer
 from scripts.benchmarks.reference.recording import batch_digest, count_batch, layout_digest
 from tests.common.fake_cuda import efficient_attention_backward, efficient_attention_forward
 from tests.common.flex_sliding import flex_sliding_kernels_on_cpu
+from tests.common.gated_delta_segments import install_segment_kernel_stand_in
 from tests.common.gloo import run_gloo_ranks
-from tests.common.packed_flash_varlen import flash_here
+from tests.common.packed_flash_varlen import flash_here, install_reference_flash
 from tests.common.tiny_models import (
     TINY_DENSE_ATTENTION_FAMILIES,
     TINY_DENSE_FAMILIES,
@@ -176,7 +179,7 @@ def _assert_same_step(actual, expected, value_tol: float = VALUE_TOL) -> None:
 
 
 def _assert_same_gradients(grads, expected) -> None:
-    assert grads.keys() == expected.keys() and any(".mlp." in name for name in grads)
+    assert grads.keys() == expected.keys() and any(".mlp." in name or ".mixer." in name for name in grads)
     for name, grad in expected.items():
         gap = (grads[name] - grad).abs().max().item() / max(grad.abs().max().item(), 1e-12)
         assert gap <= GRAD_TOL, (name, gap)
@@ -821,6 +824,48 @@ def test_padded_rows_keep_sdpa(tmp_path, monkeypatch):
     flash_here(monkeypatch)
     trainer = _trainer(tiny_family_model(TINY_DENSE_FAMILIES["qwen3"]), tmp_path, "sdpa", padding_free=False)
     assert not trainer._flattens_rows and trainer.model.config._attn_implementation == "sdpa"
+
+
+def test_a_family_without_tree_attention_flattens_and_repeats_the_prompt(tmp_path, caplog, monkeypatch):
+    monkeypatch.delitem(TREE_FAMILIES, "gemma4_text")
+    model = tiny_family_model(TINY_MOE_FAMILIES["gemma4_text"])
+    with caplog.at_level(logging.INFO, logger="halo.trainers.preference.pair_rows"):
+        trainer = _trainer(model, tmp_path)
+    assert (trainer._flattens_rows, trainer._shares_prompts) == (True, False)
+    assert "prompt with both answers: tree packing is not available" in caplog.text
+
+
+@pytest.mark.parametrize("attn", ["sdpa", "flash_attention_2"])
+def test_gated_delta_hybrids_flatten_where_their_segment_kernels_are_installed(tmp_path, monkeypatch, attn):
+    """Qwen3.5's gated-delta layers keep a flattened row's documents apart through the segment-aware kernels, so SMPO
+    flattens it, as KTO does, and trains what the padded batch trains."""
+    install_segment_kernel_stand_in(monkeypatch)
+    if attn == "flash_attention_2":
+        install_reference_flash(attn_implementation=attn)
+    torch.manual_seed(1234)
+    model = tiny_family_model(TINY_DENSE_FAMILIES["qwen3_5"]).double()
+    flat = _trainer(model, f"{tmp_path}/flat", attn)
+    padded = _trainer(model, f"{tmp_path}/padded", attn, padding_free=False)
+    assert flat._flattens_rows and not padded._flattens_rows
+    _assert_same_step(_step(flat), _step(padded))
+
+
+@pytest.mark.parametrize("attn", ["sdpa", "flash_attention_2"])
+def test_mamba_hybrids_flatten_where_their_segment_conv_is_installed(tmp_path, monkeypatch, attn):
+    """Nemotron-H's Mamba layers keep a flattened row's documents apart through ``seq_idx``: the conv kernel reads it
+    (a per-document torch conv on CPU) and Halo's scan runs per document, so SMPO flattens it and trains the padded
+    step. A host without the conv kernel keeps its padded batches."""
+    monkeypatch.setattr(segment_markers, "SEQ_IDX_CONV_BACKEND", ("stand-in", lambda: True))
+    if attn == "flash_attention_2":
+        install_reference_flash(attn_implementation=attn)
+    torch.manual_seed(1234)
+    model = tiny_family_model(TINY_MOE_FAMILIES["nemotron_h"], overrides={"vocab_size": VOCAB}).float()
+    flat = _trainer(model, f"{tmp_path}/flat", attn)
+    padded = _trainer(model, f"{tmp_path}/padded", attn, padding_free=False)
+    assert flat._flattens_rows and not padded._flattens_rows
+    _assert_same_step(_step(flat), _step(padded))
+    monkeypatch.setattr(segment_markers, "SEQ_IDX_CONV_BACKEND", ("stand-in", lambda: False))
+    assert not _trainer(model, f"{tmp_path}/no_conv", attn)._flattens_rows
 
 
 if __name__ == "__main__":
