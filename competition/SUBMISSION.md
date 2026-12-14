@@ -39,7 +39,7 @@ python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-sm
 
 ## Limits
 
-Measured at the row's one point only (seq 4k, batch 4). Each pair's prompt is still forwarded twice (no Mamba state fork). Not timed on B200 or B300. The vendored Triton kernels add about 2,500 lines of code.
+Measured at the row's one point only (seq 4k, batch 4). Each pair's prompt is still forwarded twice (no Mamba state fork). Not timed on B200 or B300. The vendored Triton kernels add about 2,050 lines of code.
 
 ## Acknowledgment
 

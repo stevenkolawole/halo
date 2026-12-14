@@ -167,7 +167,7 @@ agents:
   - {name: "Claude Code", model: "claude-haiku-5-5"}
   - {name: "Codex CLI", model: "gpt-6.2-sol"}
 notes: ""           # free form: anything else the judges should know
-limitations: "Measured at the row's one point only (seq 4k, batch 4). Each pair's prompt is still forwarded twice (no Mamba state fork). Not timed on B200 or B300. The vendored Triton kernels add about 2,500 lines of code."
+limitations: "Measured at the row's one point only (seq 4k, batch 4). Each pair's prompt is still forwarded twice (no Mamba state fork). Not timed on B200 or B300. The vendored Triton kernels add about 2,050 lines of code."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
