@@ -67,7 +67,7 @@ _PACKAGE_FREE_UNITS = frozenset({"cli"})
 # Per package, the order its members import in, bottom to top: a member imports only members of lower rows.
 _MEMBER_ORDERS = {
     "distributed": (
-        ("group_layout", "mesh", "nvlink", "grad_reduce", "lora_fold"),
+        ("group_layout", "mesh", "nvlink", "grad_reduce", "lora_fold", "transfer_savings"),
         ("fsdp", "tensor_parallel", "expert_parallel"),
         ("rank_uniform_env", "context_parallel"),
         ("parallelism_rules",),
@@ -98,7 +98,7 @@ _DEEP_EP_IMPORTER = "distributed.expert_parallel.deepep.backends"
 # Modules only their own package imports; everything else reaches their behavior through a layer instance.
 _PACKAGE_INTERNAL = {
     f"distributed.expert_parallel.moe_layer.{name}": "distributed.expert_parallel"
-    for name in ("compute", "routing", "grad_sync", "gather", "balancing_bias")
+    for name in ("compute", "routing", "grad_sync", "gather", "balancing_bias", "expert_seats")
 }
 
 

@@ -1,7 +1,9 @@
 """The trainer spine every distributed trainer composes before its TRL/HF base; each concern lives in a sibling
 module."""
 
+import gc
 import logging
+import types
 from typing import Any, ClassVar, Literal
 
 import torch
@@ -178,6 +180,20 @@ def _parallelism_log_fields(config, ep_config, has_ep_layers: bool) -> dict[str,
     return fields
 
 
+def _skip_settled_train_walk(model: nn.Module) -> None:
+    """Once per model: its ``train`` returns at once when every module is already in the asked mode. The inherited step
+    calls ``model.train()`` every step, and its walk sets ``training`` through ``nn.Module.__setattr__`` on every module
+    (0.73 ms per call on Qwen3.5-0.8B's 385 modules against 0.23 ms for reading the flags, CPU bench)."""
+    if "train" not in model.__dict__:
+        model.train = types.MethodType(_train_unless_settled, model)
+
+
+def _train_unless_settled(model: nn.Module, mode: bool = True) -> nn.Module:
+    if all(module.training is mode for module in model.modules()):
+        return model
+    return type(model).train(model, mode)
+
+
 class DistributedTrainerMixin(
     AcceleratorMixin,
     CheckpointingMixin,
@@ -307,6 +323,7 @@ class DistributedTrainerMixin(
         self._window_end_armed = True
         self._warned_empty_labels = False
         self._memory_margin_checked = False
+        self._froze_objects = False
 
         type(self).reject_undeclared_axes(cp_size=parallelism_config.cp_size, pp_size=parallelism_config.pp_size)
         reject_pp_named_optimizer(training_args, parallelism_config)
@@ -578,7 +595,13 @@ class DistributedTrainerMixin(
 
     def _top_level_model(self) -> nn.Module:
         """The full model under accelerate/DDP and ``torch.compile``; its parameters include an untied ``lm_head``."""
-        return unwrap_framework_wrappers(self.model)
+        # The walk visits every module (about 37 ms a call on an 18-layer MoE, several calls a step), so it is kept
+        # for as long as ``self.model`` is the same object.
+        cached = getattr(self, "_top_level_model_cache", None)
+        if cached is None or cached[0] is not self.model:
+            cached = (self.model, unwrap_framework_wrappers(self.model))
+            self._top_level_model_cache = cached
+        return cached[1]
 
     def get_total_train_batch_size(self, args) -> int:
         """Over the toolkit's DP width: the base Trainer's divisors read state the toolkit never sets and have no PP or
@@ -627,6 +650,7 @@ class DistributedTrainerMixin(
             free_retired_ep_buffers()
             return loss
         self._warn_once_on_thin_memory_margin()
+        _skip_settled_train_walk(model)
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
         try:
@@ -643,7 +667,16 @@ class DistributedTrainerMixin(
         self._finish_fsdp2_backward(model)
         if self.accelerator.sync_gradients:
             free_retired_ep_buffers()
+        self._freeze_long_lived_objects()
         return loss
+
+    def _freeze_long_lived_objects(self) -> None:
+        """Once, in the second step: Python's full garbage collection otherwise walks the model, the tokenizer and every
+        import again and again, which stops the launches of one step for a long time."""
+        if not self._froze_objects and self.state.global_step == 1:
+            self._froze_objects = True
+            gc.collect()
+            gc.freeze()
 
     def _warn_once_on_thin_memory_margin(self):
         """After the first optimizer step, where weights, grads, optimizer state and a backward's activations first
@@ -688,6 +721,7 @@ class DistributedTrainerMixin(
                 super().create_optimizer()
 
         self._register_grad_sync_step_hooks()
+        self._install_expert_placement()
         self._install_nonfinite_step_skip()
         return self.optimizer
 

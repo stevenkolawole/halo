@@ -190,7 +190,9 @@ class GradientClippingMixin:
         # The EP config holds the expert groups; a dense TP run has none and no expert bucket.
         ep_cfg = self._ep_config
         if ep_cfg is not None:
-            expert_norm_sq = norm_sq["expert"]
+            # A gradient whose divide the optimizer will apply: by a power of two its squared norm scales exactly.
+            divisor = self._deferred_divide()[1]
+            expert_norm_sq = norm_sq["expert"] + norm_sq["expert_undivided"] / (divisor * divisor)
             if ep_cfg.expert_tp_size > 1 and ep_cfg.expert_tp_group is not None:
                 dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.expert_tp_group)
             if ep_cfg.dispatch_ep_group is not None:
@@ -201,14 +203,21 @@ class GradientClippingMixin:
             dist.all_reduce(total_norm_sq, op=dist.ReduceOp.SUM, group=self._pp_chain_group)
         return total_norm_sq.sqrt()
 
+    def _deferred_divide(self) -> tuple[set[int], int]:
+        """The parameters whose expert divide this step's optimizer applies, and the divisor; empty when none was
+        deferred this step."""
+        ids, divisor = getattr(self, "_deferred_grad_divide", (set(), 1))
+        return (ids, divisor) if ids else (set(), 1)
+
     def _bucket_grad_shards(self, params: list[nn.Parameter]) -> dict[str, list[torch.Tensor]]:
         """Every bucket is declared so an empty one still joins its reduce: ``expert`` (EP/ETP-distributed shards),
         ``fsdp_full`` (EP-only / EP+CP FSDP2, no device mesh), the TP buckets, ``other`` (replicated)."""
         expert_ids = self._get_sharded_expert_param_ids()
+        divided_ids = self._deferred_divide()[0]
         # Plain tensors the TP plan sharded by hand (GptOss sinks): disjoint slices, not replicas.
         tp_sharded_plain_ids = self._tp_sharded_plain_param_ids()
         shards: dict[str, list[torch.Tensor]] = {
-            name: [] for name in ("expert", "fsdp_full", "tp1d", "tp2d", "dp", "other")
+            name: [] for name in ("expert", "expert_undivided", "fsdp_full", "tp1d", "tp2d", "dp", "other")
         }
         for param in params:
             grad = param.grad
@@ -217,7 +226,7 @@ class GradientClippingMixin:
             is_dtensor = isinstance(grad, DTensor)
             tp_disjoint = id(param) in tp_sharded_plain_ids
             if id(param) in expert_ids:
-                bucket = "expert"
+                bucket = "expert_undivided" if id(param) in divided_ids else "expert"
             elif is_dtensor and self._device_mesh is None:
                 bucket = "fsdp_full"
             elif is_dtensor or tp_disjoint:

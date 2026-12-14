@@ -24,6 +24,13 @@ from torch.distributed.utils import _apply_to_tensors
 from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
+from halo.distributed.transfer_savings import (
+    DEFAULT_TRANSFER_SAVINGS,
+    TransferSavings,
+    gather_output_layer_early,
+    keep_embedding_rows_on_their_owners,
+    output_layer_for_its_own_group,
+)
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import (
@@ -45,6 +52,9 @@ logger = logging.getLogger(__name__)
 # ZeRO-2 keeps every layer gathered from forward to backward anyway; under ZeRO-3 FSDP2 holds the running group and its
 # prefetch, so units would multiply the gathered window ZeRO-3 exists to bound.
 LAYERS_PER_UNIT = 2
+# Shard groups ahead whose all-gather a group's forward issues. ZeRO-2 keeps every group gathered until the backward,
+# so a deeper prefetch costs no memory there; under ZeRO-3 one group ahead is what FSDP2 holds by default.
+FORWARD_PREFETCH_UNITS = {False: 2, True: 1}
 
 
 class IdentityParamSet:
@@ -279,6 +289,17 @@ def _install_unit_hooks(unit: list[nn.Module]) -> None:
     last.register_forward_hook(last_post_forward)
 
 
+def _prefetch_forward_gathers(first: nn.Module, units: Sequence[nn.Module], reshard_after_forward: bool) -> None:
+    """Make ``first`` and each unit of ``units`` (decoder units in forward order) issue the next units' all-gathers from
+    their own pre-forward. Without it a unit's gather is issued when the host reaches that unit, so any host wait inside
+    the unit before it (a sync, a slow launch) leaves the gather exposed in front of the unit's compute."""
+    depth = FORWARD_PREFETCH_UNITS[reshard_after_forward]
+    for ahead, module in enumerate([first, *units]):
+        targets = [unit for unit in units[ahead : ahead + depth] if isinstance(unit, FSDPModule)]
+        if isinstance(module, FSDPModule) and targets:
+            module.set_modules_to_forward_prefetch(targets)
+
+
 def _agree_unsharded_grad_presence(group: FSDPParamGroup) -> None:
     """COLLECTIVE over the group's reduce: a rank whose batch holds no image reaches no tower parameter, so its
     reduce-scatter would take a smaller list than its peers' and fault or hang. Zero-filled where another rank holds a
@@ -331,6 +352,7 @@ def apply_fsdp2_per_layer(
     ignored_params: "IdentityParamSet",
     *,
     layers_per_unit: int | None = None,
+    savings: TransferSavings = DEFAULT_TRANSFER_SAVINGS,
 ) -> int:
     """Apply FSDP2 per unit of consecutive decoder layers, then to the backbone and the root; returns the group count.
     A layer mixing trainable dtypes first gets nested groups. An MTP head is a unit of its own on either placement: it
@@ -347,9 +369,16 @@ def apply_fsdp2_per_layer(
     # severs the tie, leaving each half with half the gradient.
     root_reserved = _tied_parameters(model) if model is not embed_backbone else IdentityParamSet()
 
+    # Its rows travel on their own, so its parameter stays out of every shard group.
+    embedding_rows = keep_embedding_rows_on_their_owners(model, dp_mesh, savings)
+    row_fetched = IdentityParamSet(() if embedding_rows is None else (embedding_rows,))
+
     def _left_out(modules: tuple[nn.Module, ...], reserved: "IdentityParamSet") -> "IdentityParamSet":
         return IdentityParamSet(
-            p for module in modules for p in module.parameters() if p in ignored_params or p in reserved
+            p
+            for module in modules
+            for p in module.parameters()
+            if p in ignored_params or p in reserved or p in row_fetched
         )
 
     def _shard(*modules: nn.Module, reserved: "IdentityParamSet") -> None:
@@ -394,6 +423,10 @@ def apply_fsdp2_per_layer(
             sharded += 1 + sum(len(splits[index]) for index in unit)
         _shard(embed_backbone, reserved=root_reserved)
         sharded += 1
+        # A looped model calls a unit more than once per forward, so "the next unit" has no fixed meaning there.
+        if all(layer_calls.get(id(layer), 1) == 1 for layer in trunk):
+            trunk_units = [layers[unit[0]] for unit in units if unit[0] < len(trunk)]
+            _prefetch_forward_gathers(embed_backbone, trunk_units, reshard_after_forward)
         if split_off and is_global_main_process():
             logger.info(
                 f"    - {len(split_off)} submodule(s) sharded as their own group for a uniform trainable "
@@ -402,8 +435,14 @@ def apply_fsdp2_per_layer(
 
     # With no reachable layer list the root is sharded anyway, or nothing would sync its gradients.
     if model is not embed_backbone or layers is None:
+        output_layer = output_layer_for_its_own_group(model, savings)
+        if output_layer is not None:
+            _shard(output_layer, reserved=IdentityParamSet())
+            sharded += 1
         _shard(model, reserved=IdentityParamSet())
         sharded += 1
+        if output_layer is not None:
+            gather_output_layer_early(model, output_layer)
 
     if config_declares_multimodality(getattr(model, "config", None)):
         for module in {embed_backbone, model}:
@@ -420,6 +459,7 @@ def _apply_fsdp2(
     topology: str,
     ignored_params: list[nn.Parameter] | None = None,
     reshard_after_forward: bool = False,
+    savings: TransferSavings = DEFAULT_TRANSFER_SAVINGS,
 ) -> None:
     mp_policy = mixed_precision_policy(
         compute_dtype,
@@ -445,6 +485,7 @@ def _apply_fsdp2(
         mp_policy,
         reshard_after_forward,
         IdentityParamSet(ignored_params or ()),
+        savings=savings,
     )
 
     if is_global_main_process():
@@ -506,11 +547,12 @@ def apply_fsdp2_for_dp(
     reshard_after_forward: bool = False,
     dp_replicate_size: int = 1,
     ignored_params_replicated: bool = False,
+    savings: TransferSavings = DEFAULT_TRANSFER_SAVINGS,
 ) -> bool:
     """Wrap ``model`` per unit of decoder layers for data-parallel grad sync in place; returns whether it ran.
     ``ignored_params`` (EP modules, frozen params of a dtype no trainable one shares) stay out;
     ``ignored_params_replicated`` declares each a whole copy on every DP rank. ``dp_replicate_size > 1`` shards within
-    a domain, replicates across (HSDP)."""
+    a domain, replicates across (HSDP). ``savings`` sets what the wrap saves on the wire."""
     if dp_size <= 1:
         if is_global_main_process():
             logger.info("  Single GPU — skipping FSDP2")
@@ -531,6 +573,7 @@ def apply_fsdp2_for_dp(
         ),
         ignored_params=ignored_params,
         reshard_after_forward=reshard_after_forward,
+        savings=savings,
     )
     replicated = IdentityParamSet((ignored_params or ()) if ignored_params_replicated else ())
     broadcast = _start_replicas_identical(model, dp_mesh, replicated)
@@ -548,6 +591,7 @@ def apply_fsdp2_for_tp(
     dp_size: int,
     ignored_params: list[nn.Parameter] | None = None,
     reshard_after_forward: bool = False,
+    savings: TransferSavings = DEFAULT_TRANSFER_SAVINGS,
 ) -> bool:
     """Wrap the DP dimension of a TP run over ``device_mesh``, the one its params are sharded on; returns whether it
     ran. ``dp_size`` is the caller's ``data_parallel_size``, never ``world // tp_size``. ``ignored_params`` are EP
@@ -573,6 +617,7 @@ def apply_fsdp2_for_tp(
         topology=f"DP×TP {dp_size}×{device_mesh[MeshDim.TP].size()}",
         ignored_params=ignored_params,
         reshard_after_forward=reshard_after_forward,
+        savings=savings,
     )
     return True
 
