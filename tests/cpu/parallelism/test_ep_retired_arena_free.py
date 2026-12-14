@@ -93,6 +93,8 @@ class _Trainer(DistributedTrainerMixin, _Backward):
         self._warn_once_on_thin_memory_margin = lambda: None
         self._set_window_end = lambda last: None
         self._finish_fsdp2_backward = lambda model: None
+        self._start_first_gathers = lambda model: None
+        self._freeze_long_lived_objects = lambda: None
 
 
 @pytest.fixture
@@ -107,7 +109,7 @@ def test_the_trainer_frees_after_each_windows_last_backward(frees):
     for step in range(2):
         for micro in range(GRAD_ACCUM):
             trainer.accelerator.sync_gradients = micro == GRAD_ACCUM - 1
-            trainer.training_step(None, {})
+            trainer.training_step(torch.nn.Module(), {})
             assert len(frees) == step + (micro == GRAD_ACCUM - 1), (step, micro)
 
 

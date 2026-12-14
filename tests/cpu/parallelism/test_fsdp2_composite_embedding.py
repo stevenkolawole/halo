@@ -26,6 +26,7 @@ from halo.distributed.fsdp import (
     reshard_fsdp2_modules,
 )
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.distributed.transfer_savings import TransferSavings
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from halo.models.introspection.module_tree import find_module_path, input_embedding_backbone
 from halo.trainers.grpo.logprob_scoring import LogprobScoringMixin
@@ -183,10 +184,13 @@ def test_the_chunked_path_scores_the_wrapped_composite_as_its_forward(name, batc
 
 @pytest.mark.parametrize("name", sorted(_ROOT_EMBEDDING))
 def test_the_chunked_path_needs_the_roots_forward(name, mesh):
-    """Without it the embedding stays sharded, which is what the redirection is for."""
+    """Without it the embedding stays sharded, which is what the redirection is for. An embedding fetched by rows is
+    sharded outside FSDP2, so it is kept in its group here."""
     torch.manual_seed(0)
     model = tiny_family_model(_ROOT_EMBEDDING[name]).to(torch.bfloat16)
-    apply_fsdp2_per_layer(model, mesh, _POLICY, False, IdentityParamSet())
+    apply_fsdp2_per_layer(
+        model, mesh, _POLICY, False, IdentityParamSet(), savings=TransferSavings(embedding_rows=False)
+    )
     ids, mask = _rows(1)
     with pytest.raises(RuntimeError, match="mixed torch.Tensor and DTensor"):
         _Scorer()._chunked_logps_impl(model, ids, mask, _COMPLETION, 1, False)

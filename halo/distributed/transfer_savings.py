@@ -121,8 +121,9 @@ def keep_embedding_rows_on_their_owners(
     model: nn.Module, dp_mesh: DeviceMesh, savings: TransferSavings, compute_dtype: torch.dtype | None = None
 ) -> nn.Parameter | None:
     """Where ``savings`` asks for it, turn the input embedding into one fetched by rows, and return its parameter for
-    FSDP2 to leave out, its rows read in ``compute_dtype`` (the policy's param dtype) as FSDP2 would cast them; ``None`` where the saving does not hold (a tied or adapted embedding, or a mesh that also
-    replicates), which raises when it was asked for by ``embedding_rows=True``."""
+    FSDP2 to leave out, its rows read in ``compute_dtype`` (the policy's param dtype) as FSDP2 would cast them;
+    ``None`` where the saving does not hold (a tied or adapted embedding, one a tensor-parallel plan placed, or a mesh
+    that also replicates), which raises when it was asked for by ``embedding_rows=True``."""
     if savings.embedding_rows is False:
         return None
     embedding = _embeddings(model, "get_input_embeddings")
@@ -133,6 +134,8 @@ def keep_embedding_rows_on_their_owners(
         reason = "covers a trained embedding; a frozen one takes the frozen-parameter layout."
     elif head is not None and getattr(head, "weight", None) is embedding.weight:
         reason = "does not cover an embedding tied to the output layer."
+    elif isinstance(embedding.weight, DTensor):
+        reason = "does not cover an embedding a tensor-parallel plan already placed."
     elif dp_mesh.ndim != 1:
         reason = f"needs a one-dimensional data-parallel mesh, got {dp_mesh.ndim}."
     elif embedding.weight.shape[0] % dp_mesh.size():

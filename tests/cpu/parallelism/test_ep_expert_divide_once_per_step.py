@@ -66,7 +66,10 @@ class _Trainer(DistributedTrainerMixin, _SegmentsBackward):
         self.model = model
         self.args = SimpleNamespace(max_grad_norm=max_grad_norm)
         self.parallelism_config = SimpleNamespace(
-            is_tp_mode=False, fsdp_reshard_after_backward=True, fsdp_defer_grad_sync=False
+            is_tp_mode=False,
+            fsdp_reshard_after_backward=True,
+            fsdp_defer_grad_sync=False,
+            fsdp_early_first_gathers=None,
         )
         self.accelerator = SimpleNamespace(sync_gradients=True)
         self.state = SimpleNamespace(global_step=0)

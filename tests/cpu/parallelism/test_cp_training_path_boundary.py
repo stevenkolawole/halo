@@ -15,7 +15,7 @@ from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from halo.distributed.context_parallel.config import CPConfig
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, reject_left_padding
-from halo.kernels.logprobs import LABEL_IGNORE_INDEX, next_token_logprobs
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX, LogprobKernel, next_token_logprobs
 from tests.common.cp_model import unpatched_cp_wrapper
 from tests.common.gloo import run_gloo_ranks
 from tests.common.smpo_trainer import smpo_trainer
@@ -46,9 +46,9 @@ def _drop_boundary(labels, cp_rank, cp_size):
     return targets
 
 
-def _drop_boundary_logprobs(logits, labels, start=0):
+def _drop_boundary_logprobs(logits, labels, start=0, **kwargs):
     """Each chunk's last position ignored."""
-    logps, mask = next_token_logprobs(logits, labels, start)
+    logps, mask = next_token_logprobs(logits, labels, start, **kwargs)
     return logps, torch.cat([mask[:, :-1], torch.zeros_like(mask[:, -1:])], dim=1)
 
 
@@ -92,9 +92,12 @@ def _sft_worker(rank, cp_size):
 
 
 def _smpo_host(config):
-    return smpo_trainer(
+    host = smpo_trainer(
         parallelism_config=SimpleNamespace(cp_size=config.cp_size if config is not None else 1), cp_config=config
     )
+    # As ``__init__`` reads it from the family's capability row; the test model has none.
+    host._answer_logprob_kernel = LogprobKernel.CHUNKED
+    return host
 
 
 def _smpo_worker(rank, cp_size):
