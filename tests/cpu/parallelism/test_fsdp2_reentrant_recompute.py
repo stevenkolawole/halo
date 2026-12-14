@@ -138,7 +138,7 @@ class _RowsBackward:
 class _Trainer(DistributedTrainerMixin, _RowsBackward):
     def __init__(self, model: nn.Module, ep_config: EPConfig | None, window: dict):
         self.model = model
-        self.parallelism_config = SimpleNamespace(is_tp_mode=False, **window)
+        self.parallelism_config = SimpleNamespace(is_tp_mode=False, fsdp_early_first_gathers=None, **window)
         self.accelerator = SimpleNamespace(sync_gradients=True, distributed_type=DistributedType.NO)
         self.state = SimpleNamespace(global_step=0)
         self.optimizer = None
