@@ -526,7 +526,15 @@ def test_compiled_kernel_matches_a_lone_tensor_launch(grad_dtype, has_scale, div
         "grad_scale_ptr": scale_ptr,
         "skip_ptr": "*i1",
         **dict.fromkeys(
-            ("HAS_GRAD_SCALE", "HAS_SKIP", *specialization, "TABLE_SIZE", "BLOCKS_PER_PROGRAM", "BLOCK_SIZE"),
+            (
+                "HAS_GRAD_SCALE",
+                "HAS_SKIP",
+                "HAS_GRAD_MULTIPLIER",
+                *specialization,
+                "TABLE_SIZE",
+                "BLOCKS_PER_PROGRAM",
+                "BLOCK_SIZE",
+            ),
             "constexpr",
         ),
     }
@@ -538,6 +546,7 @@ def test_compiled_kernel_matches_a_lone_tensor_launch(grad_dtype, has_scale, div
         {
             "HAS_GRAD_SCALE": has_scale,
             "HAS_SKIP": has_skip,
+            "HAS_GRAD_MULTIPLIER": False,
             "TABLE_SIZE": _MAX_TENSORS_PER_LAUNCH
             if divmod(target.arch, 10) in _MULTI_TENSOR_LAUNCH_CAPABILITIES
             else 1,

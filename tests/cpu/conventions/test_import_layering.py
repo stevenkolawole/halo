@@ -98,7 +98,7 @@ _DEEP_EP_IMPORTER = "distributed.expert_parallel.deepep.backends"
 # Modules only their own package imports; everything else reaches their behavior through a layer instance.
 _PACKAGE_INTERNAL = {
     f"distributed.expert_parallel.moe_layer.{name}": "distributed.expert_parallel"
-    for name in ("compute", "routing", "grad_sync", "gather", "balancing_bias", "expert_seats")
+    for name in ("compute", "routing", "grad_sync", "gather", "balancing_bias")
 }
 
 

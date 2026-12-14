@@ -76,6 +76,7 @@ from tests.common.models import (
     TINY_STEP3P7_VISION_CONFIG,
     TINY_ZAYA_CONFIG,
 )
+from tests.common.parallelism import NO_TRANSFER_SAVINGS
 
 _QWEN35_VISION = {"depth": 1, "hidden_size": 16, "intermediate_size": 16, "num_heads": 2, "out_hidden_size": 32}
 _MISTRAL4_TEXT = {
@@ -290,6 +291,7 @@ def _owning_units(model: nn.Module, layers_per_unit: int) -> dict[int, tuple[nn.
             reshard_after_forward=False,
             ignored_params=IdentityParamSet(),
             layers_per_unit=layers_per_unit,
+            savings=NO_TRANSFER_SAVINGS,
         )
 
     owner: dict[int, tuple[nn.Module, ...]] = {}
