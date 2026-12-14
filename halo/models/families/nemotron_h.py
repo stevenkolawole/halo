@@ -15,7 +15,6 @@ import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_mode
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
-from halo.env import env_flag
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.row_documents import row_documents
@@ -25,9 +24,6 @@ from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
-# On: a row of documents scans at its own shapes with the states masked at each boundary, reading no host copy, so a
-# CUDA graph can replay it for any row of its length. Off: each document alone, in padded batches the host lays out.
-MASKED_SCAN_ENV = "HALO_NEMOTRON_MASKED_SCAN"
 # Documents share a scan while the padded batch they make costs at most this over their tokens. A short document's cost
 # is mostly the scan's own, so a row of them gains from sharing, and a skewed row pays the longest for every member.
 _MAX_PADDED_AREA = 1.25
@@ -234,7 +230,9 @@ def _document_chunk_scan(
         "dt_limit": dt_limit,
     }
     with torch.autocast(hidden_states.device.type, enabled=False):
-        if seq_idx is not None and initial_states is None and not return_final_states and env_flag(MASKED_SCAN_ENV):
+        # A training row of documents scans at its own shapes, its states masked at each boundary: no host copy of the
+        # layout, and shapes that depend only on the row's length.
+        if seq_idx is not None and initial_states is None and not return_final_states:
             output, _ = _grouped_chunk_scan(
                 hidden_states, dt, A, B, C, initial_states=None, seq_idx=seq_idx, **scan_arguments
             )

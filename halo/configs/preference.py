@@ -26,14 +26,6 @@ class DPOScriptArguments(VisionTrainingArguments, GenerationEvalArguments, Commo
         },
     )
 
-    pad_pairs: bool = field(
-        default=False,
-        metadata={
-            "help": "Forward padded batches. Off, the trainer flattens each batch into one row without padding, each "
-            "pair's prompt in it once, where the run is verified to train the same step."
-        },
-    )
-
     images_field: str | None = field(
         default=None,
         metadata={
@@ -81,15 +73,6 @@ class KTOScriptArguments(VisionTrainingArguments, CommonScriptArguments):
             "help": "VLM only: dataset column holding the row's images, renamed to the 'images' spelling TRL's "
             "KTOTrainer reads (under any other name they would be dropped). The vision path makes TRL refuse "
             "precompute_ref_log_probs and any chosen/rejected column."
-        },
-    )
-    kept_layers_per_step: bool | None = field(
-        default=None,
-        metadata={
-            "help": "Unset: on wherever KTO flattens its rows under gradient_checkpointing. With gradient_checkpointing on KTO's flattened rows: before each training step, keep the activations "
-            "of as many of the last decoder layers as the step's token counts allow, from a memory line measured in the "
-            "run, one count agreed by every rank. Losses and gradients are those of full checkpointing. "
-            "See KeptLayers."
         },
     )
 

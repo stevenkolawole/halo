@@ -286,9 +286,8 @@ def test_a_cached_row_of_documents_is_refused():
     ids=["inside_chunks", "on_chunk_edges", "several_rows", "single_tokens"],
 )
 def test_the_masked_scan_equals_each_document_alone_and_reads_no_host_copy(monkeypatch, rows):
-    """HALO_NEMOTRON_MASKED_SCAN: the row at its own shapes, its states masked at each boundary, gives each document's
+    """The masked scan: the row at its own shapes, its states masked at each boundary, gives each document's
     output and every input's gradient as the document scanned alone, with no layout read on the host."""
-    monkeypatch.setenv(nemotron_h.MASKED_SCAN_ENV, "1")
     monkeypatch.setattr(nemotron_h, "_row_layout", lambda *_a: pytest.fail("read the row's layout on the host"))
     inputs = _scan_inputs(len(rows), sum(rows[0]), requires_grad=True)
     seq_idx = torch.cat([_seq_idx(row) for row in rows])
@@ -307,8 +306,7 @@ def test_the_masked_scan_equals_each_document_alone_and_reads_no_host_copy(monke
         assert _rel(grad, reference) < _EXACT
 
 
-def test_the_masked_scan_leaves_a_cached_call_to_the_document_layout(monkeypatch):
-    monkeypatch.setenv(nemotron_h.MASKED_SCAN_ENV, "1")
+def test_the_masked_scan_leaves_a_cached_call_to_the_document_layout():
     with pytest.raises(ValueError, match="no one state"):
         nemotron_h._document_chunk_scan(
             **_scan_inputs(1, sum(_LENGTHS)), **_scan_arguments(return_final_states=True), seq_idx=_seq_idx(_LENGTHS)
@@ -333,7 +331,6 @@ def test_a_packed_row_equals_its_documents_alone_through_the_whole_model(patched
 
 
 def test_a_packed_row_under_the_masked_scan_equals_its_documents_alone_through_the_whole_model(patched, monkeypatch):
-    monkeypatch.setenv(nemotron_h.MASKED_SCAN_ENV, "1")
     monkeypatch.setattr(nemotron_h, "_row_layout", lambda *_a: pytest.fail("read the row's layout on the host"))
     assert _row_vs_alone(_crossing_model(), _packed_row(_LENGTHS), _LENGTHS) < _EXACT * 10
 

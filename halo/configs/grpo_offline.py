@@ -76,24 +76,6 @@ class OfflineGRPOConfig(
             "See agent-docs/reference/configuration-reference.md#offlinegrpoconfig."
         },
     )
-    kept_layers_per_step: bool | None = field(
-        default=None,
-        metadata={
-            "help": "Unset: on for every model but Muse Glimmer, where gradient_checkpointing is on and rows pack. "
-            "With gradient_checkpointing and packed rows: before each training step, keep the activations of as "
-            "many of the last decoder layers as the step's token counts allow, from a memory line measured in the run, "
-            "one count agreed by every rank. Losses and gradients are those of full checkpointing. "
-            "See KeptLayers."
-        },
-    )
-    checkpoint_saves_matmuls: bool | None = field(
-        default=None,
-        metadata={
-            "help": "Unset: on for Muse Glimmer where gradient_checkpointing is on and rows pack. With gradient_checkpointing (non-reentrant) on packed rows: every checkpointed decoder layer keeps "
-            "the outputs of its matrix products and recomputes only what lies between them. Losses and gradients are "
-            "those of full checkpointing. Not with kept_layers_per_step. See KeptLayers."
-        },
-    )
     min_log_prob: float | None = field(
         default=-3.0,
         metadata={

@@ -11,9 +11,8 @@ from pathlib import Path
 from unittest import mock
 
 import pytest
-import torch
 from datasets import Dataset, DatasetDict
-from transformers import Gemma2Config, GemmaConfig, PretrainedConfig, Qwen3Config, Qwen3MoeConfig
+from transformers import Gemma2Config, GemmaConfig, PretrainedConfig, Qwen3Config
 
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.entrypoints import model_setup
@@ -285,39 +284,6 @@ def test_every_call_site_wires_the_exemption_to_the_runs_own_flag(subtests):
                 assert not isinstance(wired[0], ast.Constant), (
                     f"{script.name} hardcodes sinks_reset; it must come from the run's reset_sinks flag"
                 )
-
-
-_DENSE_CONFIG = Qwen3Config(num_hidden_layers=1)
-
-
-@pytest.mark.parametrize(
-    ("checkpoint_config", "pinned", "batch", "dtype", "has_fa2", "expected"),
-    [
-        (_DENSE_CONFIG, None, 8, torch.bfloat16, True, "flash_attention_2"),
-        (_DENSE_CONFIG, "sdpa", 8, torch.bfloat16, True, "sdpa"),
-        (_DENSE_CONFIG, None, 1, torch.bfloat16, True, "sdpa"),
-        (_DENSE_CONFIG, None, 8, torch.float32, True, "sdpa"),
-        (_DENSE_CONFIG, None, 8, torch.bfloat16, False, "sdpa"),
-        (Qwen3MoeConfig(num_hidden_layers=1), None, 8, torch.bfloat16, True, "sdpa"),
-        (_RemoteCodeConfig(), None, 8, torch.bfloat16, True, "sdpa"),
-    ],
-    ids=["packs", "pinned", "batch_of_one", "fp32", "no_fa2_build", "routed_experts", "unmeasured_family"],
-)
-def test_offline_grpo_asks_for_flash_off_blackwell_only_where_its_rows_pack(
-    monkeypatch, checkpoint_config, pinned, batch, dtype, has_fa2, expected
-):
-    module = _load_script_module("grpo/offline.py")
-    monkeypatch.setattr(module, "supports_flash_attention", lambda: True)
-    monkeypatch.setattr(module, "is_flash_attn_2_available", lambda: has_fa2)
-    monkeypatch.setattr(module, "resolve_training_dtype", lambda _args: dtype)
-    monkeypatch.setattr(module, "fetch_checkpoint_config", lambda *_args, **_kwargs: checkpoint_config)
-    requested = module._flash_for_packed_rows(
-        "sdpa",
-        types.SimpleNamespace(per_device_train_batch_size=batch),
-        types.SimpleNamespace(attn_implementation=pinned),
-        ParallelismConfig(),
-    )
-    assert requested == expected
 
 
 if __name__ == "__main__":
