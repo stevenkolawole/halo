@@ -408,22 +408,27 @@ def _prefix_state_scan(part, x, dt, A, B, C, dt_bias, dt_softplus, dt_limit) -> 
     ``C_t . exp(A * sum of dt to t) h0`` per head, with ``h0 = sum_s exp(A * sum of dt after s) dt_s B_s x_s`` over the
     prefix, as the scan's own discretization. Exact algebra of the scan, in fp32; added into the scan's output."""
     groups, heads, head_dim = B.shape[2], x.shape[2], x.shape[3]
-    dt = dt + dt_bias.to(dt.dtype)
-    if dt_softplus:
-        dt = F.softplus(dt)
-    dt, A = torch.clamp(dt, min=dt_limit[0], max=dt_limit[1]).float()[0], A.float()
-    x, B, C = x[0].float(), B[0].float(), C[0].float()
     prefix, own = part["prefix"], part["own"]
-    dt_prefix = dt[prefix] * part["prefix_real"][..., None]  # [s, l, h], pads add no time and no input
-    after = dt_prefix.flip(1).cumsum(1).flip(1) - dt_prefix
+
+    def take(tensor, at):  # rows of the flat row at ``at``; index_select's backward adds, with no sort
+        return tensor[0].index_select(0, at.flatten()).view(*at.shape, *tensor.shape[2:]).float()
+
+    def step(at, real):  # dt as the scan discretizes it, 0 on pads
+        rows = take(dt, at) + dt_bias.float()
+        rows = F.softplus(rows) if dt_softplus else rows
+        return torch.clamp(rows, min=dt_limit[0], max=dt_limit[1]) * real[..., None]
+
+    A = A.float()
+    dt_prefix = step(prefix, part["prefix_real"])  # [s, l, h], pads add no time and no input
+    after = dt_prefix.sum(1, keepdim=True) - dt_prefix.cumsum(1)
     weight = (torch.exp(A * after) * dt_prefix).view(*prefix.shape, groups, heads // groups)
-    x_prefix = x[prefix].view(*prefix.shape, groups, heads // groups, head_dim)
-    state = torch.einsum("slgq,slgqp,slgn->sgqpn", weight, x_prefix, B[prefix])
-    decay = torch.exp(A * (dt[own] * part["own_real"][..., None]).cumsum(1)).view(*own.shape, groups, heads // groups)
-    term = torch.einsum("stgn,sgqpn->stgqp", C[own], state) * decay[..., None]
-    real = part["own_real"].flatten().nonzero().squeeze(1)
-    term = term.reshape(-1, heads, head_dim).index_select(0, real)
-    return torch.zeros_like(x).index_add(0, own.flatten().index_select(0, real), term)[None]
+    x_prefix = take(x, prefix).view(*prefix.shape, groups, heads // groups, head_dim)
+    state = torch.einsum("slgq,slgqp,slgn->sgqpn", weight, x_prefix, take(B, prefix))
+    decay = torch.exp(A * step(own, part["own_real"]).cumsum(1)) * part["own_real"][..., None]
+    term = torch.einsum("stgn,sgqpn->stgqp", take(C, own), state) * decay.view(*own.shape, groups, heads // groups, 1)
+    return torch.zeros(x.shape[1:], dtype=torch.float32, device=x.device).index_add(
+        0, own.flatten(), term.reshape(-1, heads, head_dim)
+    )[None]
 
 
 def _tree_mamba_scan(scan):
