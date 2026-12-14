@@ -14,7 +14,7 @@ from halo.models.kept_layers import DeviceMemory
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 from tests.common.gloo import run_gloo_ranks
 from tests.common.packed_flash_varlen import install_reference_flash
-from tests.cpu.grpo.test_offline_grpo_moved_rows import FA2, _batch, _trainer
+from tests.cpu.grpo.test_offline_grpo_moved_row_forwards import FA2, _batch, _trainer
 
 RICH = 10**15
 
@@ -43,7 +43,7 @@ def _kept_rank(rank: int, tmp_path: str) -> None:
     flash_utils._pad_fn, flash_utils._unpad_fn = flash_utils._pad_input, flash_utils._unpad_input
     OfflineGRPOTrainer._apply_dp_fsdp2 = lambda *args, **kwargs: None
     trainer = _trainer(f"{tmp_path}/{rank}")
-    assert trainer._packs_rows and trainer._moves_rows and trainer._shares_prompts, "the premise: the row's layout"
+    assert trainer._packs_rows and trainer._moves_forwards and trainer._shares_prompts, "the premise: the row's layout"
     model = trainer.model
     # As the row pins: gradient_checkpointing with use_reentrant true.
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
@@ -54,11 +54,11 @@ def _kept_rank(rank: int, tmp_path: str) -> None:
         layer.mlp.register_forward_hook(lambda *_: moe_calls.append(1))
     batch = _batch(rank, model.config.vocab_size)
 
-    trainer.args.kept_layers_per_step = False
+    trainer._keeps_layers = False
     plain = _step(trainer, batch, moe_calls)
     assert plain[2] == 2 * len(layers), f"every checkpointed layer runs its MoE block twice: {plain[2]}"
 
-    trainer.args.kept_layers_per_step = True
+    trainer._keeps_layers = True
     trainer._kept_layers_memory = _memory(RICH)
     first = _step(trainer, batch, moe_calls)
     assert trainer._kept_count == 1 and first[2] == 2 * len(layers) - 1, "the first step keeps one layer, measured"
@@ -82,7 +82,7 @@ def _attention_only_rank(rank: int, tmp_path: str) -> None:
     flash_utils._pad_fn, flash_utils._unpad_fn = flash_utils._pad_input, flash_utils._unpad_input
     OfflineGRPOTrainer._apply_dp_fsdp2 = lambda *args, **kwargs: None
     trainer = _trainer(f"{tmp_path}/{rank}")
-    assert trainer._packs_rows and trainer._moves_rows and trainer._shares_prompts, "the premise: the row's layout"
+    assert trainer._packs_rows and trainer._moves_forwards and trainer._shares_prompts, "the premise: the row's layout"
     model = trainer.model
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
     layers = plan_layers(trainer.accelerator.unwrap_model(model))
@@ -134,7 +134,7 @@ def _kept_attention_rank(rank: int, tmp_path: str) -> None:
     plain = _step(trainer, batch, moe_calls)
 
     trainer.args.checkpoint_attention_only = True
-    trainer.args.kept_layers_per_step = True
+    trainer._keeps_layers = True
     trainer._kept_layers_memory = _memory(RICH)
     projections.clear()
     first = _step(trainer, batch, moe_calls)
@@ -171,6 +171,7 @@ def _default_for(model, *, checkpointing: bool, saves_matmuls: bool = False, pac
         accelerator=SimpleNamespace(unwrap_model=lambda m: m),
         model=model,
         _packs_rows=packs,
+        _saves_matmuls=saves_matmuls,
         args=SimpleNamespace(gradient_checkpointing=checkpointing, checkpoint_saves_matmuls=saves_matmuls),
     )
     return OfflineGRPOTrainer._checkpoints_attention_only_by_default(stub)
@@ -206,6 +207,7 @@ def test_the_default_reads_checkpointing_as_configured_after_expert_parallelism_
         accelerator=SimpleNamespace(unwrap_model=lambda m: m),
         model=mistral4,
         _packs_rows=True,
+        _saves_matmuls=False,
         args=cleared,
         _checkpoints_layers=True,
     )

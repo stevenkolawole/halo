@@ -83,7 +83,9 @@ def _trainer(path: str, loss_type: str, theta: torch.Tensor, beta: float, cp: tu
     trainer.beta = beta
     trainer.loss_type = loss_type
     trainer.max_completion_length = WIDTH
-    trainer.args = SimpleNamespace(policy_gradient_formulation="reinforce", average_tokens_across_devices=True)
+    trainer.args = SimpleNamespace(
+        policy_gradient_formulation="reinforce", average_tokens_across_devices=True, checkpoint_attention_only=False
+    )
     trainer._sign_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
     trainer._get_per_token_logps = lambda model, ids, mask, keep, vision_inputs: theta[ids[:, 0] - ROW_TOKEN, :keep]
 

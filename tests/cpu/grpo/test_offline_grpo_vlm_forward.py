@@ -71,7 +71,7 @@ def _with_right_tail(ids, mask, keep, vision_inputs):
 
 
 def _full_logps(model, ids, mask, keep, vision_inputs):
-    host = SimpleNamespace(_scores_full_logits=True)
+    host = SimpleNamespace(_scores_full_logits=True, _packs_rows=False)  # the padded rows, scored as TRL does
     return OfflineGRPOTrainer._get_per_token_logps(host, model, ids, mask, keep, vision_inputs)
 
 
