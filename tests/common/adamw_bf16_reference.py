@@ -264,6 +264,54 @@ def fused_kernel_mismatches(device: str, *, seed_shift: int = 0) -> list[str]:
     return mismatches
 
 
+def _launched_step(
+    named: list[tuple[str, tuple[Tensor, ...]]], step: int, grad_scale: Tensor | None, table_size: int
+) -> None:
+    """One AdamWBF16 step of every named ``(p, grad, exp_avg, exp_avg_sq)``, at most ``table_size`` tensors sharing a
+    group key per launch, as ``AdamWBF16.step`` groups them."""
+    group = {"betas": BETAS, "lr": LR, "eps": EPS, "weight_decay": 0.1}
+    hparams = (*_step_hparams(group, step), 1.0 - BETAS[0], 1.0 - BETAS[1])
+    launches: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
+    for name, tensors in named:
+        if tensors[0].numel():
+            seed = sr_seed_pair(_SR_KEY, step, sr_param_index(name))[0]
+            update = _FusedUpdate(tensors[0], tensors, hparams, seed, _divisibility(tensors))
+            launches[update.group_key].append(update)
+    for updates in launches.values():
+        for start in range(0, len(updates), table_size):
+            chunk = updates[start : start + table_size]
+            index, step_hparams, num_programs = _launch_tables(chunk)
+            _launch_fused(chunk, index, step_hparams, num_programs, grad_scale, None, table_size)
+
+
+def model_launch_mismatches(model: torch.nn.Module) -> list[str]:
+    """Step every parameter of ``model`` in bf16 under a random gradient twice, the second step with a deferred grad
+    scale, through launches of up to :data:`_MAX_TENSORS_PER_LAUNCH` tensors and through one launch per tensor (the
+    sm120 path); name each output that differs. Runs on CPU under ``TRITON_INTERPRET=1``."""
+    generator = torch.Generator().manual_seed(0)
+    params = [(name, p.detach().to(torch.bfloat16)) for name, p in model.named_parameters()]
+    grads = [torch.randn(p.shape, generator=generator).to(torch.bfloat16) for _, p in params]
+    copies = [
+        [
+            (name, (p.clone(), g.clone(), torch.zeros_like(p), torch.zeros_like(p)))
+            for (name, p), g in zip(params, grads, strict=True)
+        ]
+        for _ in range(2)
+    ]
+    for step, grad_scale in ((1, None), (2, torch.tensor(0.3))):
+        _launched_step(copies[0], step, grad_scale, _MAX_TENSORS_PER_LAUNCH)
+        _launched_step(copies[1], step, grad_scale, 1)
+    mismatches = [
+        f"{name} {role}"
+        for (name, grouped), (_, alone) in zip(*copies, strict=True)
+        for role, got, expected in zip(("param", "grad", "exp_avg", "exp_avg_sq"), grouped, alone, strict=True)
+        if not torch.equal(got, expected)
+    ]
+    if all(torch.equal(tensors[0], p) for (_, tensors), (_, p) in zip(copies[0], params, strict=True)):
+        mismatches.append("no parameter moved: the comparison is blind")
+    return mismatches
+
+
 # Step 1 from zero moments with eps 0 and no decay moves a weight by lr * m_hat / sqrt(v_hat) = lr * sign(grad) in
 # float64, so p = -lr under a negative gradient lands on 0, and a relative error r in the step leaves r * lr.
 FIRST_STEP_LR = 2.0**-10

@@ -41,6 +41,7 @@ from halo.optimizers.adamw_bf16 import (
 from halo.optimizers.stochastic_rounding import SR_BLOCK_SIZE, sr_param_index, sr_seed_pair
 from tests.common.adamw_bf16_reference import _per_parameter_kernel
 from tests.common.repo import probe_findings
+from tests.common.tiny_models import TINY_FAMILY_ROSTER
 
 _HPARAMS = (0.9, 0.999, 1.0 / 3.0, 0.1, 1e-8, 1.0 - 1e-3, 1.0 - 0.9, 1.0 - 0.999)
 _MARKER = "FUSED_ADAMW_MISMATCHES:"
@@ -72,6 +73,17 @@ import os
 os.environ["TRITON_INTERPRET"] = "1"
 from tests.common.adamw_bf16_reference import first_step_eager_mismatches
 print({_FIRST_STEP_MARKER!r} + "|".join(first_step_eager_mismatches()))
+"""
+_FAMILY_MARKER = "FAMILY_LAUNCH_MISMATCHES:"
+_FAMILY_PROBE = f"""
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+import torch
+from tests.common.adamw_bf16_reference import model_launch_mismatches
+from tests.common.tiny_models import TINY_FAMILY_ROSTER, tiny_family_model
+torch.manual_seed(0)
+model = tiny_family_model(TINY_FAMILY_ROSTER[{{family!r}}])
+print({_FAMILY_MARKER!r} + "|".join(model_launch_mismatches(model)))
 """
 _TARGETS = tuple(GPUTarget("cuda", arch, 32) for arch in (90, 100, 103))
 # Hopper, the two Blackwell capabilities the multi-tensor launch is gated to, and two Blackwell ones outside it.
@@ -582,6 +594,13 @@ def test_fused_first_step_lands_where_float64_adamw_does_interpreted():
 def test_fused_first_step_matches_the_eager_step_interpreted():
     """At beta2 0.99999, against the eager step, which takes 1 - beta from the float64 betas."""
     assert probe_findings(_FUSED_VS_EAGER_PROBE, _FIRST_STEP_MARKER) == []
+
+
+@pytest.mark.parametrize("family", sorted(TINY_FAMILY_ROSTER))
+def test_every_family_steps_alike_in_shared_and_lone_launches_interpreted(family):
+    """The multi-tensor launch steps each family's parameter set as one launch per tensor does, bit for bit, with and
+    without a deferred grad scale."""
+    assert probe_findings(_FAMILY_PROBE.format(family=family), _FAMILY_MARKER) == []
 
 
 if __name__ == "__main__":
