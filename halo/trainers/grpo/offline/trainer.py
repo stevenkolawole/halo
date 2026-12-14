@@ -58,13 +58,20 @@ from halo.models.attention.selection import effective_attn_implementation, is_do
 from halo.models.attention.tree import install_tree_attention, resolve_tree_plan_options
 from halo.models.capabilities import (
     TreeAttentionPath,
+    get_kept_layers_reserved_gib,
     get_tree_attention_path,
     supports_kept_layers,
     uses_packing_over_rows_alone,
     uses_saved_matmuls,
 )
 from halo.models.introspection.context_window import is_bounded_length
-from halo.models.kept_layers import CUDA_MEMORY, DeviceMemory, KeptLayers, apply_saved_matmuls
+from halo.models.kept_layers import (
+    CUDA_MEMORY,
+    DeviceMemory,
+    KeptLayers,
+    apply_attention_checkpoints,
+    apply_saved_matmuls,
+)
 from halo.models.moe.balancing import expert_load_token_weights
 from halo.models.moe.config_fields import has_routed_experts
 from halo.runtime.collectives import all_gather_cat
@@ -157,6 +164,7 @@ class OfflineGRPOTrainer(
     _kept_layers: KeptLayers | None = None
     _kept_layers_memory: DeviceMemory = CUDA_MEMORY
     _kept_count: int | None = None
+    _guards_attention_only: bool = False
 
     # Buffered per-sample key → logged sign prefixes (unclamped: negative side only, where it binds).
     _SIGN_METRIC_KEYS = {
@@ -358,11 +366,21 @@ class OfflineGRPOTrainer(
             if not self._precompute_reference:
                 self.ref_model = self.accelerator.prepare_model(self.ref_model, evaluation_mode=True)
         self._cache_group_ids(train_dataset, eval_dataset)
+        # Expert parallelism takes over checkpointing in _configure_distributed_modes and clears
+        # args.gradient_checkpointing, so the checks below read the value the run was configured with.
+        self._checkpoints_layers = bool(self.args.gradient_checkpointing)
         self._configure_distributed_modes()
         self._reject_unreproducible_chunked_head()
         self._verify_full_logits_fit(self._loss_logits_width())
         self._configure_row_packing()
         self._saves_matmuls, self._keeps_layers = self._resolve_kept_activations()
+        if self.args.checkpoint_attention_only is None:
+            # By default the per-step memory forecast decides which layers checkpoint only their attention; the others
+            # keep their whole-layer checkpoint, so the default never needs more memory than the device has.
+            self.args.checkpoint_attention_only = self._guards_attention_only = (
+                self._checkpoints_attention_only_by_default()
+            )
+        validate_checkpoint_keys(self.args, checkpoints_layers=self._checkpoints_layers, packs_rows=self._packs_rows)
         if self._precompute_reference:
             self.train_dataset = self._precompute_reference_logps(self.train_dataset, "training")
             if self.eval_dataset is not None:
@@ -392,6 +410,19 @@ class OfflineGRPOTrainer(
             saves = able and uses_saved_matmuls(config, _device_memory_gib())
             keeps = able and not saves and supports_kept_layers(config)
         return bool(saves), bool(keeps)
+
+    def _checkpoints_attention_only_by_default(self) -> bool:
+        """Whether an unset checkpoint_attention_only turns on: for a MoE tower with a llama-4 query scale (Mistral 4)
+        whose rows pack under gradient_checkpointing, so its expert exchange and products run once per step. Losses
+        and gradients are those of full checkpointing; the MoE activations stay held."""
+        config = self.accelerator.unwrap_model(self.model).config
+        return bool(
+            getattr(self, "_checkpoints_layers", self.args.gradient_checkpointing)
+            and not self._saves_matmuls
+            and self._packs_rows
+            and uses_packing_over_rows_alone(config)
+            and has_routed_experts(config)
+        )
 
     def _configure_row_packing(self) -> None:
         """COLLECTIVE when it packs. Flatten the rows of each batch into one forward, training, evaluation and
@@ -590,25 +621,59 @@ class OfflineGRPOTrainer(
         """COLLECTIVE on a training step with kept_layers_per_step: every rank keeps the count the poorest one can
         afford, since FSDP gathers a layer's weights at other times in a kept layer than in a checkpointed one. The
         backward runs after this returns, outside the forwards it measures."""
-        if not (model.training and torch.is_grad_enabled() and self._packs_rows):
+        attention_only = self.args.checkpoint_attention_only
+        # After the train loop's gradient_checkpointing_enable, which sets every layer's flag again; every rank applies.
+        training = model.training and torch.is_grad_enabled()
+        if attention_only and training and apply_attention_checkpoints(model) and is_global_main_process():
+            logger.info("Offline GRPO checkpoints only the attention of every decoder layer.")
+        if not (training and self._packs_rows):
             return nullcontext()
         if self._saves_matmuls:
             # After the train loop's gradient_checkpointing_enable, which installs the functions this wraps.
             if apply_saved_matmuls(model) and is_global_main_process():
                 logger.info("Offline GRPO's checkpointed layers keep their matrix products' outputs.")
             return nullcontext()
-        if not self._keeps_layers:
+        guards = self._guards_attention_only and not self._keeps_layers
+        if not (self._keeps_layers or guards):
             return nullcontext()
         if self._kept_layers is None:
-            self._kept_layers = KeptLayers(model, self._kept_layers_memory)
+            reserved_gib = kept_layers_reserved_gib(self.args, model)
+            self._kept_layers = KeptLayers(
+                model,
+                self._kept_layers_memory,
+                reserved_bytes=None if reserved_gib is None else int(reserved_gib * 2**30),
+                attention_only=attention_only and not guards,
+                guards_attention_only=guards,
+                held_bytes=self._deferred_gradient_bytes,
+            )
         sizes = (int(attention_mask.sum()), int(completion_mask.sum()))
-        count = rank_min([self._kept_layers.forecast(sizes).kept])[0]
+        forecast = self._kept_layers.forecast(sizes)
+        count = rank_min([forecast.kept])[0]
         if count != self._kept_count and is_global_main_process():
             logger.info(
-                "Offline GRPO keeps the activations of %d of %d decoder layers.", count, len(self._kept_layers.layers)
+                "Offline GRPO keeps the %sactivations of %d of %d decoder layers.",
+                "MoE " if guards else "attention " if attention_only else "",
+                count,
+                len(self._kept_layers.layers),
             )
+        if not getattr(self, "_held_logged", False) and is_global_main_process():
+            held = self._deferred_gradient_bytes()
+            if held:
+                self._held_logged = True
+                logger.info(
+                    "Offline GRPO's kept-layers forecast counts %.2f GiB of held gradients once; forecast peak %.2f GiB.",
+                    held / 2**30,
+                    forecast.peak / 2**30,
+                )
         self._kept_count = count
         return self._kept_layers.keeping(count, sizes)
+
+    def _deferred_gradient_bytes(self) -> int:
+        """Gradients the optimizer keeps for expert updates it runs inside the next forward (0 without deferral)."""
+        optimizer = getattr(self, "optimizer", None)
+        optimizer = getattr(optimizer, "optimizer", optimizer)  # under accelerate's wrapper
+        held = getattr(optimizer, "deferred_held_bytes", None)
+        return held() if callable(held) else 0  # pyright: ignore[reportReturnType]
 
     @staticmethod
     def _joined_rows(
@@ -823,3 +888,33 @@ class OfflineGRPOTrainer(
 
         logs = {**logs, **metrics}
         super().log(logs, start_time)
+
+
+def kept_layers_reserved_gib(args, model) -> float | None:
+    """The configured reserve, or the family's (ModelCapabilities); None keeps 10% of the card."""
+    configured = getattr(args, "kept_layers_reserved_gib", None)
+    if configured is not None:
+        return configured
+    config = getattr(model, "config", None)
+    return None if config is None else get_kept_layers_reserved_gib(config)
+
+
+def validate_checkpoint_keys(args, *, checkpoints_layers: bool, packs_rows: bool) -> None:
+    """The checkpoint keys' combinations offline GRPO accepts. ``checkpoints_layers`` is gradient_checkpointing as
+    configured, before expert parallelism clears it. Module level, so a pack script can check an arm's config on CPU."""
+    reserved_gib = getattr(args, "kept_layers_reserved_gib", None)
+    if reserved_gib is not None and reserved_gib < 0:
+        raise ValueError(f"kept_layers_reserved_gib is a size in GiB, not {reserved_gib}.")
+    if args.kept_layers_per_step and args.checkpoint_saves_matmuls:
+        raise ValueError("kept_layers_per_step and checkpoint_saves_matmuls spend the same memory; choose one.")
+    if args.checkpoint_attention_only and (args.checkpoint_saves_matmuls or not checkpoints_layers):
+        raise ValueError(
+            "checkpoint_attention_only replaces every layer's whole-layer checkpoint with one around its attention: "
+            "it needs gradient_checkpointing and excludes checkpoint_saves_matmuls."
+        )
+    if (args.kept_layers_per_step or args.checkpoint_saves_matmuls) and not (checkpoints_layers and packs_rows):
+        raise ValueError(
+            "kept_layers_per_step and checkpoint_saves_matmuls change what checkpointed layers keep on packed rows; this "
+            f"run has gradient_checkpointing={checkpoints_layers} and packs rows: {packs_rows}. "
+            "Drop them, or turn gradient_checkpointing on on a run whose rows pack."
+        )

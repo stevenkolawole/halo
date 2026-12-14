@@ -11,7 +11,7 @@ from transformers import modeling_flash_attention_utils as flash_utils
 from halo.data.collators.offline_grpo import REF_PER_TOKEN_LOGPS_COLUMN, OfflineGRPODataCollatorWithPadding
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.trainers.grpo.offline import trainer as trainer_module
-from halo.trainers.grpo.offline.moved_rows import moved_rows
+from halo.trainers.grpo.offline.moved_rows import moved_rows, slot_index
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 from tests.common.gloo import run_gloo_ranks
 from tests.common.offline_grpo import make_offline_tokenizer, offline_grpo_config, skewed_length_groups
@@ -177,6 +177,19 @@ def test_a_run_with_moved_rows_trains_and_logs_as_at_home(tmp_path, loss_type, k
 def test_one_rank_keeps_its_rows(tmp_path):
     trainer = _trainer(str(tmp_path))
     assert trainer._packs_rows and not trainer._moves_rows
+
+
+def test_the_slot_index_puts_each_rows_positions_at_its_own_columns():
+    generator = torch.Generator().manual_seed(0)
+    for _ in range(20):
+        width = int(torch.randint(1, 12, (), generator=generator))
+        order = torch.randperm(16, generator=generator)[: int(torch.randint(1, 16, (), generator=generator))].tolist()
+        widths = torch.randint(1, width + 1, (len(order),), generator=generator).tolist()
+        expected = [
+            row * width + column for row, row_width in zip(order, widths, strict=True) for column in range(row_width)
+        ]
+        index = slot_index(order, widths, width)
+        assert index.dtype == torch.int64 and index.tolist() == expected
 
 
 if __name__ == "__main__":

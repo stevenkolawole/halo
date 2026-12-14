@@ -13,7 +13,6 @@ import torch
 
 import halo.distributed.expert_parallel.config as ep_config_module
 from halo.distributed.expert_parallel.deepep.backends import _ElasticBackend, _LegacyBackend
-from halo.distributed.expert_parallel.moe_layer import compute as expert_compute
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, named_ep_layers
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE
@@ -258,8 +257,8 @@ class _ElasticHandle:
 
 
 def test_the_elastic_backend_hands_on_the_handles_counts():
-    """V2 reports the counts on its ``EPHandle``."""
-    backend = _ElasticBackend(SimpleNamespace(hidden_dim=256, num_experts=8))
+    """V2 reports the counts on its ``EPHandle`` when the dispatch reads them to the host."""
+    backend = _ElasticBackend(SimpleNamespace(hidden_dim=256, num_experts=8, receive_counts_on_device=False))
     handle = _ElasticHandle([3, 0, 2, 5])
     recv = (torch.zeros(4, 256), torch.zeros(4, 2, dtype=torch.long), torch.zeros(4, 2))
     buffer = SimpleNamespace(dispatch=lambda x, **kwargs: (*recv, handle, None))
@@ -283,14 +282,15 @@ def test_the_legacy_backend_hands_on_its_fourth_dispatch_output():
     assert counts == (1, 4, 0, 2) and isinstance(counts, tuple)
 
 
-@pytest.mark.parametrize("family", ["gemma4_text", "qwen3_moe"])
+@pytest.mark.parametrize("family", ["gemma4_text", "qwen3_moe", "mistral4"])
 @pytest.mark.parametrize("slot_factor", [0.0, 2.0], ids=["keep_all", "factor2"])
 def test_device_receive_counts_compute_bit_identically(family, slot_factor, monkeypatch):
-    """Device receive counts (the Gemma 4 layer graphs' dispatch): the counts stay a device tensor and DeepEP's -1 slots
-    sort into a trailing group no product reads. Output, token and weight gradients and every expert gradient match the
-    host-count path bit for bit, with DEVICE_COUNT_SLOT_FACTOR keeping every slot (0) or its default bound (2)."""
-    monkeypatch.setattr(expert_compute, "DEVICE_COUNT_SLOT_FACTOR", slot_factor)
+    """Device receive counts (the Gemma 4 layer graphs' dispatch, ep_receive_counts_on_device for Mistral 4): the counts
+    stay a device tensor and DeepEP's -1 slots sort into a trailing group no product reads. Output, token and weight
+    gradients and every expert gradient match the host-count path bit for bit, with ep_receive_slot_factor keeping every
+    slot (0) or its default bound (2)."""
     layer = _ep_layer(family, grouped=True)
+    monkeypatch.setattr(layer.ep_config, "receive_slot_factor", slot_factor)
     tokens, experts, weights, grad_out, _ = _family_inputs(layer)
     # Two DeepEP padding slots, as a worst-case receive buffer leaves them; the host path never sees them.
     padded = experts.clone()

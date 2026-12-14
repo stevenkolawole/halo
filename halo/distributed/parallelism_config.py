@@ -67,6 +67,14 @@ class ParallelismConfig:
     ep_buffer_backend: EPBufferBackend = "auto"  # "auto" == "elastic" (DeepEP V2); "legacy" = V1 CUDA-IPC
     # Seat experts on ranks by their counted load (ExpertPlacement), where the family and layout allow it.
     ep_expert_placement: bool = True
+    # How many of the plans after steps 1, 2, 4, ... are made (0: all); None takes the family's EXPERT_PLACEMENT_PLANS.
+    ep_placement_plans: int | None = None
+    # DeepEP's receive counts kept on the device, with no host read per MoE layer; None takes the family's default.
+    ep_receive_counts_on_device: bool | None = None
+    # With them on the device, the expert slots kept after the sort, in balanced ranks' worth (0 keeps every slot).
+    ep_receive_slot_factor: float = 2.0
+    # AdamWBF16 runs each MoE layer's fused fp32 expert update just before the forward of the layer ahead of it.
+    ep_defer_expert_updates: bool = True
 
     # The rows one MoE forward carries per device and the max_length the dispatch-ceiling gate checks;
     # 0 rows = no budget, 0 length = context window.
@@ -84,6 +92,8 @@ class ParallelismConfig:
     # where they do not, False turns them off.
     fsdp_embedding_rows: bool | None = None
     fsdp_early_output_layer: bool = True
+    # Start a step's first FSDP2 gathers before its host preparation; None takes the family's capability row.
+    fsdp_early_first_gathers: bool | None = None
     use_hsdp: bool = False  # shard within an NVLink domain, replicate across domains
     expert_lora: Optional[ExpertLoraSpec] = None
     merge_expert_lora_on_save: bool = False
@@ -454,6 +464,9 @@ class ParallelismConfig:
                 experts_fsdp_managed=self.experts_fsdp_managed,
                 ep_buffer_backend=self.ep_buffer_backend,
                 expert_placement=self.ep_expert_placement,
+                placement_plans=self.ep_placement_plans,
+                receive_counts_on_device=self.ep_receive_counts_on_device,
+                receive_slot_factor=self.ep_receive_slot_factor,
             )
         return self._ep_config
 

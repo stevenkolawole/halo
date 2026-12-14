@@ -13,6 +13,9 @@ class EPMistral4MoELayer(EPGroupLimitedMoELayerBase):
     FAMILY = MISTRAL4
 
     SUPPORTS_EXPERT_PLACEMENT = True
+    # Measured on Small 4's offline GRPO row on 8 B300s (7.22x stack, runs/final14/results/post3_lium_mistral4).
+    RECEIVE_COUNTS_ON_DEVICE_BY_DEFAULT = True
+    EXPERT_PLACEMENT_PLANS = 1
 
     def _routing_scores(self, router_logits: torch.Tensor) -> torch.Tensor:
         """``Mistral4TopkRouter`` scores with a softmax over all experts."""

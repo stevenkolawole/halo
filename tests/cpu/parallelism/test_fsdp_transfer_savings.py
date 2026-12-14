@@ -130,6 +130,7 @@ def _step_rank(rank: int, tmp_path: str) -> None:
 
 
 def test_the_savings_train_the_step_fsdp2_trains(tmp_path):
+    pytest.importorskip("flash_attn.cute")  # the ranks run layouts.reference_kernel, FA4's call path
     run_gloo_ranks(_step_rank, RANKS, str(tmp_path))
 
 
@@ -215,6 +216,7 @@ def _training_rank(rank: int, tmp_path: str) -> None:
 
 
 def test_the_savings_take_the_same_clipped_optimizer_steps(tmp_path):
+    pytest.importorskip("flash_attn.cute")  # the ranks run layouts.reference_kernel, FA4's call path
     run_gloo_ranks(_training_rank, RANKS, str(tmp_path))
 
 

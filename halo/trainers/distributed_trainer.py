@@ -40,6 +40,7 @@ from halo.model_loading.parallel.peft_setup import (
     verify_adapters_trainable,
 )
 from halo.models.attention.sdpa_flex_sliding import reject_full_determinism_after_warmup
+from halo.models.capabilities import get_model_capabilities
 from halo.models.families.qwen4_exp.forwards import verify_qwen4_exp_patched
 from halo.models.introspection.config_access import (
     ROUTER_AUX_FIELDS,
@@ -52,6 +53,7 @@ from halo.models.introspection.context_window import bounded_row_length
 from halo.models.introspection.unwrapping import find_peft_model, unwrap_framework_wrappers
 from halo.models.moe.config_fields import resolve_active_router_aux_loss_coef
 from halo.models.moe.router_logits import mark_router_logits_forced_off
+from halo.optimizers.adamw_bf16 import attach_expert_bf16_shadows, defer_expert_updates
 from halo.optimizers.registry import (
     NAMED_OPTIMIZER_BUILDERS,
     optim_name,
@@ -99,6 +101,7 @@ from halo.trainers.parallelism.adapter_rules import (
     reject_unsaved_grown_vocabulary,
 )
 from halo.trainers.parallelism.ep_layers import EPLayersMixin, apply_checkpointing_args, resolve_use_reentrant
+from halo.trainers.parallelism.first_gathers import first_forward_groups, start_first_gathers
 from halo.trainers.parallelism.grad_clipping import GradientClippingMixin
 from halo.trainers.parallelism.grad_sync import GradientSyncMixin
 from halo.trainers.parallelism.mode_setup import ModeSetupMixin, reject_unsynced_trainable_params
@@ -651,6 +654,7 @@ class DistributedTrainerMixin(
             return loss
         self._warn_once_on_thin_memory_margin()
         _skip_settled_train_walk(model)
+        self._start_first_gathers(model)
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
         try:
@@ -677,6 +681,24 @@ class DistributedTrainerMixin(
             self._froze_objects = True
             gc.collect()
             gc.freeze()
+
+    def _start_first_gathers(self, model) -> None:
+        """COLLECTIVE. Start the gathers the forward waits on first, so they run during the batch's host preparation
+        (``halo.trainers.parallelism.first_gathers``), where ``fsdp_early_first_gathers`` or, unset, the family's
+        capability row asks for it."""
+        if model is None:
+            return
+        groups = getattr(self, "_first_gather_groups", None)
+        if groups is None:
+            asked = self.parallelism_config.fsdp_early_first_gathers
+            config = getattr(self.model, "config", None)
+            early = (
+                asked
+                if asked is not None
+                else config is not None and get_model_capabilities(config).early_first_gathers
+            )
+            groups = self._first_gather_groups = first_forward_groups(model) if early else []
+        start_first_gathers(model, groups)
 
     def _warn_once_on_thin_memory_margin(self):
         """After the first optimizer step, where weights, grads, optimizer state and a backward's activations first
@@ -719,6 +741,11 @@ class DistributedTrainerMixin(
                     optim_name(self.args.optim), self.parallelism_config, getattr(self.model, "config", None)
                 )
                 super().create_optimizer()
+            if self.parallelism_config.ep_defer_expert_updates:
+                # Each MoE layer's fp32 expert update runs beside the forward ahead of it.
+                defer_expert_updates(self.optimizer, self._ep_layers())
+            # The fused step writes each fp32 expert bank's bf16 copy, which the forward reads (attach_expert_bf16_shadows).
+            attach_expert_bf16_shadows(self.optimizer, self._ep_layers())
 
         self._register_grad_sync_step_hooks()
         self._install_expert_placement()

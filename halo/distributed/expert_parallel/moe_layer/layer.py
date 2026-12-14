@@ -59,6 +59,12 @@ class EPMoELayerBase(
 
     # Whether the run may reseat this family's experts by load (``expert_seats``).
     SUPPORTS_EXPERT_PLACEMENT: ClassVar[bool] = False
+    # How many of the placement plans after steps 1, 2, 4, ... an unset ep_placement_plans makes; 0 makes all of them.
+    EXPERT_PLACEMENT_PLANS: ClassVar[int] = 0
+    # Whether the dispatch may keep DeepEP's receive counts on the device (no host read per MoE layer), and whether an
+    # unset ep_receive_counts_on_device does so.
+    SUPPORTS_RECEIVE_COUNTS_ON_DEVICE: ClassVar[bool] = True
+    RECEIVE_COUNTS_ON_DEVICE_BY_DEFAULT: ClassVar[bool] = False
 
     # The family's checkpoint name, which becomes the export key in ``replicated_named_params``; resolved per instance
     # from ``FAMILY.shared_expert_attrs`` for a family that declares one.
@@ -156,7 +162,9 @@ class EPMoELayerBase(
         self.fp32_router = ep_config.fp32_router
         self.fp32_experts = ep_config.fp32_experts
 
-        self.dispatcher = DeepEPDispatcher(ep_config, self.num_experts, hidden_dim)
+        self.dispatcher = DeepEPDispatcher(
+            ep_config, self.num_experts, hidden_dim, receive_counts_on_device=self._resolve_receive_counts_on_device()
+        )
         self._grad_sync_hooks = []
 
         self._use_grouped_mm = ep_config.grouped_gemm_enabled
@@ -190,6 +198,15 @@ class EPMoELayerBase(
         # Labels the dispatch / expert-compute / combine spans at no device cost; benchmark_sft_ep.py
         # --comm_profile swaps in EPSpanTimer.time_operation, which syncs per span to time it.
         self._perf: Callable[[str], contextlib.AbstractContextManager] = torch.profiler.record_function
+
+    def _resolve_receive_counts_on_device(self) -> bool:
+        """``ep_receive_counts_on_device`` as set, else the family's default; raises where the family refuses it."""
+        asked = self.ep_config.receive_counts_on_device
+        if asked and not self.SUPPORTS_RECEIVE_COUNTS_ON_DEVICE:
+            raise ValueError(
+                f"ep_receive_counts_on_device=true: {type(self).__name__} needs the host receive counts. Unset it."
+            )
+        return self.RECEIVE_COUNTS_ON_DEVICE_BY_DEFAULT if asked is None else asked
 
     def _adopt_routing(self, original_layer: nn.Module) -> None:
         """Read the routing knobs the forward consumes. An override calls ``super()`` first and may read the router."""

@@ -19,14 +19,10 @@ from halo.kernels.lowp.spec import LowpSpec
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
 from halo.models.moe.expert_layout import ExpertLayoutKind
+from halo.optimizers.bf16_shadow import BF16Shadow, cast_through_shadow
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
-
-# With the receive counts on the device, the expert compute keeps this many times a balanced rank's slots (received rows x
-# top_k / ep_size) after the sort and drops the rest, which are DeepEP's -1 slots; more valid slots than that trips a
-# device assert. 0 keeps every slot.
-DEVICE_COUNT_SLOT_FACTOR = 2.0
 
 # Tokens the expert-kernel warmup runs. The kernels do not specialize on their row count
 # (``do_not_specialize``), so one count compiles the binary every dispatch size runs.
@@ -56,6 +52,8 @@ class EPExpertComputeMixin:
 
     # Fused GLU-combine kernel, derived from the resolved activation by ``_resolve_activation``; None = eager.
     _fused_glu_mul: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None
+    # bf16 copies of the fp32 expert banks the fused optimizer step writes, by attribute; None = cast each forward.
+    _expert_bf16_shadows: dict[str, BF16Shadow] | None = None
 
     def set_lowp_compute(self, lowp: LowpSpec, *, weight_cacheable: bool) -> bool:
         """Set this layer's expert-compute precision from ``lowp``; return whether it applies, False on the
@@ -303,12 +301,12 @@ class EPExpertComputeMixin:
             offs = offs[:E]
             # The valid slots sort first, so a fixed prefix holds them all; inv_map's entries past it are skipped as
             # padding. Shapes stay a function of the receive's size, with no host read.
-            slots = experts.numel()
-            if DEVICE_COUNT_SLOT_FACTOR > 0:
-                bound = min(slots, -(-int(DEVICE_COUNT_SLOT_FACTOR * slots / self.ep_size) // 128) * 128)
+            slots, factor = experts.numel(), self.ep_config.receive_slot_factor
+            if factor > 0:
+                bound = min(slots, -(-int(factor * slots / self.ep_size) // 128) * 128)
                 torch._assert_async(
                     offs[-1] <= bound,
-                    "More valid expert slots than DEVICE_COUNT_SLOT_FACTOR keeps; raise it.",
+                    "More valid expert slots than ep_receive_slot_factor keeps; raise it.",
                 )
                 sorted_token_idx, sorted_weights, sorted_expert_ids = (
                     sorted_token_idx[:bound],
@@ -352,10 +350,15 @@ class EPExpertComputeMixin:
     ) -> torch.Tensor:
         """``x @ W[weight_attr]`` over the base weight alone; a layer whose base is no parameter overrides it. fp32
         master weights (``fp32_experts``) on the bf16 path take one node whose weight gradient comes back in fp32
-        from the GEMM, with no separate cast."""
+        from the GEMM, with no separate cast; where the fused step wrote the bank's bf16 copy, that node reads it in
+        place of casting the bank (the same round-to-nearest bits)."""
         weight = getattr(self, weight_attr)
+        shadow = None if self._expert_bf16_shadows is None else self._expert_bf16_shadows.get(weight_attr)
         if weight.dtype != out_dtype and weight.is_cuda and (self._lowp is None or not self._lowp.enabled):
-            return grouped_mm_upcast_weight(x, weight, offs=offs, dtype=out_dtype)
+            compute_weight = None if shadow is None or out_dtype != torch.bfloat16 else shadow.current(weight)
+            return grouped_mm_upcast_weight(x, weight, offs=offs, dtype=out_dtype, compute_weight=compute_weight)
+        if shadow is not None and out_dtype == torch.bfloat16 and self._lowp is None:
+            return self._grouped_mm(x, cast_through_shadow(weight, shadow), offs=offs)
         return self._grouped_mm(x, weight.to(out_dtype), offs=offs)
 
     def _grouped_mm(

@@ -34,6 +34,7 @@ def test_wgrad_mode_reads_env(monkeypatch):
     monkeypatch.delenv(gm.WGRAD_FP32_ENV)
     assert gm._wgrad_fp32_mode() == "quack"
 
+
 def test_the_fp32_weight_gradient_defaults_off_on_blackwell_unless_named(monkeypatch):
     """HALO_EXPERT_WGRAD_FP32 unset: "off" on compute capability 10 and above, "quack" below; a named value wins."""
     monkeypatch.delenv(gm.WGRAD_FP32_ENV, raising=False)

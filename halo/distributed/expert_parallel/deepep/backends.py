@@ -32,6 +32,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
 )
+from halo.kernels.histogram import sync_free_bincount
 from halo.kernels.moe_permute import WIRE_ROWS_ATTR, set_wire_width
 from halo.log import warn_once
 from halo.models.moe.balancing import is_no_cpu_sync_dispatch
@@ -368,7 +369,8 @@ class _ElasticBackend(DeepEPBackend):
         )
 
     def dispatch_forward(self, x, topk_idx, topk_weights):
-        sync_free = is_no_cpu_sync_dispatch()
+        # A captured layer graph cannot read counts on the host, so its dispatch keeps them on the device too.
+        sync_free = bool(self._d.receive_counts_on_device) or is_no_cpu_sync_dispatch()
         recv_x, recv_topk_idx, recv_topk_weights, handle, _ = self.buffer.dispatch(
             self._pad(x),
             topk_idx=topk_idx,
@@ -528,8 +530,6 @@ class _LegacyBackend(DeepEPBackend):
 def device_recv_counts(recv_topk_idx: torch.Tensor, num_local_experts: int) -> torch.Tensor:
     """Received slots per local expert as an int64 device tensor, with no host read; ids outside the range (DeepEP's
     -1 padding) are not counted."""
-    from halo.kernels.histogram import sync_free_bincount  # noqa: PLC0415
-
     ids = recv_topk_idx.reshape(-1)
     valid = (ids >= 0) & (ids < num_local_experts)
     return sync_free_bincount(

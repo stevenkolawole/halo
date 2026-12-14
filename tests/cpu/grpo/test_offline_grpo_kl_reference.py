@@ -286,6 +286,7 @@ def _loss_forwards(ref_model) -> tuple[list[dict], _PeftPolicy]:
         accelerator=types.SimpleNamespace(unwrap_model=lambda model: model),
         _get_per_token_logps=per_token_logps,
         _joined_rows=OfflineGRPOTrainer._joined_rows,
+        _keeping_layers=lambda *_: contextlib.nullcontext(),  # every layer checkpointed as configured
     )
     host._reference_policy = types.MethodType(LogprobScoringMixin._reference_policy, host)
     inputs = {

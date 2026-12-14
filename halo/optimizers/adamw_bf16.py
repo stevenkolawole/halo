@@ -7,15 +7,18 @@ import functools
 import logging
 import math
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any, NamedTuple
 
 import torch
 import triton
 import triton.language as tl
-from torch import Tensor
+from torch import Tensor, nn
+from torch.distributed.tensor import DTensor
 
 from halo.optimizers.adamw_fp32_fused import can_fuse, fused_adam_fp32_step
+from halo.optimizers.bf16_shadow import BF16Shadow
+from halo.optimizers.deferred_updates import DeferredUpdates
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -429,13 +432,51 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         if not 0.0 <= betas[1] < 1.0:
             raise ValueError(f"Invalid beta2: {betas[1]}")
 
-        super().__init__(params, {"lr": lr, "betas": betas, "eps": eps, "weight_decay": weight_decay})
+        super().__init__(params, {"lr": lr, "betas": betas, "eps": eps, "weight_decay": weight_decay})  # pyright: ignore[reportCallIssue]
         require_param_names(self.param_groups, type(self).__name__)
         self._use_triton = use_triton
         # fp32 params step in one pass, with the eager step's bits (halo.optimizers.adamw_fp32_fused).
         self._fuses_fp32 = use_triton
         self._grad_scale: Tensor | None = None
         self._grad_multipliers: dict[int, float] = {}
+        # Set by defer_module_updates: fused fp32 updates that run just before their owner's next forward.
+        self._deferral: DeferredUpdates | None = None
+        # Set by attach_bf16_shadows: fp32 params whose fused step also writes their bf16 copy, by id.
+        self._bf16_shadows: dict[int, BF16Shadow] = {}
+
+    def defer_module_updates(self, modules: Sequence[nn.Module], params_of: Callable[[nn.Module], Iterable[Tensor]]):
+        """Run the fused fp32 update of each module's ``params_of`` parameters on a side stream, submitted just before
+        the forward of the module ahead of it in ``modules`` (forward order), with the same inputs and bits as at
+        :meth:`step`. Everything pending is flushed before the next step, a state dict, a settle or a kept-grad
+        ``zero_grad``; :meth:`flush_deferred_updates` is for any other reader of those weights or their state."""
+        if self._deferral is not None:
+            raise RuntimeError("AdamWBF16.defer_module_updates: already deferring")
+        self._deferral = DeferredUpdates()
+        self._deferral.register(modules, params_of)
+        self.register_state_dict_pre_hook(lambda _optimizer: self.flush_deferred_updates())
+        self.register_load_state_dict_pre_hook(lambda _optimizer, _state_dict: self.flush_deferred_updates())
+
+    def deferred_held_bytes(self) -> int:
+        """Device bytes the deferred updates keep alive until the next forward runs them (gradients, mostly)."""
+        return 0 if self._deferral is None else self._deferral.held_bytes()
+
+    def attach_bf16_shadows(self, shadows: dict[Tensor, BF16Shadow]) -> None:
+        """Have the fused fp32 step of each param also write its bf16 copy, in the same pass and on the same stream."""
+        self.flush_deferred_updates()
+        self._bf16_shadows.update({id(p): shadow for p, shadow in shadows.items()})
+
+    def flush_deferred_updates(self) -> None:
+        """Submit every deferred update and make the current stream wait for them. A no-op when nothing is deferred."""
+        if self._deferral is not None:
+            self._deferral.flush()
+
+    def settle_step(self, skipped: bool) -> None:
+        # Only a skipped step restores state, which its deferred updates must have written first. An applied step
+        # leaves its updates pending: the row logs every step, so a flush here ran them all before the next forward
+        # and nothing overlapped (mistral4_design2_check: lookahead_submissions 0).
+        if skipped:
+            self.flush_deferred_updates()
+        super().settle_step(skipped)
 
     def defer_grad_scale(self, scale: Tensor) -> None:
         """Multiply every gradient by ``scale`` (a device fp32 scalar) once, inside the next :meth:`step`. Each is
@@ -460,6 +501,9 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         # A scale or divide deferred for gradients that are being discarded must not reach the next step's.
         self._grad_scale = None
         self._grad_multipliers = {}
+        if not set_to_none:
+            # Zeroed in place, a held gradient would reach its deferred update as zeros.
+            self.flush_deferred_updates()
         super().zero_grad(set_to_none=set_to_none)
 
     @torch.no_grad()
@@ -469,12 +513,15 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             with torch.enable_grad():
                 loss = closure()
 
+        self.flush_deferred_updates()
         grad_scale, self._grad_scale = self._grad_scale, None
         multipliers, self._grad_multipliers = self._grad_multipliers, {}
         skip = self._take_step_skip(self.param_groups)
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
         fused_params = []
+        # The clip scale and skip flag as they stand now, for updates that run after the trainer may rewrite them.
+        deferred_inputs: tuple[Tensor | None, Tensor | None] | None = None
         for group in self.param_groups:
             # They carry the group's hyperparameters, so they live per group (and dtype).
             flagged_operands: dict[torch.dtype, tuple[Tensor, ...]] = {}
@@ -527,7 +574,41 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 exp_avg_sq = to_local(state["exp_avg_sq"])
                 local_grad = to_local(p.grad)
                 if self._fuses_fp32 and can_fuse(p_data, local_grad, exp_avg, exp_avg_sq):
-                    fused_adam_fp32_step(
+                    position = None if self._deferral is None else self._deferral.position_of(p)
+                    shadow = self._bf16_shadows.get(id(p))
+                    if shadow is not None and shadow.transient and position is None:
+                        shadow = None  # a transient copy needs the deferred launch; here the forward casts
+                    transient = shadow is not None and shadow.transient
+                    shadow_tensor = None if shadow is None or transient else shadow.current(p)
+                    if position is None:
+                        fused_adam_fp32_step(
+                            p_data,
+                            local_grad,
+                            exp_avg,
+                            exp_avg_sq,
+                            beta1=beta1,
+                            beta2=beta2,
+                            step_size=step_size,
+                            bc2_sqrt=bc2_sqrt,
+                            eps=eps,
+                            wd_factor=wd_factor,
+                            grad_scale=grad_scale,
+                            grad_multiplier=multipliers.get(id(p), 1.0),
+                            skip=skip,
+                            shadow=shadow_tensor,
+                        )
+                        if shadow is not None:
+                            shadow.mark(p)
+                        continue
+                    if deferred_inputs is None:
+                        deferred_inputs = (
+                            None if grad_scale is None else grad_scale.clone(),
+                            None if skip is None else skip.clone(),
+                        )
+                    scale_copy, skip_copy = deferred_inputs
+                    launch = functools.partial(
+                        _fused_step_filling_copy if transient else fused_adam_fp32_step,
+                        *((shadow, p) if transient else ()),
                         p_data,
                         local_grad,
                         exp_avg,
@@ -538,10 +619,16 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                         bc2_sqrt=bc2_sqrt,
                         eps=eps,
                         wd_factor=wd_factor,
-                        grad_scale=grad_scale,
+                        grad_scale=scale_copy,
                         grad_multiplier=multipliers.get(id(p), 1.0),
-                        skip=skip,
+                        skip=skip_copy,
+                        **({} if transient else {"shadow": shadow_tensor}),
                     )
+                    held = [t for t in (local_grad, scale_copy, skip_copy, shadow_tensor) if t is not None]
+                    self._deferral.defer(position, launch, held)  # pyright: ignore[reportOptionalMemberAccess]
+                    if shadow is not None and not transient:
+                        # The copy is current once the launch the owner's forward waits for has run.
+                        shadow.mark(p)
                     continue
                 grad_fp32 = _scaled_grad(to_local(p.grad), grad_scale, multipliers.get(id(p), 1.0)).float()
                 ea_decay, easq_decay, p_decay, denom_eps = beta1, beta2, wd_factor, eps
@@ -565,6 +652,8 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 _fused_adam_bf16_step(launch, grad_scale, skip)
         if fused_params:
             torch.autograd.graph.increment_version(fused_params)
+        if self._deferral is not None:
+            self._deferral.mark_step()
         return loss
 
 
@@ -593,3 +682,82 @@ def adamw_bf16_optimizer_from_args(model: torch.nn.Module, args: Any, decay_para
             f"{fp32_count / 1e6:.1f}M fp32 params (standard)"
         )
     return optimizer
+
+
+def defer_expert_updates(optimizer: torch.optim.Optimizer, layers: Sequence[nn.Module]) -> int:
+    """Defer each MoE layer's fused fp32 expert update to just before the forward of the layer ahead of it in
+    ``layers`` (EP MoE layers in forward order), where ``optimizer`` is an AdamWBF16 on the fused fp32 step and every
+    expert weight is a plain fp32 CUDA tensor it steps: the configuration design 2 was measured on (Mistral Small 4,
+    runs/mistral4_cut12/results/mistral4_design2_probe3). ``ep_defer_expert_updates=false`` keeps every update in
+    :meth:`AdamWBF16.step`. Returns how many layers defer."""
+    if not isinstance(optimizer, AdamWBF16) or optimizer._deferral is not None or not optimizer._fuses_fp32:
+        return 0
+    if not layers:
+        return 0
+    params = [param for layer in layers for _, param in layer.expert_named_params()]
+    if not params or not optimizer.steps_params(params):
+        return 0
+    if not all(
+        p.dtype == torch.float32 and p.is_cuda and p.requires_grad and not isinstance(p, DTensor) for p in params
+    ):
+        return 0
+    optimizer.defer_module_updates(layers, lambda layer: [param for _, param in layer.expert_named_params()])
+    if is_global_main_process():
+        logger.info(f"✓ AdamWBF16: the fp32 experts of {len(layers)} MoE layers update just before their next forward")
+    return len(layers)
+
+
+def _fused_step_filling_copy(shadow: BF16Shadow, param: Tensor, p_data: Tensor, *args, **kwargs) -> None:
+    """The deferred fused step of a transiently shadowed weight: allocates the bf16 copy on the update's stream, steps
+    the weight and writes the copy in one pass, and hands the copy to the forward that waits for this launch."""
+    copy = torch.empty(p_data.shape, dtype=torch.bfloat16, device=p_data.device)
+    fused_adam_fp32_step(p_data, *args, shadow=copy, **kwargs)
+    shadow.fill(copy, param)
+
+
+def _invalidate_expert_bf16_shadows(layer: nn.Module, _incompatible_keys) -> None:
+    for shadow in layer._expert_bf16_shadows.values():
+        shadow.invalidate()
+
+
+def attach_expert_bf16_shadows(optimizer: torch.optim.Optimizer, layers: Sequence[nn.Module]) -> int:
+    """Give each fp32 expert bank of ``layers`` a bf16 copy that the fused fp32 step writes beside the weight, so the
+    expert forward and its recompute read the copy in place of casting the bank: bit for bit the same round-to-nearest.
+    Needs an AdamWBF16 on the fused fp32 step that steps every bank as a plain contiguous fp32 CUDA tensor, outside
+    low-precision compute. Returns how many banks have a copy."""
+    if not isinstance(optimizer, AdamWBF16) or not optimizer._fuses_fp32 or not layers:
+        return 0
+    if any(not getattr(layer, "fp32_experts", False) or getattr(layer, "_lowp", None) is not None for layer in layers):
+        return 0
+    banks = [(layer, name, param) for layer in layers for name, param in layer._base_expert_named_params()]
+    if not banks or not optimizer.steps_params(param for _, _, param in banks):
+        return 0
+    if not all(
+        param.dtype == torch.float32
+        and param.is_cuda
+        and param.requires_grad
+        and param.is_contiguous()
+        and not isinstance(param, DTensor)
+        for _, _, param in banks
+    ):
+        return 0
+    shadows = {}
+    for layer in layers:
+        layer._expert_bf16_shadows = {}
+    # Under deferred updates the copies are transient and hold no memory between steps.
+    deferral = optimizer._deferral
+    for layer, name, param in banks:
+        deferred = deferral is not None and deferral.position_of(param) is not None
+        shadows[param] = layer._expert_bf16_shadows[name] = BF16Shadow(param, transient=deferred)
+    for layer in layers:
+        # A checkpoint read may write the banks' storage without bumping their versions.
+        layer.register_load_state_dict_post_hook(_invalidate_expert_bf16_shadows)
+    optimizer.attach_bf16_shadows(shadows)
+    if is_global_main_process():
+        kept = [param for param, shadow in shadows.items() if not shadow.transient]
+        copy_gib = sum(param.numel() for param in kept) * 2 / 2**30
+        logger.info(
+            f"✓ AdamWBF16: {len(shadows)} fp32 expert banks get a bf16 copy from the fused step for the forward "
+            f"({len(shadows) - len(kept)} transient; {copy_gib:.2f} GiB kept between steps)"
+        )
+    return len(shadows)

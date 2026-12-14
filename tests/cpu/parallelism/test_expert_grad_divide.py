@@ -15,7 +15,7 @@ def _every_bf16() -> torch.Tensor:
 
 
 def _sweep(divisor: int, grads: list[torch.Tensor], optimizer=None) -> SimpleNamespace:
-    params = [SimpleNamespace(grad=grad) for grad in grads]
+    params = [SimpleNamespace(grad=grad, requires_grad=True) for grad in grads]
     host = SimpleNamespace(
         _ep_config=SimpleNamespace(
             sweep_reduces_across_replicas=False,
@@ -27,6 +27,7 @@ def _sweep(divisor: int, grads: list[torch.Tensor], optimizer=None) -> SimpleNam
         ),
         state=SimpleNamespace(global_step=0),
         _classify_deferred_params=lambda _: (params, [], []),
+        _top_level_model=lambda: SimpleNamespace(parameters=lambda: params),
         optimizer=optimizer,
     )
     host._grad_divide_deferring_optimizer = lambda *args: DistributedTrainerMixin._grad_divide_deferring_optimizer(
@@ -59,6 +60,7 @@ def test_no_gradient_is_no_call():
 class _DeferringOptimizer:
     def __init__(self):
         self.deferred = []
+        self.param_groups = []
 
     def defer_grad_divide(self, params, divisor):
         self.deferred.append(([id(param) for param in params], divisor))

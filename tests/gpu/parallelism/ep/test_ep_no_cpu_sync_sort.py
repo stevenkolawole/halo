@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""The expert compute on device receive counts (the Gemma 4 layer graphs' dispatch): equal to the host-count path, and what its uncompacted slots cost.
+"""The expert compute under ep_receive_counts_on_device: equal to the host-count path, and what its uncompacted slots cost.
 
 Under ``do_cpu_sync=False`` DeepEP V2 hands back a worst-case-sized receive whose padding rows and non-local slots
 carry ``-1``, with the counts as a device tensor. The compute sorts the ``-1`` slots into a trailing zero-weight group
@@ -17,7 +17,6 @@ from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeSparseMoeBl
 
 from halo.distributed.expert_parallel.deepep.backends import device_recv_counts
 from halo.distributed.expert_parallel.families.qwen3 import EPQwen3MoELayer
-from halo.distributed.expert_parallel.moe_layer import compute as expert_compute
 from tests.common.ep_reference import dispatched_receive_counts, received_expert_ids
 from tests.common.ep_stubs import stubbed_rank_ep_layer
 from tests.common.grouped_gemm_layers import gemm_layer
@@ -51,7 +50,7 @@ def run_paths(layer, experts, seed, hidden, *, timed: bool, density_ep: int):
     )
     for name, counts, factor in paths:
         if factor is not None:
-            expert_compute.DEVICE_COUNT_SLOT_FACTOR = factor
+            layer.ep_config.receive_slot_factor = factor
 
         def step():
             tokens = tokens0.clone().requires_grad_(True)
@@ -115,23 +114,8 @@ def main() -> int:
     device = torch.device("cuda", 0)
     findings, report = [], {}
     gpt_oss = gemm_layer("gpt_oss", "ep2", "defaults", device)
-    experts, _ = receive(gpt_oss.experts_per_rank, gpt_oss.top_k, 4, 512, 700, 0)
-    experts = experts.to(device)
-    tokens = torch.zeros(experts.shape[0], gpt_oss.hidden_dim, device=device, dtype=torch.bfloat16)
-    try:
-        gpt_oss._compute_experts_grouped(
-            tokens,
-            experts,
-            torch.ones_like(experts, dtype=torch.float32),
-            torch.bfloat16,
-            recv_counts=device_recv_counts(experts, gpt_oss.experts_per_rank),
-        )
-        findings.append(
-            "gpt_oss: the no-sync counts were accepted, but its expert biases cannot take the padding group"
-        )
-    except RuntimeError as error:
-        if "device receive counts" not in str(error):
-            raise
+    if gpt_oss.SUPPORTS_RECEIVE_COUNTS_ON_DEVICE:
+        findings.append("gpt_oss: device receive counts allowed, but its expert biases cannot take the padding group")
     for family in ("qwen3_moe", "qwen3_5_moe"):
         layer = gemm_layer(family, "ep2", "defaults", device)
         for seed in (0, 1, 2):

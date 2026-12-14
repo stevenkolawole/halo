@@ -46,6 +46,9 @@ class EPConfig:
         experts_fsdp_managed: bool,
         ep_buffer_backend: EPBufferBackend = "auto",
         expert_placement: bool = True,
+        placement_plans: int | None = None,
+        receive_counts_on_device: bool | None = None,
+        receive_slot_factor: float = 2.0,
     ):
         """``ep_size`` distributes the experts; ``ep_size * expert_tp_size`` ranks form the full EP process group. Layout
         math runs in stage-local ranks: ``stage_world_size`` is a pipeline stage's width (the
@@ -63,6 +66,9 @@ class EPConfig:
         self.experts_fsdp_managed = experts_fsdp_managed
         self.ep_buffer_backend = ep_buffer_backend
         self.expert_placement = expert_placement
+        self.placement_plans = placement_plans
+        self.receive_counts_on_device = receive_counts_on_device
+        self.receive_slot_factor = receive_slot_factor
         if stage_base_rank % stage_world_size != 0:
             raise ValueError(
                 f"stage_base_rank ({stage_base_rank}) must be a multiple of stage_world_size "

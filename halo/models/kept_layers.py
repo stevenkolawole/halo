@@ -9,10 +9,10 @@ import math
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from functools import partial
+from functools import partial, wraps
 
 import torch
-from torch.utils.checkpoint import CheckpointPolicy, create_selective_checkpoint_contexts
+from torch.utils.checkpoint import CheckpointPolicy, checkpoint, create_selective_checkpoint_contexts
 from transformers.modeling_layers import GradientCheckpointingLayer
 
 from halo.models.gradient_checkpointing_plan import plan_layers
@@ -117,13 +117,26 @@ class StepForecast:
 class KeptLayers:
     """The last layers are kept: their activations are the first the backward frees, before earlier layers recompute and
     while few gradients exist. ``sizes`` describe a step, the trained tokens first, then whatever else its memory grows
-    with. The first step keeps one layer of each kind, and the line is measured on it."""
+    with. The first step keeps one layer of each kind, and the line is measured on it. With ``attention_only``, under
+    ``apply_attention_checkpoints``, a kept layer runs its attention without that checkpoint, and only the attention's
+    activations are measured. With ``guards_attention_only``, under
+    ``apply_attention_checkpoints``, a kept layer is one that checkpoints only its attention and keeps the rest (the MoE
+    block's activations); every other layer goes back to its whole-layer checkpoint, so attention-only checkpoints never
+    take more memory than the forecast allows."""
 
     model: torch.nn.Module
     memory: DeviceMemory = CUDA_MEMORY
     reserved_share: float = RESERVED_SHARE
+    # Bytes left free in place of ``reserved_share`` of the card, when set: a fixed reserve for memory outside torch and
+    # fragmentation, which does not grow with the card (10% of a B300 is 26.9 GiB).
+    reserved_bytes: int | None = None
     gradient_bytes: int | None = None
+    # Bytes allocated now that the next forwards free before their end: gradients an optimizer holds for updates it
+    # runs inside the next forward (AdamWBF16.defer_module_updates). Counted once, in ``gradient_bytes``, not twice.
+    held_bytes: Callable[[], int] | None = None
     margin_share: float = MARGIN_SHARE
+    attention_only: bool = False
+    guards_attention_only: bool = False
     layers: list[GradientCheckpointingLayer] = field(init=False)
     _layer: dict[str, list[_Measured]] = field(init=False, default_factory=dict)
     _rest: list[_Measured] | None = field(init=False, default=None)
@@ -151,8 +164,11 @@ class KeptLayers:
             first = next(n for n in range(1, count + 1) if set(self._kinds[-n:]) == set(self._kinds))
             return StepForecast(first, 0)
         grow = 1 + self.margin_share
-        peak = self.memory.allocated() + self._gradient_bytes + math.ceil(grow * _bound_with_fixed(self._rest, sizes))
-        limit = self.memory.usable() - int(self.reserved_share * self.memory.total())
+        peak = self._unheld() + self._gradient_bytes + math.ceil(grow * _bound_with_fixed(self._rest, sizes))
+        reserve = (
+            self.reserved_bytes if self.reserved_bytes is not None else int(self.reserved_share * self.memory.total())
+        )
+        limit = self.memory.usable() - reserve
         kept = 0
         for kind in reversed(self._kinds):
             more = math.ceil(grow * _bound(self._layer[kind], sizes[:1]))
@@ -161,6 +177,9 @@ class KeptLayers:
             peak, kept = peak + more, kept + 1
         return StepForecast(kept, peak)
 
+    def _unheld(self) -> int:
+        return self.memory.allocated() - (self.held_bytes() if self.held_bytes is not None else 0)
+
     @contextmanager
     def keeping(self, kept: int, sizes: tuple[int, ...]) -> Iterator[None]:
         """Around a step's forwards, its backward outside. Forwards without a graph are not measured."""
@@ -168,33 +187,62 @@ class KeptLayers:
         chosen = range(len(self.layers) - kept, len(self.layers))
         if self._rest is None:
             self.memory.reset_peak()
-        start, earlier_peak, before, held = self.memory.allocated(), self.memory.peak(), {}, {}
+        held_at_start = self.held_bytes() if self.held_bytes is not None else 0
+        start, earlier_peak, before, held = self._unheld(), self.memory.peak(), {}, {}
 
         def enter(index):
             def hook(layer, args, kwargs):
                 if torch.is_grad_enabled():
-                    before[index] = self.memory.allocated()
+                    before[index] = self._unheld()  # a layer's forward may free held gradients: not its activations
 
             return hook
 
         def leave(index):
             def hook(layer, args, output):
                 if index in before:
-                    held[index] = self.memory.allocated() - before.pop(index)
+                    held[index] = self._unheld() - before.pop(index)
 
             return hook
+
+        fresh = []
+
+        def released(layer, args, kwargs):
+            # Held gradients are freed by the forwards before this one, so the peak so far is the step's start, not
+            # its activations: measure from here (the last layer's own held gradients stay in, which only adds).
+            if torch.is_grad_enabled() and held_at_start > 0:
+                self.memory.reset_peak()
+                fresh.append(True)
 
         def watch_loss(layer, args, output):
             hidden = output[0] if isinstance(output, tuple) else output
             if torch.is_grad_enabled() and hidden.requires_grad:
-                hidden.register_hook(lambda _: self._record(sizes, held, start, earlier_peak))
+                hidden.register_hook(lambda _: self._record(sizes, held, start, -1 if fresh else earlier_peak))
 
         handles = [self.layers[-1].register_forward_hook(watch_loss)]
+        if held_at_start > 0:
+            handles.append(self.layers[-1].register_forward_pre_hook(released, with_kwargs=True))
+        if self.guards_attention_only:
+            for index, layer in enumerate(self.layers):
+                if index in chosen:
+                    handles.append(layer.register_forward_pre_hook(enter(index), with_kwargs=True, prepend=True))
+                    handles.append(layer.register_forward_hook(leave(index)))
+                # Unchosen: back to the whole-layer checkpoint, its attention not checkpointed a second time inside it.
+                # The mark stays through the backward, whose reentrant recompute runs the attention again, until the
+                # next step's call sets it anew.
+                layer.self_attn.kept_unchecked = index not in chosen
+                if index not in chosen:
+                    layer.gradient_checkpointing = True
         for index in chosen:
+            kept_module = self.layers[index].self_attn if self.attention_only else self.layers[index]
+            if self.guards_attention_only:
+                continue  # chosen layers keep apply_attention_checkpoints' form, measured above
             # Outside FSDP's own hooks, which bring a layer's weights in and drop them again.
-            handles.append(self.layers[index].register_forward_pre_hook(enter(index), with_kwargs=True, prepend=True))
-            handles.append(self.layers[index].register_forward_hook(leave(index)))
-            self.layers[index].gradient_checkpointing = False
+            handles.append(kept_module.register_forward_pre_hook(enter(index), with_kwargs=True, prepend=True))
+            handles.append(kept_module.register_forward_hook(leave(index)))
+            if self.attention_only:
+                kept_module.kept_unchecked = True
+            else:
+                kept_module.gradient_checkpointing = False
         try:
             yield
         finally:
@@ -202,6 +250,8 @@ class KeptLayers:
                 handle.remove()
             for layer, flag in zip(self.layers, flags, strict=True):
                 layer.gradient_checkpointing = flag
+                if self.attention_only:
+                    layer.self_attn.kept_unchecked = False
 
     def _record(self, sizes: tuple[int, ...], held: dict[int, int], start: int, earlier_peak: int) -> None:
         """Runs as the backward reaches the last layer: every forward is done and every kept activation still held."""
@@ -248,4 +298,39 @@ def apply_saved_matmuls(model: torch.nn.Module) -> int:
         saving = _SavingMatmuls(function, context_fn=partial(create_selective_checkpoint_contexts, _matmul_policy))
         layer._gradient_checkpointing_func = saving
         changed += 1
+    return changed
+
+
+def _checkpointed(module: torch.nn.Module, forward: Callable) -> Callable:
+    """``module``'s ``forward`` under a non-reentrant checkpoint, unless ``KeptLayers`` keeps it this step."""
+
+    @wraps(forward)
+    def run(*args, **kwargs):
+        if not torch.is_grad_enabled() or getattr(module, "kept_unchecked", False):
+            return forward(*args, **kwargs)
+        return checkpoint(forward, *args, use_reentrant=False, **kwargs)
+
+    run._checkpointed = True  # pyright: ignore[reportAttributeAccessIssue]
+    return run
+
+
+def apply_attention_checkpoints(model: torch.nn.Module) -> int:
+    """Every decoder layer of ``model`` runs without its whole-layer checkpoint and checkpoints only its ``self_attn``:
+    the MLP or MoE block runs once per step, so an expert exchange is not repeated in the backward. Returns the layers
+    whose attention was wrapped. Idempotent; the layer flags are cleared on every call, since enabling gradient
+    checkpointing sets them again. Raises on a layer without ``self_attn``."""
+    layers = plan_layers(model)
+    if not layers:
+        raise ValueError(f"{type(model).__name__} has no decoder layers whose checkpointing can be switched.")
+    changed = 0
+    for layer in layers:
+        module = getattr(layer, "self_attn", None)
+        if module is None:
+            raise ValueError(
+                f"{type(layer).__name__} has no self_attn to checkpoint alone; drop checkpoint_attention_only."
+            )
+        layer.gradient_checkpointing = False
+        if not getattr(module.forward, "_checkpointed", False):
+            module.forward = _checkpointed(module, module.forward)
+            changed += 1
     return changed
