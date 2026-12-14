@@ -294,12 +294,11 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         # args.gradient_checkpointing, so kept layers read the value the run was configured with.
         self._checkpoints_layers = bool(self.args.gradient_checkpointing)
         self._configure_distributed_modes()
-        if self._keeps_answer_logits:
-            warm_selective_logprobs(
-                self._answer_logprob_kernel,
-                next(self.model.parameters()).device,
-                base_transformers_model(self.model).config.vocab_size,
-            )
+        warm_selective_logprobs(
+            self._answer_logprob_kernel,
+            next(self.model.parameters()).device,
+            base_transformers_model(self.model).config.vocab_size,
+        )
         self._keeps_layers = self._resolve_kept_layers(model, args)
         self._policy_graph_mode = self._resolve_policy_graphs(args)
         if self._policy_graph_mode != "off":
