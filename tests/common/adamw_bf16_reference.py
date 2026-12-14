@@ -287,9 +287,12 @@ def _launched_step(
 def model_launch_mismatches(model: torch.nn.Module) -> list[str]:
     """Step every parameter of ``model`` in bf16 under a random gradient twice, the second step with a deferred grad
     scale, through launches of up to :data:`_MAX_TENSORS_PER_LAUNCH` tensors and through one launch per tensor (the
-    sm120 path); name each output that differs. Runs on CPU under ``TRITON_INTERPRET=1``."""
+    sm120 path); name each output that differs. Each tensor keeps its first three programs' elements. Runs on CPU under
+    ``TRITON_INTERPRET=1``."""
     generator = torch.Generator().manual_seed(0)
-    params = [(name, p.detach().to(torch.bfloat16)) for name, p in model.named_parameters()]
+    # A tensor past three programs adds no launch case, only interpreter time (the tiny Inkling's embedding is 384M).
+    cap = 3 * _BLOCKS_PER_PROGRAM * SR_BLOCK_SIZE + 5
+    params = [(name, p.detach().flatten()[:cap].to(torch.bfloat16)) for name, p in model.named_parameters()]
     grads = [torch.randn(p.shape, generator=generator).to(torch.bfloat16) for _, p in params]
     copies = [
         [
