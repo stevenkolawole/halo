@@ -70,6 +70,9 @@ def test_the_source_schema_step_engages_only_for_the_families_that_declare_it(tm
 
 
 class _BaseTrainer:
+    def _send_experts_home(self):
+        """No expert placement here: the flush is a no-op."""
+
     def __init__(self):
         self.saved_to = None
 

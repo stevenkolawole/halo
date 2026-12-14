@@ -9,6 +9,7 @@ import torch
 from transformers.integrations import sdpa_attention
 
 from halo.entrypoints import reward_scoring
+from halo.models import compiled_layers
 from tests.common.tiny_models import build_wide_head_gemma4_reward_checkpoint
 
 WORDS = ("a", "b", "c")
@@ -36,6 +37,8 @@ def test_a_wide_head_reward_model_scores_on_cpu(monkeypatch, tmp_path, sdpa_back
     monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda_host)
     if cuda_host:
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args, **kwargs: _HOST_CAPABILITY)
+        # A Hopper host would compile the decoder layers; this CUDA is faked, and the model here scores on the CPU.
+        monkeypatch.setattr(compiled_layers, "compiles_dense_layers", lambda model: False)
     build_wide_head_gemma4_reward_checkpoint(str(tmp_path), WORDS)
     tokenizer, model, device = reward_scoring.load_reward_model(
         str(tmp_path), "sdpa", 512, "cpu", "float32", trust_remote_code=False

@@ -174,6 +174,7 @@ class OfflineGRPOConfig(
                     f"and negative values are silent no-ops."
                 )
         require_finite(owner, ge=0, why=" (0 = no KL term)", kl_beta=self.kl_beta)
+        require_finite(owner, ge=0, **present(kept_layers_reserved_gib=self.kept_layers_reserved_gib))
         # A floor at or above 0 clamps every negative-advantage token to that constant, zeroing their gradient.
         require_finite(
             owner,

@@ -54,8 +54,9 @@ def _oom_step():
     host = object.__new__(_StepHost)
     host._memory_margin_checked = True
     host._window_modules = []
+    host._first_gather_groups = []  # settled: no gathers to start, no parallelism_config to read
     host.accelerator = types.SimpleNamespace(sync_gradients=True)
-    DistributedTrainerMixin.training_step(host, None, {})
+    DistributedTrainerMixin.training_step(host, torch.nn.Linear(1, 1), {})
 
 
 def _recorder(monkeypatch, main: bool) -> mock.MagicMock:

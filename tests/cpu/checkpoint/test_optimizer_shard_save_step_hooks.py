@@ -39,7 +39,7 @@ class _Trainer(DistributedTrainerMixin, BaseTrainerSave):
         self.model = torch.nn.Linear(4, 4)
         self.optimizer = torch.optim.SGD(self.model.parameters(), lr=0.1)
         self.lr_scheduler = torch.optim.lr_scheduler.LambdaLR(self.optimizer, lambda step: 1.0)
-        self._ep_config = SimpleNamespace(runs_post_backward_sweep=True)
+        self._ep_config = SimpleNamespace(runs_post_backward_sweep=True, sweep_reduces_across_replicas=True)
         self.sweeps: list[int] = []
         self._register_grad_sync_step_hooks()
 
