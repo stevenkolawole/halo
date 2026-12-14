@@ -14,6 +14,7 @@ import halo.distributed.fsdp as fsdp
 import halo.trainers.parallelism.mode_setup as mode_setup
 from halo.distributed.mesh import MeshDim
 from halo.trainers.parallelism.mode_setup import ModeSetupMixin
+from tests.common.parallelism import NO_TRANSFER_SAVINGS
 
 _BF16 = {"compute_dtype": torch.bfloat16, "fp32_reduce": False}
 _FP32 = {"compute_dtype": torch.float32, "fp32_reduce": False}
@@ -79,7 +80,7 @@ def _record_wrap(entry, *args, **kwargs) -> list[tuple[str, int, torch.dtype | N
         patch.object(fsdp, "_install_unit_hooks"),
         patch.object(fsdp, "build_dp_mesh", return_value=_FakeMesh(4)),
     ):
-        entry(model, *args, **kwargs)
+        entry(model, *args, savings=NO_TRANSFER_SAVINGS, **kwargs)
     return calls
 
 
@@ -141,6 +142,7 @@ class _PureTPHost(ModeSetupMixin):
             data_parallel_size=dp_size,
             fsdp_reduces_in_fp32=True,
             fsdp_reshard_after_forward=False,
+            transfer_savings=NO_TRANSFER_SAVINGS,
         )
 
     def _top_level_model(self):
@@ -204,6 +206,7 @@ class _EPTPHost(ModeSetupMixin):
             data_parallel_size=4,
             fsdp_reduces_in_fp32=False,
             fsdp_reshard_after_forward=False,
+            transfer_savings=NO_TRANSFER_SAVINGS,
         )
         self._excluded = excluded
 

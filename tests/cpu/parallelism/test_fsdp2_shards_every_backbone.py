@@ -12,6 +12,7 @@ from transformers import GenerationMixin, PretrainedConfig, PreTrainedModel
 import halo.distributed.fsdp as fsdp
 from halo.distributed.fsdp import IdentityParamSet
 from halo.models.introspection.module_tree import DECODER_LAYER_LIST_ATTRS
+from tests.common.parallelism import NO_TRANSFER_SAVINGS
 
 
 class _ProbeConfig(PretrainedConfig):
@@ -84,6 +85,7 @@ def _shard_calls(model):
             mp_policy=MixedPrecisionPolicy(),
             reshard_after_forward=False,
             ignored_params=IdentityParamSet(),
+            savings=NO_TRANSFER_SAVINGS,
         )
     return count, calls
 
@@ -151,6 +153,7 @@ def test_the_refusal_fires_before_anything_is_wrapped():
                 mp_policy=MixedPrecisionPolicy(),
                 reshard_after_forward=False,
                 ignored_params=IdentityParamSet(),
+                savings=NO_TRANSFER_SAVINGS,
             )
     assert calls == [], f"wrapped {len(calls)} module(s) before refusing"
 

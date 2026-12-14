@@ -19,6 +19,7 @@ from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
 import halo.distributed.fsdp as fsdp
 from halo.distributed.fsdp import IdentityParamSet
 from tests.common.models import TINY_QWEN3_MOE_CONFIG
+from tests.common.parallelism import NO_TRANSFER_SAVINGS
 
 BF16, FP32 = torch.bfloat16, torch.float32
 HIDDEN = 8
@@ -151,7 +152,7 @@ def _batch() -> dict[str, torch.Tensor]:
 
 
 def _wrap(model: nn.Module, mesh) -> None:
-    fsdp.apply_fsdp2_per_layer(model, mesh, POLICY, False, IdentityParamSet())
+    fsdp.apply_fsdp2_per_layer(model, mesh, POLICY, False, IdentityParamSet(), savings=NO_TRANSFER_SAVINGS)
 
 
 @pytest.mark.parametrize("access", ROUTER_ACCESS)

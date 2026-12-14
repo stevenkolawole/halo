@@ -11,11 +11,16 @@ import torch.distributed as dist
 
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.distributed.transfer_savings import TransferSavings
 from halo.runtime import collectives
 from halo.runtime.ranks import get_global_rank
 
 _MOD = "halo.distributed.parallelism_config"
 _RULES_MOD = "halo.distributed.parallelism_rules"
+
+# The shard-group layout alone, for tests that check which modules FSDP2 wraps with a fake mesh: no embedding rows,
+# no output layer of its own.
+NO_TRANSFER_SAVINGS = TransferSavings(embedding_rows=False, early_output_layer=False)
 
 
 @contextlib.contextmanager
