@@ -2,8 +2,8 @@
 # Score one model on the 727 public FORM-bench tasks (rakab/FORM-bench), one attempt with the long FORM guide, 3 sampled tries per task
 # (seeds 0, 1, 2 through --first-try), FORM 5.0.2 as the checker. Run from the repo root inside the vLLM image.
 # Usage: bash competition/ft_form/eval.sh <model name in runs/form_data/code/local_model.py> <weights: Hub ID or folder> [<LoRA adapter Hub ID or folder>]
-#   base:  bash competition/ft_form/eval.sh muse-glimmer-30b meta-models/Muse-Glimmer-30B
-#   ours:  bash competition/ft_form/eval.sh muse-glimmer-30b meta-models/Muse-Glimmer-30B stevenkolawole/halo-form-muse-glimmer-30b-lora
+#   base:  bash competition/ft_form/eval.sh gpt-oss-20b openai/gpt-oss-20b
+#   ours:  bash competition/ft_form/eval.sh gpt-oss-20b stevenkolawole/halo-form-gpt-oss-20b
 set -euo pipefail
 NAME="$1"; WEIGHTS="$2"; ADAPTER="${3:-}"
 OUT="${OUT:-out/form_eval_$(basename "$WEIGHTS")${ADAPTER:+_$(basename "$ADAPTER")}}"

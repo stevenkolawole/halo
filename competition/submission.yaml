@@ -23,7 +23,7 @@ schema: 1
 #   optimization    opt-<model>   make Halo train that model faster or with less memory
 #   post-training   ft-<model>    post-train that model with Halo so it gets better at something useful
 # The models: gpt-oss, gemma, mistral, inkling, nemotron, hf, meta.
-track: "ft-meta"
+track: "ft-gpt-oss"
 
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
@@ -31,10 +31,10 @@ track: "ft-meta"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Muse Glimmer 30B LoRA writes FORM programs: 76.0% to 81.6% at one attempt on FORM-bench"
+title: "gpt-oss-20b writes FORM programs: 49.8% to 66.5% at one attempt with a third fewer reasoning tokens"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "LoRA SFT of Muse Glimmer 30B through Halo's scripts/training/sft.py on 4,644 rows: 2,200 of Glimmer's own FORM answers to template-built training tasks, each run by FORM 5.0.2 and accepted by the checker (wrong first answers repaired by four checked rules, every program ending in a bare Print;), plus 2,444 replay rows of Glimmer's own chat to keep general skills. FORM is a symbolic algebra language used in particle physics; the public FORM-bench tasks (rakab/FORM-bench, 727 tasks) are the eval. The adapter raises one-attempt accuracy from 76.0% to 81.6% (paired +5.6 points, 95% CI +3.6 to +7.8) and cuts tokens per first answer from 1,788 to 1,716. Training tasks were checked against the public tasks for exact and near twins."
+description: "LoRA SFT of gpt-oss-20b through Halo's scripts/training/sft.py (rank 64 on attention and experts, merged into the weights on save), trained on 4,987 rows: for each of 1,530 template-built FORM training tasks, the shortest right first answer gpt-oss-20b wrote with the FORM guide in the prompt, run by FORM 5.0.2 and accepted by the checker, plus 3,457 replay rows. Keeping only the shortest right answer teaches the model to solve with less reasoning. FORM is a symbolic algebra language used in particle physics; the public FORM-bench tasks (rakab/FORM-bench, 727 tasks) are the eval. One-attempt accuracy rises from 49.8% to 66.5% (paired +16.7 points, 95% CI +14.1 to +19.3); tokens per first answer fall from 1,374 to 943, and tokens per solved task from 945 to 565. Training tasks were checked against the public tasks for exact and near twins."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,11 +54,11 @@ base_commit: "70cd62be9e925056afac9b8fa005bb72573079f8"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "bash competition/ft_form/eval.sh muse-glimmer-30b meta-models/Muse-Glimmer-30B stevenkolawole/halo-form-muse-glimmer-30b-lora"  # ONE command that reproduces your result
-  config: "competition/ft_form/ft-meta_sft_config.yaml"  # path of the configuration it uses, if any
+  command: "bash competition/ft_form/eval.sh gpt-oss-20b stevenkolawole/halo-form-gpt-oss-20b"  # ONE command that reproduces your result
+  config: "competition/ft_form/ft-gpt-oss_sft_config.yaml"  # path of the configuration it uses, if any
   gpus: 1  # GPUs it needs, 1 to 8, on one node
   hardware: "H200"  # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: 45  # how long the command takes on that hardware
+  minutes: 30  # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -70,18 +70,20 @@ run:
 result:
   metric: "FORM-bench public tasks solved at one attempt with the FORM guide in the prompt"  # what you measured, for example "tokens per second per GPU" or "task success"
   unit: "percent of tasks"
-  baseline: 76.0  # headline number WITHOUT your change (base commit, or the base model)
-  value: 81.6  # the same WITH it
+  baseline: 49.8  # headline number WITHOUT your change (base commit, or the base model)
+  value: 66.5  # the same WITH it
   repeats: 3  # how many times you measured each side. At least 3.
   seed: 0
-  conditions: "727 public FORM-bench tasks, 3 sampled tries per task (seeds 0 to 2), long FORM guide in the prompt, FORM 5.0.2 checker, vLLM 0.32, one H200"  # anything else that fixes the measurement: batch size, context length, sampling settings
+  conditions: "727 public FORM-bench tasks, 3 sampled tries per task (seeds 0 to 2), long FORM guide in the prompt, reasoning effort medium, FORM 5.0.2 checker, vLLM 0.32, one H200"  # anything else that fixes the measurement: batch size, context length, sampling settings
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
   points:
-    - {"label": "one attempt, 727 public tasks", "baseline": 76.0, "value": 81.6}
-    - {"label": "tokens per first answer", "baseline": 1788, "value": 1716}
+    - {"label": "one attempt, 727 public tasks", "baseline": 49.8, "value": 66.5}
+    - {"label": "tokens per first answer", "baseline": 1374, "value": 943}
+    - {"label": "tokens per solved task", "baseline": 945, "value": 565}
+    - {"label": "after one FORM error message", "baseline": null, "value": 74.1}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -104,14 +106,14 @@ optimization:
 # 5. Post-training tracks                                                                         (ft-* only)
 # ------------------------------------------------------------------------------------------------------------
 finetune:
-  checkpoint: "https://huggingface.co/stevenkolawole/halo-form-muse-glimmer-30b-lora"  # HuggingFace repo with your checkpoint or adapter. Private while you work;
+  checkpoint: "https://huggingface.co/stevenkolawole/halo-form-gpt-oss-20b"  # HuggingFace repo with your checkpoint or adapter. Private while you work;
                         # make it public for your final submission.
-  recipe: "competition/ft_form/ft-meta_sft_config.yaml"  # path of the Halo config you trained with
-  command: "python scripts/training/sft.py competition/ft_form/ft-meta_sft_config.yaml"  # the training command you ran. Its seed goes in result.seed.
-  dataset: "https://huggingface.co/datasets/stevenkolawole/halo-form-sft-muse-glimmer-30b"  # where your FULL training dataset is, on HuggingFace
+  recipe: "competition/ft_form/ft-gpt-oss_sft_config.yaml"  # path of the Halo config you trained with
+  command: "python scripts/training/sft.py competition/ft_form/ft-gpt-oss_sft_config.yaml"  # the training command you ran. Its seed goes in result.seed.
+  dataset: "https://huggingface.co/datasets/stevenkolawole/halo-form-sft-gpt-oss-20b"  # where your FULL training dataset is, on HuggingFace
   dataset_code: "runs/form_data/code"  # path of the code that generated it
-  generated_with: ["local vLLM: meta-models/Muse-Glimmer-30B"]  # models that generated the data, each as "<service>: <model>"
-  eval_command: "bash competition/ft_form/eval.sh muse-glimmer-30b meta-models/Muse-Glimmer-30B stevenkolawole/halo-form-muse-glimmer-30b-lora"  # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
+  generated_with: ["local vLLM: openai/gpt-oss-20b"]  # models that generated the data, each as "<service>: <model>"
+  eval_command: "bash competition/ft_form/eval.sh gpt-oss-20b stevenkolawole/halo-form-gpt-oss-20b"  # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
   eval_data: "https://huggingface.co/datasets/rakab/FORM-bench (727 public tasks, copied as runs/form_test/tasks.jsonl)"  # where your eval data is. Scores for the base model and yours go in result.baseline/.value
   post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
                         # about what you fine-tuned with Halo, with a link to your writeup
@@ -163,9 +165,9 @@ agents:
   - {"name": "Claude Code", "model": "claude-sonnet-5-5"}
   - {"name": "Claude Code", "model": "claude-fable-5-2"}
   - {"name": "Codex CLI", "model": "gpt-6.2-sol"}
-notes: "The eval command merges the adapter into the base (runs/form_guide/lora_merge.py) and runs ask_tasks.py three times. The training config's dataset path /out/rows.jsonl is the dataset repo's train.jsonl. Checkpoint 240 of a 2-epoch run is the submitted adapter."  # free form: anything else the judges should know
-limitations: "Scores were measured with 3 sampled tries per task in one job, not 3 separate jobs. General checks on 1,863 questions: maths 94.2% against 96.4% untrained, knowledge 77.2% against 77.8%, tool calls and instruction following level. Tutorial-style and multi-step tasks stay harder than short ones."  # free form: where it does not help, what it costs, what you did not test
+notes: "The submitted model is the end of epoch 2 of a 3-epoch run (guide_short_epoch2), chosen on 500 reserved tasks before the public score (22.8% against 8.3% untrained). The checkpoint repo holds the merged bf16 weights. The training config's dataset path /out/rows.jsonl is the dataset repo's train.jsonl."  # free form: anything else the judges should know
+limitations: "Scores were measured with 3 sampled tries per task in one job, not 3 separate jobs. Tutorial-style tasks stay hard (15.4%), multi-step tasks 54.5%."  # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {"model": "meta-models/Muse-Glimmer-30B"}  # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+extra: {"model": "openai/gpt-oss-20b"}  # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}

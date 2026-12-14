@@ -2,29 +2,30 @@
 
 ## Track
 
-- Track: ft-meta
-- Model: meta-models/Muse-Glimmer-30B
+- Track: ft-gpt-oss
+- Model: openai/gpt-oss-20b
 - Best-use tracks: none
 - Team lead: @stevenkolawole
-- Branch of the public fork that holds the final code: ft-meta
+- Branch of the public fork that holds the final code: ft-gpt-oss
 
 ## What changed and why
 
-A LoRA adapter (rank 64) for Muse Glimmer 30B, trained with Halo's SFT trainer (`scripts/training/sft.py`, config
-`competition/ft_form/ft-meta_sft_config.yaml`) to write programs for FORM, the symbolic algebra language. The 4,644 training rows are 2,200 of
-Glimmer's own answers to template-built FORM tasks, each run by FORM 5.0.2 and accepted by the checker, plus 2,444 replay rows of its own chat.
-The data code is in `runs/form_data/code/` and `runs/form_guide/`; the eval is `competition/ft_form/eval.sh`.
+gpt-oss-20b with a LoRA (rank 64, attention and experts) trained with Halo's SFT trainer (`scripts/training/sft.py`, config
+`competition/ft_form/ft-gpt-oss_sft_config.yaml`) and merged into the weights, to write programs for FORM, the symbolic algebra language, with
+less reasoning. The 4,987 rows are, for 1,530 template-built tasks, the shortest right first answer gpt-oss-20b wrote with the FORM guide,
+run by FORM 5.0.2 and accepted by the checker, plus 3,457 replay rows. The data code is in `runs/form_data/code/` and `runs/form_guide/`; the eval
+is `competition/ft_form/eval.sh`.
 
-- Adapter: https://huggingface.co/stevenkolawole/halo-form-muse-glimmer-30b-lora
-- Dataset: https://huggingface.co/datasets/stevenkolawole/halo-form-sft-muse-glimmer-30b
+- Model: https://huggingface.co/stevenkolawole/halo-form-gpt-oss-20b
+- Dataset: https://huggingface.co/datasets/stevenkolawole/halo-form-sft-gpt-oss-20b
 
 ## Result
 
-One attempt on the 727 public FORM-bench tasks, long FORM guide in the prompt, 3 sampled tries per task (seeds 0 to 2), one H200:
-76.0% for the base model, 81.6% with the adapter. Tokens per first answer: 1,788 against 1,716.
+One attempt on the 727 public FORM-bench tasks, long FORM guide in the prompt, reasoning effort medium, 3 sampled tries per task (seeds 0 to 2),
+one H200: 49.8% for the base model, 66.5% for ours. Tokens per first answer 1,374 against 943; tokens per solved task 945 against 565.
 
 ## How to reproduce
 
 ```bash
-bash competition/ft_form/eval.sh muse-glimmer-30b meta-models/Muse-Glimmer-30B stevenkolawole/halo-form-muse-glimmer-30b-lora
+bash competition/ft_form/eval.sh gpt-oss-20b stevenkolawole/halo-form-gpt-oss-20b
 ```
