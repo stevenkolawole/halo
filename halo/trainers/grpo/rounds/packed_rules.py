@@ -13,7 +13,7 @@ from halo.models.attention.selection import (
     DOCUMENT_ISOLATING_ATTN_IMPLEMENTATIONS,
     is_document_isolating_attn_implementation,
 )
-from halo.models.moe.family_specs import attention_reads_row_positions
+from halo.models.moe.family_specs import attention_reads_row_index, attention_reads_row_positions
 from halo.trainers.construction.training_args_overrides import uses_evaluation
 from halo.trainers.grpo.rounds.row_order import reject_microbatch_dependent_objective
 
@@ -57,12 +57,15 @@ def reject_unpackable_options(
         )
 
 
-def reject_unpackable_model(model, attn_impl: str | None) -> None:
+def reject_unpackable_model(model, attn_impl: str | None, *, positions_restart_per_document: bool = False) -> None:
     """Refuse a model or backend whose packed row would cross documents silently, change the objective, or lose
-    attention sinks. No opt-in: an RL step that mixes documents corrupts the policy gradient without a trace."""
+    attention sinks. No opt-in: an RL step that mixes documents corrupts the policy gradient without a trace. A caller
+    whose packed rows restart ``position_ids`` at each document passes ``positions_restart_per_document``: a llama-4
+    query scale then reads each document's own positions, and only a family that reads the row index is refused."""
     config = model.config
     knob = PACKED_KNOB
-    if attention_reads_row_positions(config):
+    reads_row = attention_reads_row_index if positions_restart_per_document else attention_reads_row_positions
+    if reads_row(config):
         raise ValueError(
             f"{knob} is refused for model_type={getattr(config, 'model_type', None)!r}: its attention reads a token's "
             f"row index, which a flattened row changes. Unset {knob}."

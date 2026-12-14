@@ -15,13 +15,16 @@ step's denominator."""
 
 import logging
 from collections.abc import Callable
+from contextlib import nullcontext
 from typing import Any, Union
 
 import datasets
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from peft import PeftConfig
 from torch import nn
+from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import Dataset, IterableDataset
 from transformers import (
     BaseImageProcessor,
@@ -47,17 +50,34 @@ from halo.data.collators.offline_grpo import (
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds, cp_sum_rows
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, loss_token_counts_per_row
+from halo.model_loading.dtype import resolve_training_dtype
 from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
-from halo.model_loading.parallel.whole_model import resolve_trainer_model
-from halo.models.attention.selection import effective_attn_implementation
+from halo.model_loading.parallel.whole_model import resolve_trainer_model, warm_tree_attention_kernels
+from halo.models.attention.selection import effective_attn_implementation, is_document_isolating_attn_implementation
+from halo.models.attention.tree import install_tree_attention, resolve_tree_plan_options
+from halo.models.capabilities import (
+    TreeAttentionPath,
+    get_tree_attention_path,
+    supports_kept_layers,
+    uses_packing_over_rows_alone,
+    uses_saved_matmuls,
+)
 from halo.models.introspection.context_window import is_bounded_length
+from halo.models.kept_layers import CUDA_MEMORY, DeviceMemory, KeptLayers, apply_saved_matmuls
+from halo.models.moe.balancing import expert_load_token_weights
+from halo.models.moe.config_fields import has_routed_experts
 from halo.runtime.collectives import all_gather_cat
-from halo.runtime.ranks import is_global_main_process
+from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.full_logits_memory import LogitsWidth
-from halo.trainers.grpo.logprob_scoring import LogprobScoringMixin
+from halo.trainers.grpo.logprob_scoring import (
+    LogprobScoringMixin,
+    completion_window,
+    joined_row_spans,
+    packed_row_markers,
+)
 from halo.trainers.grpo.objective.advantages import GROUP_ADVANTAGE_METHODS
 from halo.trainers.grpo.objective.offline_loss import (
     LOSS_TYPES,
@@ -69,7 +89,9 @@ from halo.trainers.grpo.objective.offline_loss import (
 )
 from halo.trainers.grpo.offline.group_rows import tokenize_offline_splits
 from halo.trainers.grpo.offline.group_sampler import GroupedLoaderMixin
+from halo.trainers.grpo.offline.moved_rows import move_row_forwards, moved_rows
 from halo.trainers.grpo.offline.offline_rules import (
+    find_row_packing_refusal,
     forwards_rows_alone,
     reject_encoder_decoder,
     reject_image_batches_cut_per_row,
@@ -83,10 +105,17 @@ from halo.trainers.grpo.offline.offline_rules import (
 )
 from halo.trainers.grpo.offline.pipeline_loss import OfflineGRPOPipelineMixin
 from halo.trainers.grpo.offline.reference import OfflineGRPOReferenceMixin
+from halo.trainers.grpo.packed_forward import build_packed_rows, build_shared_prompt_rows, group_shared_prompts
 from halo.trainers.hidden_state_forward import reject_backbone_without_image_inputs
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
 logger = logging.getLogger(__name__)
+
+
+def _device_memory_gib() -> float:
+    if not torch.cuda.is_available():
+        return 0.0
+    return torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory / 2**30
 
 
 class OfflineGRPOTrainer(
@@ -110,6 +139,23 @@ class OfflineGRPOTrainer(
     POLICY_GRADIENT_LOSS = True
     # Each micro-batch divides by its share of the step's denominator, so the parent's grad-accum division stands.
     LOSS_IS_OWN_MEAN = True
+    # A KL reference is a separate model or the run-start scores, so only the saves read the policy's experts by id.
+    _supports_expert_placement = True
+
+    # Set by :meth:`_configure_row_packing`: every scoring forward flattens its rows in place of padding them.
+    _packs_rows = False
+    _saves_matmuls = _keeps_layers = False
+    # Set beside it, at most one of the two: a training step's rows are dealt anew across the ranks by length, whole
+    # (``_moves_rows``) or only their forward, with the log-probs sent home (``_moves_forwards``, under expert
+    # parallelism, where the ranks meet in every MoE layer).
+    _moves_rows = False
+    _moves_forwards = False
+    # Set beside it: the rows of a group read one copy of their prompt through tree attention.
+    _shares_prompts = False
+    # kept_layers_per_step: built at the first training step, when the model holds its sharded weights.
+    _kept_layers: KeptLayers | None = None
+    _kept_layers_memory: DeviceMemory = CUDA_MEMORY
+    _kept_count: int | None = None
 
     # Buffered per-sample key → logged sign prefixes (unclamped: negative side only, where it binds).
     _SIGN_METRIC_KEYS = {
@@ -146,6 +192,7 @@ class OfflineGRPOTrainer(
         is_vlm: bool = False,
         **kwargs,
     ):
+        self._is_vlm = is_vlm
         processor = require_processor(processing_class) if is_vlm else None
         if is_vlm:
             reject_offline_vlm_parallelism(parallelism_config)
@@ -313,6 +360,8 @@ class OfflineGRPOTrainer(
         self._configure_distributed_modes()
         self._reject_unreproducible_chunked_head()
         self._verify_full_logits_fit(self._loss_logits_width())
+        self._configure_row_packing()
+        self._saves_matmuls, self._keeps_layers = self._resolve_kept_activations()
         if self._precompute_reference:
             self.train_dataset = self._precompute_reference_logps(self.train_dataset, "training")
             if self.eval_dataset is not None:
@@ -320,6 +369,94 @@ class OfflineGRPOTrainer(
             if self.ref_model is not None:
                 self.ref_model.to("cpu")
                 self.ref_model = None
+
+    def _resolve_kept_activations(self) -> tuple[bool, bool]:
+        """(saved matmuls, kept layers). Unset, both follow the run: on checkpointed packed rows Muse Glimmer saves its
+        matrix products' outputs and every model that supports kept layers keeps those its memory allows (each measured
+        the faster on its model); anywhere else neither. Set, a switch is taken as given."""
+        saves, keeps = self.args.checkpoint_saves_matmuls, self.args.kept_layers_per_step
+        able = bool(self.args.gradient_checkpointing and self._packs_rows)
+        if saves and keeps:
+            raise ValueError("kept_layers_per_step and checkpoint_saves_matmuls spend the same memory; choose one.")
+        if (saves or keeps) and not able:
+            raise ValueError(
+                "kept_layers_per_step and checkpoint_saves_matmuls change what checkpointed layers keep on packed rows; this "
+                f"run has gradient_checkpointing={self.args.gradient_checkpointing} and packs rows: {self._packs_rows}. "
+                "Drop them, or turn gradient_checkpointing on on a run whose rows pack."
+            )
+        if saves is None and keeps is None:
+            # Each family's choice is measured (ModelCapabilities): Muse Glimmer saves its matmuls on a 141 GB H200 and
+            # keeps layers on a 180 GB B200; a routed-expert family keeps layers only where it was measured faster.
+            config = self.accelerator.unwrap_model(self.model).config
+            saves = able and uses_saved_matmuls(config, _device_memory_gib())
+            keeps = able and not saves and supports_kept_layers(config)
+        return bool(saves), bool(keeps)
+
+    def _configure_row_packing(self) -> None:
+        """COLLECTIVE when it packs. Flatten the rows of each batch into one forward, training, evaluation and
+        reference alike, unless the model, its backend or its head cannot. That replaces the padded forward and, for a
+        tower with a llama-4 query scale, the per-row one: a packed row restarts each row's positions as the per-row
+        path does. A batch of one row, an image run, whose pixels no flattened row carries, and any other run whose
+        rows go alone keep their path."""
+        config = self.accelerator.unwrap_model(self.model).config
+        if (
+            self._is_vlm
+            or self.args.per_device_train_batch_size == 1
+            or self.parallelism_config.is_cp_mode
+            or self._pp_runner is not None
+            or (self._trains_rows_densely and not uses_packing_over_rows_alone(config))
+        ):
+            return
+        refusal = find_row_packing_refusal(
+            self.accelerator.unwrap_model(self.model), resolve_head=self._resolve_output_embedding
+        )
+        if is_global_main_process():
+            logger.info(
+                "Offline GRPO packs each batch's rows into one forward without padding."
+                if refusal is None
+                else f"Offline GRPO forwards padded batches, as this run's rows cannot be packed: {refusal}"
+            )
+        if refusal is None:
+            self._packs_rows = True
+            if is_multi_rank_run():
+                # Under expert parallelism a step lasts as long as the rank holding the most tokens in the MoE layers,
+                # so only the forward moves. Elsewhere whole rows move, and TP peers forward one batch together, so
+                # only ranks that all hold their own rows can trade them.
+                self._moves_forwards = has_routed_experts(config)
+                self._moves_rows = (
+                    not self._moves_forwards and self.parallelism_config.data_parallel_size == dist.get_world_size()
+                )
+            if is_global_main_process() and (self._moves_rows or self._moves_forwards):
+                logger.info(
+                    "Offline GRPO forwards each step's rows on the rank with room."
+                    if self._moves_forwards
+                    else "Offline GRPO evens out rows across ranks: a row may train away from the rank that drew it."
+                )
+            # Prompt sharing here is measured only where packing replaces the per-row forward (Mistral 4).
+            self._shares_prompts = (
+                uses_packing_over_rows_alone(config)
+                and get_tree_attention_path(config) is not TreeAttentionPath.NONE
+                and self._install_prompt_sharing(self.accelerator.unwrap_model(self.model))
+            )
+            self._warm_packed_row_kernels()
+
+    def _install_prompt_sharing(self, model) -> bool:
+        """COLLECTIVE. Whether the rows of a group read one copy of their prompt: tree attention installed on the model
+        and its kernels warmed, else the reason it cannot, logged."""
+        try:
+            install_tree_attention(model, "gather")
+        except ValueError as exc:
+            refusal = str(exc)
+        else:
+            refusal = None
+            warm_tree_attention_kernels(model, dtype=resolve_training_dtype(self.args), full_form="gather")
+        if is_global_main_process():
+            logger.info(
+                "Offline GRPO forwards each group's prompt once."
+                if refusal is None
+                else f"Offline GRPO forwards each row's prompt: {refusal}"
+            )
+        return refusal is None
 
     def _loss_logits_width(self) -> LogitsWidth | None:
         """One logit past the completion is kept for the next-token shift. ``None`` under PP, where the last stage's
@@ -370,22 +507,30 @@ class OfflineGRPOTrainer(
         """``normalizer`` is the train loop's share of the step's denominator; evaluation batches normalize alone."""
         if self.parallelism_config.is_cp_mode:
             return self._compute_cp_loss_inner(model, inputs, normalizer)
+        # Without the step's denominator a batch normalizes over its own rows, which must then stay together.
+        row_spans = nullcontext()
+        if self._moves_rows and normalizer is not None:
+            inputs, lengths = moved_rows(inputs)
+            # The scorers take the rows' spans from the lengths the move read, not from another read of the mask.
+            row_spans = self._scoring_with_row_spans(joined_row_spans(lengths, inputs["prompt_input_ids"].size(1)))
         input_ids, attention_mask, logits_to_keep, vision_inputs = self._joined_rows(inputs)
         completion_mask = inputs["completion_attention_mask"]
         advantages = inputs["advantage"]  # [B], pre-computed at tokenization (no gather needed)
-        logps = self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep, vision_inputs)
+        with row_spans:
+            with self._keeping_layers(model, attention_mask, completion_mask):
+                logps = self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep, vision_inputs)
 
-        ref_logps = None
-        if self.beta != 0.0:
-            if self._precompute_reference:
-                ref_logps = inputs.get(REF_PER_TOKEN_LOGPS_COLUMN)
-                if ref_logps is None:
-                    raise RuntimeError("Offline GRPO needs the checkpointed run-start reference on every row")
-            else:
-                with torch.no_grad(), self._reference_policy() as reference:
-                    ref_logps = self._get_per_token_logps(
-                        reference, input_ids, attention_mask, logits_to_keep, vision_inputs
-                    )
+            ref_logps = None
+            if self.beta != 0.0:
+                if self._precompute_reference:
+                    ref_logps = inputs.get(REF_PER_TOKEN_LOGPS_COLUMN)
+                    if ref_logps is None:
+                        raise RuntimeError("Offline GRPO needs the checkpointed run-start reference on every row")
+                else:
+                    with torch.no_grad(), self._reference_policy() as reference:
+                        ref_logps = self._get_per_token_logps(
+                            reference, input_ids, attention_mask, logits_to_keep, vision_inputs
+                        )
         per_token_loss, sample_values = self._token_objective(
             logps, advantages, ref_logps, self._live_min_log_prob
         )  # [B, T]
@@ -439,6 +584,30 @@ class OfflineGRPOTrainer(
         self._record_sign_metrics(sample_values, advantages, supervised)
         return loss
 
+    def _keeping_layers(self, model, attention_mask, completion_mask):
+        """COLLECTIVE on a training step with kept_layers_per_step: every rank keeps the count the poorest one can
+        afford, since FSDP gathers a layer's weights at other times in a kept layer than in a checkpointed one. The
+        backward runs after this returns, outside the forwards it measures."""
+        if not (model.training and torch.is_grad_enabled() and self._packs_rows):
+            return nullcontext()
+        if self._saves_matmuls:
+            # After the train loop's gradient_checkpointing_enable, which installs the functions this wraps.
+            if apply_saved_matmuls(model) and is_global_main_process():
+                logger.info("Offline GRPO's checkpointed layers keep their matrix products' outputs.")
+            return nullcontext()
+        if not self._keeps_layers:
+            return nullcontext()
+        if self._kept_layers is None:
+            self._kept_layers = KeptLayers(model, self._kept_layers_memory)
+        sizes = (int(attention_mask.sum()), int(completion_mask.sum()))
+        count = self._kept_layers.agree(self._kept_layers.forecast(sizes).kept, attention_mask.device)
+        if count != self._kept_count and is_global_main_process():
+            logger.info(
+                "Offline GRPO keeps the activations of %d of %d decoder layers.", count, len(self._kept_layers.layers)
+            )
+        self._kept_count = count
+        return self._kept_layers.keeping(count, sizes)
+
     @staticmethod
     def _joined_rows(
         batch: dict[str, torch.Tensor],
@@ -451,6 +620,21 @@ class OfflineGRPOTrainer(
         return input_ids, attention_mask, completion_ids.size(1), batch.get(VISION_INPUTS_KEY, {})
 
     def _get_per_token_logps(self, model, input_ids, attention_mask, logits_to_keep, vision_inputs):
+        # A caller's own reference model can run another backend than the policy packing was decided on.
+        if self._packs_rows and is_document_isolating_attn_implementation(
+            effective_attn_implementation((unwrapped := self.accelerator.unwrap_model(model)).config)
+        ):
+            scores, targets, widths = self._redirect_hidden_state_forward(
+                model, unwrapped, self._packed_scores, unwrapped, input_ids, attention_mask, logits_to_keep
+            )
+            parts = scores.split(widths)
+            if self._scores_full_logits:
+                # One row per call: off its fused kernel, TRL's softmax holds a full-vocab temporary per leading index.
+                parts = [
+                    selective_log_softmax(logits.unsqueeze(0), ids.unsqueeze(0)).squeeze(0)
+                    for logits, ids in zip(parts, targets.split(widths), strict=True)
+                ]
+            return completion_window(parts, logits_to_keep)
         if self._scores_full_logits:
             # +1 because the last logit (next-token pred) is excluded below.
             logits = model(
@@ -469,6 +653,65 @@ class OfflineGRPOTrainer(
                 model, input_ids, attention_mask, logits_to_keep, vision_inputs=vision_inputs
             )
         return selected_logps
+
+    def _packed_scores(self, unwrapped_model, input_ids, attention_mask, logits_to_keep):
+        """``(scores, targets, widths)`` of the rows' real completion tokens: their logits where the padded forward
+        builds logits, so the same softmax scores both layouts, else their log-probs from the chunked sweep."""
+        head = self._head_projector(unwrapped_model)
+        grouped = self._moves_forwards or self._shares_prompts
+        if grouped and self.model.training and self._armed_candidate_ids is None and not self._scores_full_logits:
+            spans, completions, widths, targets = self._packed_row_targets(input_ids, attention_mask, logits_to_keep)
+            prompts = [hi - lo - completion for (lo, hi), completion in zip(spans, completions, strict=True)]
+            groups = (
+                group_shared_prompts(input_ids, spans, completions)
+                if self._shares_prompts
+                else [[row] for row in range(len(spans))]
+            )
+            tokens = [input_ids[row, lo:hi] for row, (lo, hi) in enumerate(spans)]
+            moved = (
+                move_row_forwards(
+                    input_ids, spans, widths, prompts, targets, groups, self.args.per_device_train_batch_size
+                )
+                if self._moves_forwards
+                else None
+            )
+            if moved is None:
+                return (
+                    self._grouped_logps(unwrapped_model, head, tokens, widths, prompts, groups, targets),
+                    targets,
+                    widths,
+                )
+            logps = self._grouped_logps(
+                unwrapped_model, head, moved.tokens, moved.widths, moved.prompts, moved.groups, moved.targets
+            )
+            return torch.cat(moved.return_home(logps)), targets, widths
+        hidden, targets, widths = self._packed_completion_hidden(
+            unwrapped_model, input_ids, attention_mask, logits_to_keep
+        )
+        inputs = head.head_inputs(hidden)
+        if self._scores_full_logits:
+            return head.project(*inputs), targets, widths
+        return head.logprobs(inputs, targets, self.temperature)[0], targets, widths
+
+    def _grouped_logps(self, unwrapped_model, head, tokens, widths, prompts, groups, targets) -> torch.Tensor:
+        """Log-probs of the rows' scored positions, row after row, from one backbone call; each group's prompt is
+        forwarded once where the run shares prompts."""
+        if self._shares_prompts:
+            window = resolve_tree_plan_options(unwrapped_model.config)["sliding_window"]
+            shared = build_shared_prompt_rows(tokens, widths, prompts, groups, sliding_window=window)
+            with expert_load_token_weights(shared.prompt_weights):
+                hidden = self._packed_hidden_state(unwrapped_model, shared.rows)
+        else:
+            spans = [(0, row.numel()) for row in tokens]
+            rows = build_packed_rows(
+                pad_sequence(tokens, batch_first=True), spans, widths, packed_row_markers(unwrapped_model.config)
+            )
+            hidden = self._packed_hidden_state(unwrapped_model, rows)
+        return head.logprobs(head.head_inputs(hidden), targets, self.temperature)[0]
+
+    def _warmup_logps(self, model, input_ids, attention_mask, logits_to_keep, compute_entropy: bool) -> torch.Tensor:
+        with peft_bf16_autocast(self._peft_has_been_casted_to_bf16, self.accelerator.device):
+            return self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep, {})
 
     @property
     def _scores_full_logits(self) -> bool:
