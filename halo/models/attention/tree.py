@@ -640,7 +640,8 @@ def warm_tree_kernels(model, *, dtype: torch.dtype, full_form: FullAttentionForm
     """Rank-local, best-effort. Left to the first batch that holds a branch, each compile stalls that rank alone, so
     the caller runs this on every rank behind one fence."""
     try:
-        if (warm := tree_kernel_warmups.get(effective_attn_implementation(model.config))) is not None:
+        implementation = effective_attn_implementation(model.config)
+        if implementation is not None and (warm := tree_kernel_warmups.get(implementation)) is not None:
             warm(model, dtype=dtype)
         elif _require_tree_family(model.config).sparse is None:
             if full_form == "split":

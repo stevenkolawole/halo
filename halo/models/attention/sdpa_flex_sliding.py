@@ -839,7 +839,9 @@ def warm_flex_sliding_kernels(
         mask = (positions[None] <= positions[:, None]) & (document[None] == document[:, None])
         if call.window:
             mask &= positions[:, None] - positions[None] < call.window
-        _warm_call(call, row_block_masks(mask[None, None])[0], seq, seq, dtype=dtype, device=device)
+        block_masks = row_block_masks(mask[None, None])
+        assert block_masks is not None  # the mask is causal and document-blocked, so each row's keys are contiguous
+        _warm_call(call, block_masks[0], seq, seq, dtype=dtype, device=device)
     _warmed_deterministic = torch.are_deterministic_algorithms_enabled()
     logger.info(
         f"Compiled the {SDPA_FLEX_SLIDING} FlexAttention kernels of {len(calls)} call(s) (training and forward-only)"
