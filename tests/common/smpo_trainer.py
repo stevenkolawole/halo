@@ -31,4 +31,6 @@ def smpo_trainer(*, parallelism_config=None, cp_config=None, pad_token_id: int =
     trainer.parallelism_config = ParallelismConfig() if parallelism_config is None else parallelism_config
     trainer.cp_config = cp_config
     trainer.pad_token_id = pad_token_id
+    trainer._flattens_rows = trainer.args.padding_free
+    trainer._shares_prompts = trainer._keeps_answer_logits = trainer._moves_pairs = False
     return trainer

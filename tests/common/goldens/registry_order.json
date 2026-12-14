@@ -524,10 +524,12 @@
     "qwen3_5_text"
    ],
    "modeling_module": "transformers.models.qwen3_5.modeling_qwen3_5",
-   "rms_norm": [],
-   "rms_norm_casting_mode": "llama",
-   "rms_norm_offset": 0.0,
-   "rms_norm_kernel": "liger",
+   "rms_norm": [
+    "Qwen3_5RMSNorm"
+   ],
+   "rms_norm_casting_mode": "gemma",
+   "rms_norm_offset": 1.0,
+   "rms_norm_kernel": "quack",
    "gated_rms_norm": [
     "Qwen3_5RMSNormGated"
    ],
@@ -539,7 +541,9 @@
    "flce_default": false,
    "remote_classes": [],
    "delegates_to_upstream": true,
-   "upstream_off": []
+   "upstream_off": [
+    "rms_norm"
+   ]
   },
   {
    "model_types": [

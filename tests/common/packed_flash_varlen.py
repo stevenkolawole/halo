@@ -19,6 +19,7 @@ from halo.data.collators.factory import select_data_collator
 from halo.model_loading.model_preparation import apply_family_patches
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from halo.models.segment_markers import segment_markers_for
+from halo.trainers.preference import pair_rows
 from tests.common.tiny_models import (
     TINY_DENSE_ATTENTION_FAMILIES,
     TINY_DENSE_FAMILIES,
@@ -89,14 +90,15 @@ def padding_tokenizer() -> MagicMock:
 
 
 def _attend(q, k, v, *, softmax_scale, causal, window_size, softcap):
-    seq, heads = q.shape[0], q.shape[1]
+    """With more keys than queries, the causal mask and the window align bottom-right, as the flash kernels do."""
+    seq, keys, heads = q.shape[0], k.shape[0], q.shape[1]
     k = k.repeat_interleave(heads // k.shape[1], dim=1)
     v = v.repeat_interleave(heads // v.shape[1], dim=1)
     scores = torch.einsum("qhd,khd->hqk", q.float(), k.float()) * (softmax_scale or q.shape[-1] ** -0.5)
     if softcap:
         scores = softcap * torch.tanh(scores / softcap)
-    offset = torch.arange(seq)[:, None] - torch.arange(seq)[None, :]
-    allowed = offset >= 0 if causal else torch.ones(seq, seq, dtype=torch.bool)
+    offset = torch.arange(keys - seq, keys)[:, None] - torch.arange(keys)[None, :]
+    allowed = offset >= 0 if causal else torch.ones(seq, keys, dtype=torch.bool)
     if window_size[0] >= 0:
         allowed = allowed & (offset <= window_size[0])
     scores = scores.masked_fill(~allowed, float("-inf"))
@@ -132,10 +134,13 @@ class ReferenceFlash:
         self.calls.append(
             ("varlen", cu_seqlens_q.tolist(), cu_seqlens_k.tolist(), max_seqlen_q, max_seqlen_k, window_size, softcap)
         )
-        bounds = cu_seqlens_q.tolist()
+        queries, keys = cu_seqlens_q.tolist(), cu_seqlens_k.tolist()
         options = {"softmax_scale": softmax_scale, "causal": causal, "window_size": window_size, "softcap": softcap}
         return torch.cat(
-            [_attend(q[a:b], k[a:b], v[a:b], **options) for a, b in zip(bounds[:-1], bounds[1:], strict=True)]
+            [
+                _attend(q[a:b], k[c:d], v[c:d], **options)
+                for a, b, c, d in zip(queries[:-1], queries[1:], keys[:-1], keys[1:], strict=True)
+            ]
         )
 
     def dense(
@@ -499,3 +504,16 @@ def report(findings: list[str]) -> None:
 
 def main(name: str) -> None:
     report(family_findings(name))
+
+
+def flash_here(monkeypatch, attn_implementation: str = "flash_attention_2") -> list[str]:
+    """A CUDA host with FlashAttention 2, for the preference trainers' choice of kernel only; the kernel is the
+    reference stand-in. Returns the backends the load's family patches were applied for, which here are only recorded."""
+    install_reference_flash(attn_implementation=attn_implementation)
+    flash_utils._pad_fn, flash_utils._unpad_fn = flash_utils._pad_input, flash_utils._unpad_input
+    monkeypatch.setattr(pair_rows.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(pair_rows, "is_flash_attn_2_available", lambda: True)
+    monkeypatch.setattr(pair_rows, "supports_flash_attention", lambda: True)
+    patched = []
+    monkeypatch.setattr(pair_rows, "apply_family_patches", lambda config, attn: patched.append(attn))
+    return patched
