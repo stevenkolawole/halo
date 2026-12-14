@@ -11,7 +11,11 @@ import torch.nn as nn
 from fla.modules import FusedRMSNormGated
 from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
-from quack.rmsnorm import rmsnorm as quack_rmsnorm
+
+try:
+    from quack.rmsnorm import rmsnorm as quack_rmsnorm
+except ImportError:  # quack-kernels ships in the images; a CPU host lacks it
+    quack_rmsnorm = None
 
 from halo.kernels.fla_launch import warm_fla_gated_norm
 from halo.kernels.fused_glu import resolve_fused_glu_mul
@@ -146,8 +150,14 @@ def _quack_rms_norm_class(original: type, *, offset: float) -> type:
     return _rebrand(_QuackRMSNorm, original, "rms_norm")
 
 
+def _reject_missing_quack(spec: LigerFamilySpec) -> None:
+    if quack_rmsnorm is None:
+        raise ValueError(f"LigerFamilySpec for {spec.model_types}: rms_norm_kernel='quack' needs quack-kernels.")
+
+
 def _rms_norm_class(original: type, spec: LigerFamilySpec) -> type:
     if spec.rms_norm_kernel == "quack":
+        _reject_missing_quack(spec)
         if spec.rms_norm_casting_mode != "gemma":
             raise ValueError(f"LigerFamilySpec for {spec.model_types}: quack's RMSNorm runs in gemma mode only.")
         return _quack_rms_norm_class(original, offset=spec.rms_norm_offset)
@@ -285,6 +295,7 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
                     module.native_rms_casting_mode = spec.rms_norm_casting_mode
                     _bind_forward(module, native_rms_norm_forward)
                 elif spec.rms_norm_kernel == "quack":
+                    _reject_missing_quack(spec)
                     module.variance_epsilon, module.offset = _norm_epsilon(module), spec.rms_norm_offset
                     _bind_forward(module, quack_rms_norm_forward)
                 else:
