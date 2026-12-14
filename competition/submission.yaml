@@ -156,7 +156,7 @@ builds_on:
   - "Liger kernels (in the Halo image): the decoder parts Halo leaves to them, called, not copied"
   - "Droptops/halo opt-nemotron, first packing commit 99f1ac37 (6 December 2026): default packing and answer-only log-probs in a preference trainer, an earlier public instance of the idea; no code read or copied"
   - "MagellaX/halo, branch codex/issue-102-memory-bounded-dpo: preference log-probs scored without full-vocabulary logits, the same idea; no code copied"
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
+writeup: "https://huggingface.co/spaces/stevenkolawole/halo-writeup#opt-hf"         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
