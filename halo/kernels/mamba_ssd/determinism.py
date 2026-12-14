@@ -17,12 +17,7 @@ except ImportError:
 TRITON_HAS_CACHE_RESULTS = TRITON_VERSION >= version.parse("3.4.0")
 _autotune_warning_issued = False
 
-_deterministic_override = None
-
-
 def use_deterministic_mode():
-    if _deterministic_override is not None:
-        return _deterministic_override
     env = os.environ.get('MAMBA_DETERMINISTIC')
     if env:
         return env[0] == '1'

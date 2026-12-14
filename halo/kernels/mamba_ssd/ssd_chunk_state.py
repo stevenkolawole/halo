@@ -51,7 +51,6 @@ def _chunk_cumsum_fwd_kernel(
     stride_dA_cs_batch, stride_dA_cs_chunk, stride_dA_cs_head, stride_dA_cs_csize,
     # Meta-parameters
     DT_SOFTPLUS: tl.constexpr,
-    HAS_DT_BIAS: tl.constexpr,
     BLOCK_SIZE_H: tl.constexpr, BLOCK_SIZE_CHUNK: tl.constexpr,
 ):
     pid_b = tl.program_id(axis=0)
@@ -70,9 +69,8 @@ def _chunk_cumsum_fwd_kernel(
     chunk_size_limit = min(chunk_size, seqlen - pid_c * chunk_size)
 
     dt = tl.load(dt_ptrs, mask=(offs_h[:, None] < nheads) & (offs_c[None, :] < chunk_size_limit), other=0.0).to(tl.float32)
-    if HAS_DT_BIAS:
-        dt_bias = tl.load(dt_bias_ptr + offs_h * stride_dt_bias_head, mask=offs_h < nheads, other=0.0).to(tl.float32)
-        dt += dt_bias[:, None]
+    dt_bias = tl.load(dt_bias_ptr + offs_h * stride_dt_bias_head, mask=offs_h < nheads, other=0.0).to(tl.float32)
+    dt += dt_bias[:, None]
     if DT_SOFTPLUS:
         dt = tl.where(dt <= 20.0, softplus(dt), dt)
     # As of Triton 2.2.0, tl.clamp is not available yet
@@ -116,7 +114,6 @@ def _chunk_cumsum_bwd_kernel(
     stride_ddt_bias_batch, stride_ddt_bias_chunk, stride_ddt_bias_head,
     # Meta-parameters
     DT_SOFTPLUS: tl.constexpr,
-    HAS_DT_BIAS: tl.constexpr,
     BLOCK_SIZE_H: tl.constexpr, BLOCK_SIZE_CHUNK: tl.constexpr,
     DETERMINISTIC_REDUCTION: tl.constexpr,
 ):
@@ -142,9 +139,8 @@ def _chunk_cumsum_bwd_kernel(
     A = tl.load(A_ptrs, mask=offs_h < nheads, other=0.0).to(tl.float32)
     ddt = ddA * A[:, None] + ddt_out
     dt = tl.load(dt_ptrs, mask=(offs_h[:, None] < nheads) & (offs_c[None, :] < chunk_size_limit), other=0.0).to(tl.float32)
-    if HAS_DT_BIAS:
-        dt_bias = tl.load(dt_bias_ptr + offs_h * stride_dt_bias_head, mask=offs_h < nheads, other=0.0).to(tl.float32)
-        dt += dt_bias[:, None]
+    dt_bias = tl.load(dt_bias_ptr + offs_h * stride_dt_bias_head, mask=offs_h < nheads, other=0.0).to(tl.float32)
+    dt += dt_bias[:, None]
     if DT_SOFTPLUS:
         dt_presoftplus = dt
         dt = tl.where(dt <= 20.0, softplus(dt), dt)
@@ -163,13 +159,12 @@ def _chunk_cumsum_bwd_kernel(
         tl.store(dA_ptr + offs_h * stride_dA_head, dA, mask=offs_h < nheads)
     else:
         tl.atomic_add(dA_ptr + offs_h * stride_dA_head, dA, mask=offs_h < nheads)
-    if HAS_DT_BIAS:
-        ddt_bias = tl.sum(ddt, axis=1)
-        ddt_bias_ptr += pid_b * stride_ddt_bias_batch + pid_c * stride_ddt_bias_chunk
-        if DETERMINISTIC_REDUCTION:
-            tl.store(ddt_bias_ptr + offs_h * stride_ddt_bias_head, ddt_bias, mask=offs_h < nheads)
-        else:
-            tl.atomic_add(ddt_bias_ptr + offs_h * stride_ddt_bias_head, ddt_bias, mask=offs_h < nheads)
+    ddt_bias = tl.sum(ddt, axis=1)
+    ddt_bias_ptr += pid_b * stride_ddt_bias_batch + pid_c * stride_ddt_bias_chunk
+    if DETERMINISTIC_REDUCTION:
+        tl.store(ddt_bias_ptr + offs_h * stride_ddt_bias_head, ddt_bias, mask=offs_h < nheads)
+    else:
+        tl.atomic_add(ddt_bias_ptr + offs_h * stride_ddt_bias_head, ddt_bias, mask=offs_h < nheads)
 
 
 @triton.autotune(
@@ -357,11 +352,10 @@ _CHUNK_STATE_BWD_DB_MIN_BLOCK_N = min(
 )
 
 
-def _chunk_cumsum_fwd(dt, A, chunk_size, dt_bias=None, dt_softplus=False, dt_limit=(0.0, float("inf"))):
+def _chunk_cumsum_fwd(dt, A, chunk_size, dt_bias, dt_softplus, dt_limit):
     batch, seqlen, nheads = dt.shape
     assert A.shape == (nheads,)
-    if dt_bias is not None:
-        assert dt_bias.shape == (nheads,)
+    assert dt_bias.shape == (nheads,)
     nchunks = math.ceil(seqlen / chunk_size)
     dt_out = torch.empty(batch, nheads, nchunks, chunk_size, device=dt.device, dtype=torch.float32)
     dA_cumsum = torch.empty(batch, nheads, nchunks, chunk_size, device=dt.device, dtype=torch.float32)
@@ -373,47 +367,33 @@ def _chunk_cumsum_fwd(dt, A, chunk_size, dt_bias=None, dt_softplus=False, dt_lim
             dt_limit[0], dt_limit[1],
             dt.stride(0), dt.stride(1), dt.stride(2),
             A.stride(0),
-            dt_bias.stride(0) if dt_bias is not None else 0,
+            dt_bias.stride(0),
             dt_out.stride(0), dt_out.stride(2), dt_out.stride(1), dt_out.stride(3),
             dA_cumsum.stride(0), dA_cumsum.stride(2), dA_cumsum.stride(1), dA_cumsum.stride(3),
             dt_softplus,
-            HAS_DT_BIAS=dt_bias is not None,
             BLOCK_SIZE_CHUNK=triton.next_power_of_2(chunk_size),
         )
     return dA_cumsum, dt_out
 
 
-def _chunk_cumsum_bwd(ddA, ddt_out, dt, A, dt_bias=None, dt_softplus=False, dt_limit=(0.0, float("inf")), ddt=None):
+def _chunk_cumsum_bwd(ddA, ddt_out, dt, A, dt_bias, dt_softplus, dt_limit, ddt):
     batch, seqlen, nheads = dt.shape
     _, _, nchunks, chunk_size = ddA.shape
     assert ddA.shape == (batch, nheads, nchunks, chunk_size)
     assert ddt_out.shape == (batch, nheads, nchunks, chunk_size)
     assert A.shape == (nheads,)
     deterministic = use_deterministic_mode()
-    if dt_bias is not None:
-        assert dt_bias.shape == (nheads,)
-        if deterministic:
-            ddt_bias_workspace = torch.zeros(
-                batch, nchunks, nheads, device=dt.device, dtype=torch.float32
-            )
-            ddt_bias = torch.empty_like(dt_bias, dtype=torch.float32)
-            stride_ddt_bias_batch = ddt_bias_workspace.stride(0)
-            stride_ddt_bias_chunk = ddt_bias_workspace.stride(1)
-        else:
-            ddt_bias_workspace = ddt_bias = torch.empty_like(
-                dt_bias, dtype=torch.float32
-            )
-            stride_ddt_bias_batch = 0
-            stride_ddt_bias_chunk = 0
+    assert dt_bias.shape == (nheads,)
+    if deterministic:
+        ddt_bias_workspace = torch.zeros(batch, nchunks, nheads, device=dt.device, dtype=torch.float32)
+        ddt_bias = torch.empty_like(dt_bias, dtype=torch.float32)
+        stride_ddt_bias_batch = ddt_bias_workspace.stride(0)
+        stride_ddt_bias_chunk = ddt_bias_workspace.stride(1)
     else:
-        ddt_bias = None
-        ddt_bias_workspace = None
+        ddt_bias_workspace = ddt_bias = torch.empty_like(dt_bias, dtype=torch.float32)
         stride_ddt_bias_batch = 0
         stride_ddt_bias_chunk = 0
-    if ddt is not None:
-        assert ddt.shape == dt.shape
-    else:
-        ddt = torch.empty_like(dt)
+    assert ddt.shape == dt.shape
     dA = torch.empty_like(A, dtype=torch.float32)
     if deterministic:
         dA_workspace = torch.zeros(
@@ -428,26 +408,24 @@ def _chunk_cumsum_bwd(ddA, ddt_out, dt, A, dt_bias=None, dt_softplus=False, dt_l
     grid_chunk_cs = lambda META: (batch, nchunks, triton.cdiv(nheads, META['BLOCK_SIZE_H']))
     with torch.cuda.device(dt.device.index):
         _chunk_cumsum_bwd_kernel[grid_chunk_cs](
-            ddA, ddt_out, dt, A, dt_bias, ddt, dA_workspace, ddt_bias_workspace if ddt_bias is not None else None,
+            ddA, ddt_out, dt, A, dt_bias, ddt, dA_workspace, ddt_bias_workspace,
             batch, seqlen, nheads, chunk_size,
             dt_limit[0], dt_limit[1],
             ddA.stride(0), ddA.stride(2), ddA.stride(1), ddA.stride(3),
             ddt_out.stride(0), ddt_out.stride(2), ddt_out.stride(1), ddt_out.stride(3),
             dt.stride(0), dt.stride(1), dt.stride(2),
             A.stride(0),
-            dt_bias.stride(0) if dt_bias is not None else 0,
+            dt_bias.stride(0),
             ddt.stride(0), ddt.stride(1), ddt.stride(2),
             stride_dA_batch, stride_dA_chunk, dA_workspace.stride(-1),
-            stride_ddt_bias_batch, stride_ddt_bias_chunk, (ddt_bias_workspace.stride(-1) if ddt_bias is not None else 0),
+            stride_ddt_bias_batch, stride_ddt_bias_chunk, ddt_bias_workspace.stride(-1),
             dt_softplus,
-            HAS_DT_BIAS=dt_bias is not None,
             BLOCK_SIZE_CHUNK=triton.next_power_of_2(chunk_size),
             DETERMINISTIC_REDUCTION=deterministic,
         )
     if deterministic:
         dA.copy_(dA_workspace.sum(dim=(0, 1)))
-        if ddt_bias is not None:
-            ddt_bias.copy_(ddt_bias_workspace.sum(dim=(0, 1)))
+        ddt_bias.copy_(ddt_bias_workspace.sum(dim=(0, 1)))
     return ddt, dA, ddt_bias
 
 
