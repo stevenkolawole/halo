@@ -86,7 +86,11 @@ class _Trainer(DistributedTrainerMixin):
                 dist.all_reduce(param.grad)
                 param.grad.div_(dist.get_world_size())
         norm = self.accelerator.clip_grad_norm_(self.model.parameters(), 1e9)
-        grads = by_expert_id(self.model, lambda p: torch.zeros_like(p) if p.grad is None else p.grad)
+        # AdamWBF16 divides the expert gradients by the DP size inside its step (exact, a power of two).
+        multipliers = self.optimizer._grad_multipliers
+        grads = by_expert_id(
+            self.model, lambda p: torch.zeros_like(p) if p.grad is None else p.grad * multipliers.get(id(p), 1.0)
+        )
         self.optimizer.step()
         self.optimizer.zero_grad()
         self.state.global_step += 1
@@ -315,7 +319,7 @@ def test_a_checkpoint_is_the_fixed_layouts_and_resumes(runs):
 def test_a_moved_layer_steps_on_a_rank_without_tokens():
     """Its experts would otherwise come home with fewer steps than the rows they rejoin."""
     weights = [torch.nn.Parameter(torch.ones(2, 3)) for _ in range(2)]
-    config = SimpleNamespace(dispatch_ep_group=None, dispatch_ep_rank=0, ep_size=2)
+    config = SimpleNamespace(dispatch_ep_group=None, dispatch_ep_rank=0, ep_size=2, placement_plans=0)
     layers = [
         SimpleNamespace(ep_config=config, num_experts=4, expert_named_params=lambda w=weight: [("w", w)])
         for weight in weights
@@ -358,7 +362,13 @@ def test_a_plan_seats_every_expert_once_and_never_worse_than_home(ranks):
 
 
 def _refusal_layer(**changes) -> SimpleNamespace:
-    config = SimpleNamespace(expert_tp_size=1, sweep_reduces_across_replicas=False, spans_domains=False)
+    config = SimpleNamespace(
+        expert_placement=True,
+        placement_plans=0,
+        expert_tp_size=1,
+        sweep_reduces_across_replicas=False,
+        spans_domains=False,
+    )
     config.__dict__.update({k: v for k, v in changes.items() if hasattr(config, k)})
     weight = torch.nn.Parameter(torch.zeros(1), requires_grad=changes.get("trainable", True))
     fields = {"ep_size": 8, "SUPPORTS_EXPERT_PLACEMENT": True, "has_expert_lora": False, "_lowp": None}
@@ -370,6 +380,7 @@ def test_only_verified_setups_are_placed():
     assert find_placement_refusal([_refusal_layer()]) is None
     for change in (
         {"ep_size": 1},
+        {"expert_placement": False},
         {"expert_tp_size": 2},
         {"sweep_reduces_across_replicas": True},
         {"spans_domains": True},

@@ -5,7 +5,7 @@ stays valid. Opt-in through KTO's ``policy_graphs=captured``; nothing here runs 
 from __future__ import annotations
 
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 import torch
 import torch.distributed as dist
@@ -42,7 +42,9 @@ def regather_in_place(groups: list[FSDPParamGroup]) -> None:
         if not group.is_unsharded:
             continue
         process_group = group._all_gather_process_group
-        with dist._coalescing_manager(group=process_group, device=group.device):
+        # One coalesced launch where the backend has one (NCCL); gloo gathers each parameter by itself.
+        coalesced = dist.get_backend(process_group) != dist.Backend.GLOO
+        with dist._coalescing_manager(group=process_group, device=group.device) if coalesced else nullcontext():
             for fsdp_param in group.fsdp_params:
                 shard = fsdp_param._sharded_param_data
                 dtype = fsdp_param.param_dtype or shard.dtype
