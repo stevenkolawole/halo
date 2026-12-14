@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.kernels.logprobs import LogprobKernel
 from halo.trainers.preference.smpo import SMPOTrainer
 from halo.trainers.preference.smpo_objective import SMPOObjective
 
@@ -33,4 +34,5 @@ def smpo_trainer(*, parallelism_config=None, cp_config=None, pad_token_id: int =
     trainer.pad_token_id = pad_token_id
     trainer._flattens_rows = trainer.args.padding_free
     trainer._shares_prompts = trainer._keeps_answer_logits = trainer._moves_pairs = False
+    trainer._answer_logprob_kernel = LogprobKernel.CHUNKED
     return trainer

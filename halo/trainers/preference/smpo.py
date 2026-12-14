@@ -59,6 +59,7 @@ from halo.models.capabilities import (
     supports_kept_layers,
 )
 from halo.models.compiled_layers import LayerGraphRun, configure_layer_graphs, layer_graph_run
+from halo.models.introspection.config_access import text_config
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.kept_layers import CUDA_MEMORY, DeviceMemory, KeptLayers
 from halo.models.moe.balancing import expert_load_token_weights, unrouted_tokens
@@ -304,7 +305,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         warm_selective_logprobs(
             self._answer_logprob_kernel,
             next(self.model.parameters()).device,
-            base_transformers_model(self.model).config.vocab_size,
+            text_config(base_transformers_model(self.model).config).vocab_size,
         )
         self._keeps_layers = self._resolve_kept_layers(model, args)
         self._policy_graph_mode = self._resolve_policy_graphs(args)

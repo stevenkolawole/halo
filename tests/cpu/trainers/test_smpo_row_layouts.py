@@ -448,7 +448,7 @@ def test_a_shared_prompt_counts_once_per_answer_toward_expert_load(tmp_path):
         ({"scale_start": 64, "max_length": 65}, "index in its row"),
         ({"scale_start": 64, "max_length": None}, "index in its row"),
         ({"scale_start": 64, "max_length": 64}, None),
-        ({"balanced": True}, "counts padding tokens"),
+        ({"balanced": True}, None),  # the router bias update counts trained tokens only
         ({}, None),
     ],
 )
@@ -573,7 +573,7 @@ def test_gemma4_shares_prompts_on_flex_sliding_only(tmp_path, caplog):
         trainer = _trainer(model, tmp_path)
     assert (trainer._flattens_rows, trainer._shares_prompts) == (True, False)
     assert (
-        f"prompt with both answers: tree packing of model_type='gemma4_text' is verified on ['{SDPA_FLEX_SLIDING}']"
+        f"prompt with both answers: tree packing is verified on ['{SDPA_FLEX_SLIDING}'] for model_type='gemma4_text'"
         in caplog.text
     )
 
