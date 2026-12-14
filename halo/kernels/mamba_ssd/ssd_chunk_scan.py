@@ -45,14 +45,13 @@ def init_to_zero(names):
 @triton.jit
 def _chunk_scan_fwd_kernel(
     # Pointers to matrices
-    cb_ptr, x_ptr, z_ptr, out_ptr, out_x_ptr, dt_ptr, dA_cumsum_ptr, seq_idx_ptr, C_ptr, prev_states_ptr, D_ptr,
+    cb_ptr, x_ptr, out_ptr, dt_ptr, dA_cumsum_ptr, seq_idx_ptr, C_ptr, prev_states_ptr, D_ptr,
     # Matrix dimensions
     chunk_size, hdim, dstate,
     batch, seqlen, nheads_ngroups_ratio,
     # Strides
     stride_cb_batch, stride_cb_chunk, stride_cb_head, stride_cb_csize_m, stride_cb_csize_k,
     stride_x_batch, stride_x_seqlen, stride_x_head, stride_x_hdim,
-    stride_z_batch, stride_z_seqlen, stride_z_head, stride_z_hdim,
     stride_out_batch, stride_out_seqlen, stride_out_head, stride_out_hdim,
     stride_dt_batch, stride_dt_chunk, stride_dt_head, stride_dt_csize,
     stride_dA_cs_batch, stride_dA_cs_chunk, stride_dA_cs_head, stride_dA_cs_csize,
@@ -331,20 +330,17 @@ _CHUNK_SCAN_BWD_DC_MIN_BLOCK_N = min(
 @triton.jit
 def _chunk_scan_bwd_dcb_kernel(
     # Pointers to matrices
-    x_ptr, dout_ptr, cb_ptr, dt_ptr, dA_cumsum_ptr, seq_idx_ptr,
-    dcb_ptr, ddA_cumsum_ptr,
+    x_ptr, dout_ptr, dt_ptr, dA_cumsum_ptr, seq_idx_ptr, dcb_ptr,
     # Matrix dimensions
     chunk_size, hdim,
     batch, seqlen, nheads, nheads_per_program, ngroups,
     # Strides
     stride_x_batch, stride_x_seqlen, stride_x_head, stride_x_hdim,
     stride_dout_batch, stride_dout_seqlen, stride_dout_head, stride_dout_hdim,
-    stride_cb_batch, stride_cb_chunk, stride_cb_head, stride_cb_csize_m, stride_cb_csize_n,
     stride_dt_batch, stride_dt_chunk, stride_dt_head, stride_dt_csize,
     stride_dA_cs_batch, stride_dA_cs_chunk, stride_dA_cs_head, stride_dA_cs_csize,
     stride_seq_idx_batch, stride_seq_idx_seqlen,
     stride_dcb_batch, stride_dcb_chunk, stride_dcb_split, stride_dcb_group, stride_dcb_csize_m, stride_dcb_csize_n,
-    stride_ddA_cs_batch, stride_ddA_cs_chunk, stride_ddA_cs_head, stride_ddA_cs_csize_m, stride_ddA_cs_csize_n,
     # Meta-parameters
     BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_K: tl.constexpr,
 ):
@@ -501,63 +497,49 @@ def _chunk_scan_bwd_ddAcs_stable_kernel(
         ddAcs_ptrs += BLOCK_SIZE_N * stride_ddA_cs_csize_n
 
 
-def _chunk_scan_fwd(cb, x, dt, dA_cumsum, C, states, D=None, z=None, seq_idx=None):
+def _chunk_scan_fwd(cb, x, dt, dA_cumsum, C, states, D, seq_idx):
     batch, seqlen, nheads, headdim = x.shape
     _, _, nchunks, chunk_size = dt.shape
     _, _, ngroups, dstate = C.shape
     assert nheads % ngroups == 0
     assert C.shape == (batch, seqlen, ngroups, dstate)
     assert cb.shape == (batch, nchunks, ngroups, chunk_size, chunk_size)
-    if z is not None:
-        assert z.shape == x.shape
-    if D is not None:
-        assert D.shape == (nheads, headdim) or D.shape == (nheads,)
+    assert D.shape == (nheads,)
     assert dt.shape == (batch, nheads, nchunks, chunk_size)
     assert dA_cumsum.shape == (batch, nheads, nchunks, chunk_size)
     assert states.shape == (batch, nchunks, nheads, headdim, dstate)
-    if seq_idx is not None:
-        assert seq_idx.shape == (batch, seqlen)
+    assert seq_idx.shape == (batch, seqlen)
     # Allocates output.
     out = torch.empty(batch, seqlen, nheads, headdim, device=x.device, dtype=x.dtype)
-    if z is not None:
-        out_x = torch.empty(batch, seqlen, nheads, headdim, device=x.device, dtype=x.dtype)
-        assert out_x.stride() == out.stride()
-    else:
-        out_x = None
     grid = lambda META: (triton.cdiv(chunk_size, META['BLOCK_SIZE_M']) * triton.cdiv(headdim, META['BLOCK_SIZE_N']),
                     batch * nchunks, nheads)
-    z_strides = ((z.stride(0), z.stride(1), z.stride(2), z.stride(3))
-                  if z is not None else (0, 0, 0, 0))
     _chunk_scan_fwd_kernel[grid](
-        cb, x, z, out, out_x, dt, dA_cumsum, seq_idx, C, states, D,
+        cb, x, out, dt, dA_cumsum, seq_idx, C, states, D,
         chunk_size, headdim, dstate,
         batch, seqlen, nheads // ngroups,
         cb.stride(0), cb.stride(1), cb.stride(2), cb.stride(3), cb.stride(4),
         x.stride(0), x.stride(1), x.stride(2), x.stride(3),
-        z_strides[0], z_strides[1], z_strides[2], z_strides[3],
         out.stride(0), out.stride(1), out.stride(2), out.stride(3),
         dt.stride(0), dt.stride(2), dt.stride(1), dt.stride(3),
         dA_cumsum.stride(0), dA_cumsum.stride(2), dA_cumsum.stride(1), dA_cumsum.stride(3),
-        *((seq_idx.stride(0), seq_idx.stride(1)) if seq_idx is not None else (0, 0)),
+        seq_idx.stride(0), seq_idx.stride(1),
         C.stride(0), C.stride(1), C.stride(2), C.stride(3),
         states.stride(0), states.stride(1), states.stride(2), states.stride(3), states.stride(4),
-        D.stride(0) if D is not None else 0,
+        D.stride(0),
         True,
         BLOCK_SIZE_DSTATE=max(triton.next_power_of_2(dstate), 16),
     )
-    return out, out_x
+    return out
 
 
-def _chunk_scan_bwd_dstates(C, dA_cumsum, dout, seq_idx=None, dtype=None):
+def _chunk_scan_bwd_dstates(C, dA_cumsum, dout, seq_idx, dtype):
     batch, seqlen, nheads, headdim = dout.shape
     _, _, nchunks, chunk_size = dA_cumsum.shape
     _, _, ngroups, dstate = C.shape
     assert nheads % ngroups == 0
     assert C.shape == (batch, seqlen, ngroups, dstate)
     assert dA_cumsum.shape == (batch, nheads, nchunks, chunk_size)
-    if seq_idx is not None:
-        assert seq_idx.shape == (batch, seqlen)
-    dtype = C.dtype if dtype is None else dtype
+    assert seq_idx.shape == (batch, seqlen)
     dprev_states = torch.empty(batch, nchunks, nheads, headdim, dstate, device=C.device, dtype=dtype)
     grid_dstates = lambda META: (triton.cdiv(headdim, META['BLOCK_SIZE_M']) * triton.cdiv(dstate, META['BLOCK_SIZE_N']),
                             batch * nchunks, nheads)
@@ -570,44 +552,25 @@ def _chunk_scan_bwd_dstates(C, dA_cumsum, dout, seq_idx=None, dtype=None):
             C.stride(0), C.stride(1), C.stride(2), C.stride(3),
             dprev_states.stride(0), dprev_states.stride(1), dprev_states.stride(2), dprev_states.stride(3), dprev_states.stride(4),
             dA_cumsum.stride(0), dA_cumsum.stride(2), dA_cumsum.stride(1), dA_cumsum.stride(3),
-            *((seq_idx.stride(0), seq_idx.stride(1)) if seq_idx is not None else (0, 0)),
+            seq_idx.stride(0), seq_idx.stride(1),
         )
     return dprev_states
 
 
-def _chunk_scan_bwd_dC(prev_states, dA_cumsum, dout, seq_idx=None, C=None, ngroups=1):
+def _chunk_scan_bwd_dC(prev_states, dA_cumsum, dout, seq_idx, C, ngroups):
     batch, nchunks, nheads, headdim, dstate = prev_states.shape
     _, seqlen, _, _ = dout.shape
     _, _, _, chunk_size = dA_cumsum.shape
     assert prev_states.shape == (batch, nchunks, nheads, headdim, dstate)
     assert dA_cumsum.shape == (batch, nheads, nchunks, chunk_size)
     assert dout.shape == (batch, seqlen, nheads, headdim)
-    if seq_idx is not None:
-        assert seq_idx.shape == (batch, seqlen)
+    assert seq_idx.shape == (batch, seqlen)
     deterministic = use_deterministic_mode()
-    if C is not None:
-        assert C.shape == (batch, seqlen, ngroups, dstate)
-        C_strides = (C.stride(0), C.stride(1), C.stride(2), C.stride(3))
-        tile_count = math.ceil(dstate / _CHUNK_SCAN_BWD_DC_MIN_BLOCK_N)
-        ddA_cumsum_prev, stride_ddA_tile = alloc_tile_workspace(
-            (batch, nheads, nchunks, chunk_size),
-            tile_count,
-            torch.float32,
-            dout.device,
-            deterministic,
-            zero_init=True,
-        )
-        ddA_cumsum_prev_strides = (
-            ddA_cumsum_prev.stride(0),
-            ddA_cumsum_prev.stride(2),
-            ddA_cumsum_prev.stride(1),
-            ddA_cumsum_prev.stride(3),
-        )
-    else:
-        C_strides = (0, 0, 0, 0)
-        ddA_cumsum_prev = None
-        ddA_cumsum_prev_strides = (0, 0, 0, 0)
-        stride_ddA_tile = 0
+    assert C.shape == (batch, seqlen, ngroups, dstate)
+    tile_count = math.ceil(dstate / _CHUNK_SCAN_BWD_DC_MIN_BLOCK_N)
+    ddA_cumsum_prev, stride_ddA_tile = alloc_tile_workspace(
+        (batch, nheads, nchunks, chunk_size), tile_count, torch.float32, dout.device, deterministic, zero_init=True
+    )
     nheads_ngroups_ratio = nheads // ngroups
     sm_count = torch.cuda.get_device_properties(dout.device).multi_processor_count
     nheads_per_program = max(min(math.ceil(batch * nchunks * nheads / sm_count), nheads_ngroups_ratio), 1)
@@ -622,39 +585,25 @@ def _chunk_scan_bwd_dC(prev_states, dA_cumsum, dout, seq_idx=None, C=None, ngrou
             batch, seqlen, nheads, nheads_per_program, ngroups,
             dout.stride(0), dout.stride(1), dout.stride(2), dout.stride(3),
             prev_states.stride(0), prev_states.stride(1), prev_states.stride(2), prev_states.stride(3), prev_states.stride(4),
-            *C_strides,
+            C.stride(0), C.stride(1), C.stride(2), C.stride(3),
             dA_cumsum.stride(0), dA_cumsum.stride(2), dA_cumsum.stride(1), dA_cumsum.stride(3),
-            *((seq_idx.stride(0), seq_idx.stride(1)) if seq_idx is not None else (0, 0)),
+            seq_idx.stride(0), seq_idx.stride(1),
             dC.stride(0), dC.stride(1), dC.stride(2), dC.stride(3), dC.stride(4),
-            *ddA_cumsum_prev_strides, stride_ddA_tile,
+            ddA_cumsum_prev.stride(0), ddA_cumsum_prev.stride(2), ddA_cumsum_prev.stride(1), ddA_cumsum_prev.stride(3),
+            stride_ddA_tile,
             DETERMINISTIC_REDUCTION=deterministic,
             BLOCK_SIZE_K=max(triton.next_power_of_2(headdim), 16),
         )
-    dC = dC.sum(2)
-    if ddA_cumsum_prev is not None:
-        ddA_cumsum_prev = finalize_tile_workspace(ddA_cumsum_prev, deterministic)
-    return dC if C is None else (dC, ddA_cumsum_prev)
+    return dC.sum(2), finalize_tile_workspace(ddA_cumsum_prev, deterministic)
 
 
-def _chunk_scan_bwd_dcb(x, dt, dA_cumsum, dout, seq_idx=None, CB=None, ngroups=1):
+def _chunk_scan_bwd_dcb(x, dt, dA_cumsum, dout, seq_idx, ngroups):
     batch, seqlen, nheads, headdim = x.shape
     _, _, nchunks, chunk_size = dt.shape
     assert dt.shape == (batch, nheads, nchunks, chunk_size)
     assert dA_cumsum.shape == dt.shape
     assert dout.shape == x.shape
-    if seq_idx is not None:
-        assert seq_idx.shape == (batch, seqlen)
-    if CB is not None:
-        assert CB.shape == (batch, nchunks, ngroups, chunk_size, chunk_size)
-        CB_strides = (CB.stride(0), CB.stride(1), CB.stride(2), CB.stride(3), CB.stride(4))
-        BLOCK_SIZE_M_min = 16
-        ddA_cumsum = torch.empty(batch, nheads, nchunks, triton.cdiv(chunk_size, BLOCK_SIZE_M_min),
-                                chunk_size, device=x.device, dtype=torch.float32)
-        ddA_cumsum_strides = (ddA_cumsum.stride(0), ddA_cumsum.stride(2), ddA_cumsum.stride(1), ddA_cumsum.stride(3), ddA_cumsum.stride(4))
-    else:
-        CB_strides = (0, 0, 0, 0, 0)
-        ddA_cumsum = None
-        ddA_cumsum_strides = (0, 0, 0, 0, 0)
+    assert seq_idx.shape == (batch, seqlen)
     nheads_ngroups_ratio = nheads // ngroups
     sm_count = torch.cuda.get_device_properties(x.device).multi_processor_count
     nheads_per_program = max(min(math.ceil(batch * nchunks * nheads / sm_count), nheads_ngroups_ratio), 1)
@@ -664,25 +613,18 @@ def _chunk_scan_bwd_dcb(x, dt, dA_cumsum, dout, seq_idx=None, CB=None, ngroups=1
                         batch * nchunks, nsplits * ngroups)
     with torch.cuda.device(x.device.index):
         _chunk_scan_bwd_dcb_kernel[grid_dcb](
-            x, dout, CB, dt, dA_cumsum, seq_idx, dcb, ddA_cumsum,
+            x, dout, dt, dA_cumsum, seq_idx, dcb,
             chunk_size, headdim,
             batch, seqlen, nheads, nheads_per_program, ngroups,
             x.stride(0), x.stride(1), x.stride(2), x.stride(3),
             dout.stride(0), dout.stride(1), dout.stride(2), dout.stride(3),
-            *CB_strides,
             dt.stride(0), dt.stride(2), dt.stride(1), dt.stride(3),
             dA_cumsum.stride(0), dA_cumsum.stride(2), dA_cumsum.stride(1), dA_cumsum.stride(3),
-            *((seq_idx.stride(0), seq_idx.stride(1)) if seq_idx is not None else (0, 0)),
+            seq_idx.stride(0), seq_idx.stride(1),
             dcb.stride(0), dcb.stride(1), dcb.stride(2), dcb.stride(3), dcb.stride(4), dcb.stride(5),
-            *ddA_cumsum_strides,
             BLOCK_SIZE_K=max(triton.next_power_of_2(headdim), 16),
         )
-    dcb = dcb.sum(2)
-    if ddA_cumsum is not None:
-        BLOCK_SIZE_M_actual = _chunk_scan_bwd_dcb_kernel.best_config.kwargs["BLOCK_SIZE_M"]
-        n_valid_blocks = (chunk_size + BLOCK_SIZE_M_actual - 1) // BLOCK_SIZE_M_actual
-        ddA_cumsum = ddA_cumsum[:, :, :, :n_valid_blocks].sum(dim=3)
-    return dcb if CB is None else (dcb, ddA_cumsum)
+    return dcb.sum(2)
 
 
 def _chunk_scan_bwd_ddAcs_stable(x, dt, dA_cumsum, dout, cb):

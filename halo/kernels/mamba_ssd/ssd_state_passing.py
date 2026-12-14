@@ -28,7 +28,7 @@ from halo.kernels.mamba_ssd.determinism import autotune_configs
 @triton.jit
 def _state_passing_fwd_kernel(
     # Pointers to matrices
-    states_ptr, out_ptr, final_states_ptr, dA_cs_ptr, initstates_ptr, seq_idx_ptr,
+    states_ptr, out_ptr, final_states_ptr, dA_cs_ptr, seq_idx_ptr,
     # Matrix dimensions
     dim, nchunks, seqlen, chunk_size,
     # Strides
@@ -36,7 +36,6 @@ def _state_passing_fwd_kernel(
     stride_out_batch, stride_out_chunk, stride_out_head, stride_out_dim,
     stride_final_states_batch, stride_final_states_head, stride_final_states_dim,
     stride_dA_cs_batch, stride_dA_cs_chunk, stride_dA_cs_head,
-    stride_initstates_batch, stride_initstates_head, stride_initstates_dim,
     stride_seq_idx_batch, stride_seq_idx_seqlen,
     # Meta-parameters
     BLOCK_SIZE: tl.constexpr,
@@ -90,19 +89,16 @@ def _state_passing_fwd_kernel(
 @triton.jit
 def _state_passing_bwd_kernel(
     # Pointers to matrices
-    dout_ptr, out_ptr, dA_cs_ptr, dfinal_states_ptr, seq_idx_ptr,
-    dstates_ptr, ddA_cs_ptr, dinitstates_ptr, states_converted_ptr,
+    dout_ptr, out_ptr, dA_cs_ptr, seq_idx_ptr, dstates_ptr, ddA_cs_ptr,
     # Matrix dimensions
     dim, nchunks, seqlen, chunk_size,
     # Strides
     stride_dout_batch, stride_dout_chunk, stride_dout_head, stride_dout_dim,
     stride_out_batch, stride_out_chunk, stride_out_head, stride_out_dim,
     stride_dA_cs_batch, stride_dA_cs_chunk, stride_dA_cs_head,
-    stride_dfinal_states_batch, stride_dfinal_states_head, stride_dfinal_states_dim,
     stride_seq_idx_batch, stride_seq_idx_seqlen,
     stride_dstates_batch, stride_dstates_chunk, stride_dstates_head, stride_dstates_dim,
     stride_ddA_cs_batch, stride_ddA_cs_chunk, stride_ddA_cs_head,
-    stride_dinitstates_batch, stride_dinitstates_head, stride_dinitstates_dim,
     # Meta-parameters
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -145,61 +141,38 @@ def _state_passing_bwd_kernel(
     tl.store(ddA_cs_ptr, 0.0)
 
 
-def _state_passing_fwd(states, dA_chunk_cumsum, initial_states=None, seq_idx=None, chunk_size=None,
-                       out_dtype=None):
+def _state_passing_fwd(states, dA_chunk_cumsum, seq_idx, chunk_size, out_dtype=None):
     batch, nchunks, nheads, dim = states.shape
     assert dA_chunk_cumsum.shape == (batch, nheads, nchunks)
-    if initial_states is not None:
-        assert initial_states.shape == (batch, nheads, dim)
-    if seq_idx is not None:
-        assert chunk_size is not None
-        seqlen = seq_idx.shape[-1]
-        assert seq_idx.shape == (batch, seqlen)
+    seqlen = seq_idx.shape[-1]
+    assert seq_idx.shape == (batch, seqlen)
     out_dtype = states.dtype if out_dtype is None else out_dtype
     out = torch.empty((batch, nchunks, nheads, dim), device=states.device, dtype=out_dtype)
     final_states = torch.empty((batch, nheads, dim), device=states.device, dtype=torch.float32)
     grid = lambda META: (triton.cdiv(dim, META['BLOCK_SIZE']), batch, nheads)
     with torch.cuda.device(states.device.index):
         _state_passing_fwd_kernel[grid](
-            states, out, final_states, dA_chunk_cumsum, initial_states, seq_idx,
-            dim, nchunks, seqlen if seq_idx is not None else 0, chunk_size if seq_idx is not None else 0,
+            states, out, final_states, dA_chunk_cumsum, seq_idx,
+            dim, nchunks, seqlen, chunk_size,
             states.stride(0), states.stride(1), states.stride(2), states.stride(3),
             out.stride(0), out.stride(1), out.stride(2), out.stride(3),
             final_states.stride(0), final_states.stride(1), final_states.stride(2),
             dA_chunk_cumsum.stride(0), dA_chunk_cumsum.stride(2), dA_chunk_cumsum.stride(1),
-            *((initial_states.stride(0), initial_states.stride(1), initial_states.stride(2))
-              if initial_states is not None else (0, 0, 0)),
-            *((seq_idx.stride(0), seq_idx.stride(1)) if seq_idx is not None else (0, 0)),
+            seq_idx.stride(0), seq_idx.stride(1),
         )
-    return out, final_states
+    return out
 
 
-def _state_passing_bwd(
-        states, dA_chunk_cumsum, dout, dfinal_states=None, seq_idx=None, has_initial_states=None,
-        dstates_dtype=None, states_dtype=None, chunk_size=None
-):
+def _state_passing_bwd(states, dA_chunk_cumsum, dout, seq_idx, chunk_size):
     """
     states contains the initial_states at index 0. The final states are not included in states.
     """
     batch, nchunks, nheads, dim = states.shape
     assert dA_chunk_cumsum.shape == (batch, nheads, nchunks)
     assert dout.shape == (batch, nchunks, nheads, dim)
-    if seq_idx is not None:
-        assert chunk_size is not None
-        seqlen = seq_idx.shape[-1]
-        assert seq_idx.shape == (batch, seqlen)
-    dstates = torch.empty_like(dout, dtype=dstates_dtype if dstates_dtype is not None else dout.dtype)
-    if states_dtype is not None and states_dtype != states.dtype:
-        states_converted = torch.empty_like(states, dtype=dstates_dtype if dstates_dtype is not None else dout.dtype)
-        assert states_converted.stride() == states.stride()
-    else:
-        states_converted = None
-    if has_initial_states:
-        dinitstates = torch.empty_like(dstates[:, 0])
-    else:
-        dinitstates = None
-    if dfinal_states is not None:
-        assert dfinal_states.shape == (batch, nheads, dim)
+    seqlen = seq_idx.shape[-1]
+    assert seq_idx.shape == (batch, seqlen)
+    dstates = torch.empty_like(dout)
     BLOCK_SIZE_min = 64
     n_blocks = (dim + BLOCK_SIZE_min - 1) // BLOCK_SIZE_min
     ddA_chunk_cumsum = torch.empty(batch, nheads, nchunks, n_blocks,
@@ -207,23 +180,16 @@ def _state_passing_bwd(
     grid = lambda META: (triton.cdiv(dim, META['BLOCK_SIZE']), batch, nheads)
     with torch.cuda.device(dout.device.index):
         _state_passing_bwd_kernel[grid](
-            dout, states, dA_chunk_cumsum, dfinal_states, seq_idx,
-            dstates, ddA_chunk_cumsum, dinitstates, states_converted,
-            dim, nchunks, seqlen if seq_idx is not None else 0, chunk_size if seq_idx is not None else 0,
+            dout, states, dA_chunk_cumsum, seq_idx, dstates, ddA_chunk_cumsum,
+            dim, nchunks, seqlen, chunk_size,
             dout.stride(0), dout.stride(1), dout.stride(2), dout.stride(3),
             states.stride(0), states.stride(1), states.stride(2), states.stride(3),
             dA_chunk_cumsum.stride(0), dA_chunk_cumsum.stride(2), dA_chunk_cumsum.stride(1),
-            *((dfinal_states.stride(0), dfinal_states.stride(1), dfinal_states.stride(2))
-                if dfinal_states is not None else (0, 0, 0)),
-            *((seq_idx.stride(0), seq_idx.stride(1)) if seq_idx is not None else (0, 0)),
+            seq_idx.stride(0), seq_idx.stride(1),
             dstates.stride(0), dstates.stride(1), dstates.stride(2), dstates.stride(3),
             ddA_chunk_cumsum.stride(0), ddA_chunk_cumsum.stride(2), ddA_chunk_cumsum.stride(1),
-            *((dinitstates.stride(0), dinitstates.stride(1), dinitstates.stride(2))
-              if dinitstates is not None else (0, 0, 0)),
         )
     BLOCK_SIZE_actual = _state_passing_bwd_kernel.best_config.kwargs["BLOCK_SIZE"]
     n_valid_blocks = (dim + BLOCK_SIZE_actual - 1) // BLOCK_SIZE_actual
     ddA_chunk_cumsum = ddA_chunk_cumsum[..., :n_valid_blocks].sum(dim=-1).to(dtype=dA_chunk_cumsum.dtype)
-    if states_dtype is not None and states_dtype == states.dtype:
-        states_converted = states
-    return (dstates, ddA_chunk_cumsum, dinitstates) if states_dtype is None else (dstates, ddA_chunk_cumsum, dinitstates, states_converted)
+    return dstates, ddA_chunk_cumsum

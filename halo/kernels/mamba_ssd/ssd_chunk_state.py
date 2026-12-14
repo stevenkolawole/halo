@@ -451,7 +451,7 @@ def _chunk_cumsum_bwd(ddA, ddt_out, dt, A, dt_bias=None, dt_softplus=False, dt_l
     return ddt, dA, ddt_bias
 
 
-def _chunk_state_fwd(B, x, dt, dA_cumsum, seq_idx=None, states=None, states_in_fp32=True):
+def _chunk_state_fwd(B, x, dt, dA_cumsum, seq_idx):
     batch, seqlen, nheads, headdim = x.shape
     _, _, nchunks, chunk_size = dt.shape
     _, _, ngroups, dstate = B.shape
@@ -459,13 +459,8 @@ def _chunk_state_fwd(B, x, dt, dA_cumsum, seq_idx=None, states=None, states_in_f
     assert B.shape == (batch, seqlen, ngroups, dstate)
     assert dt.shape == (batch, nheads, nchunks, chunk_size)
     assert dA_cumsum.shape == dt.shape
-    if seq_idx is not None:
-        assert seq_idx.shape == (batch, seqlen)
-    if states is not None:
-        assert states.shape == (batch, nchunks, nheads, headdim, dstate)
-    else:
-        states_dtype = torch.float32 if states_in_fp32 else B.dtype
-        states = torch.empty((batch, nchunks, nheads, headdim, dstate), device=x.device, dtype=states_dtype)
+    assert seq_idx.shape == (batch, seqlen)
+    states = torch.empty((batch, nchunks, nheads, headdim, dstate), device=x.device, dtype=torch.float32)
     grid = lambda META: (triton.cdiv(headdim, META['BLOCK_SIZE_M']) * triton.cdiv(dstate, META['BLOCK_SIZE_N']),
                     batch * nchunks, nheads)
     with torch.cuda.device(x.device.index):
@@ -478,45 +473,25 @@ def _chunk_state_fwd(B, x, dt, dA_cumsum, seq_idx=None, states=None, states_in_f
             states.stride(0), states.stride(1), states.stride(2), states.stride(3), states.stride(4),
             dt.stride(0), dt.stride(2), dt.stride(1), dt.stride(3),
             dA_cumsum.stride(0), dA_cumsum.stride(2), dA_cumsum.stride(1), dA_cumsum.stride(3),
-            *((seq_idx.stride(0), seq_idx.stride(1)) if seq_idx is not None else (0, 0)),
+            seq_idx.stride(0), seq_idx.stride(1),
         )
     return states
 
 
-def _chunk_state_bwd_db(x, dt, dA_cumsum, dstates, seq_idx=None, B=None, ngroups=1):
+def _chunk_state_bwd_db(x, dt, dA_cumsum, dstates, seq_idx, B, ngroups):
     batch, seqlen, nheads, headdim = x.shape
     _, _, nchunks, chunk_size = dt.shape
     dstate = dstates.shape[-1]
     assert dt.shape == (batch, nheads, nchunks, chunk_size)
     assert dA_cumsum.shape == dt.shape
     assert dstates.shape == (batch, nchunks, nheads, headdim, dstate)
-    if seq_idx is not None:
-        assert seq_idx.shape == (batch, seqlen)
+    assert seq_idx.shape == (batch, seqlen)
     deterministic = use_deterministic_mode()
-    if B is not None:
-        assert B.shape == (batch, seqlen, ngroups, dstate)
-        B_strides = (B.stride(0), B.stride(1), B.stride(2), B.stride(3))
-        # Use torch.empty since the Triton kernel will call init_to_zero
-        tile_count = math.ceil(dstate / _CHUNK_STATE_BWD_DB_MIN_BLOCK_N)
-        ddA_cumsum, stride_ddA_tile = alloc_tile_workspace(
-            (batch, nheads, nchunks, chunk_size),
-            tile_count,
-            torch.float32,
-            x.device,
-            deterministic,
-            zero_init=True,
-        )
-        ddA_cumsum_strides = (
-            ddA_cumsum.stride(0),
-            ddA_cumsum.stride(2),
-            ddA_cumsum.stride(1),
-            ddA_cumsum.stride(3),
-        )
-    else:
-        B_strides = (0, 0, 0, 0)
-        ddA_cumsum = None
-        ddA_cumsum_strides = (0, 0, 0, 0)
-        stride_ddA_tile = 0
+    assert B.shape == (batch, seqlen, ngroups, dstate)
+    tile_count = math.ceil(dstate / _CHUNK_STATE_BWD_DB_MIN_BLOCK_N)
+    ddA_cumsum, stride_ddA_tile = alloc_tile_workspace(
+        (batch, nheads, nchunks, chunk_size), tile_count, torch.float32, x.device, deterministic, zero_init=True
+    )
     nheads_ngroups_ratio = nheads // ngroups
     sm_count = torch.cuda.get_device_properties(x.device).multi_processor_count
     nheads_per_program = max(min(math.ceil(batch * nchunks * nheads / sm_count), nheads_ngroups_ratio), 1)
@@ -531,20 +506,19 @@ def _chunk_state_bwd_db(x, dt, dA_cumsum, dstates, seq_idx=None, B=None, ngroups
             batch, seqlen, nheads, nheads_per_program, ngroups,
             x.stride(0), x.stride(1), x.stride(2), x.stride(3),
             dstates.stride(0), dstates.stride(1), dstates.stride(2), dstates.stride(3), dstates.stride(4),
-            *B_strides,
+            B.stride(0), B.stride(1), B.stride(2), B.stride(3),
             dt.stride(0), dt.stride(2), dt.stride(1), dt.stride(3),
             dA_cumsum.stride(0), dA_cumsum.stride(2), dA_cumsum.stride(1), dA_cumsum.stride(3),
-            *((seq_idx.stride(0), seq_idx.stride(1)) if seq_idx is not None else (0, 0)),
+            seq_idx.stride(0), seq_idx.stride(1),
             dB.stride(0), dB.stride(1), dB.stride(2), dB.stride(3), dB.stride(4),
-            *ddA_cumsum_strides, stride_ddA_tile,
+            ddA_cumsum.stride(0), ddA_cumsum.stride(2), ddA_cumsum.stride(1), ddA_cumsum.stride(3), stride_ddA_tile,
             DETERMINISTIC_REDUCTION=deterministic,
             BLOCK_SIZE_K=max(triton.next_power_of_2(headdim), 16),
         )
     dB = dB.sum(2)
-    if ddA_cumsum is not None:
-        ddA_cumsum = finalize_tile_workspace(ddA_cumsum, deterministic)
-        # The first element of ddA_cumsum is always zero, since that dA_cumsum does not contribute
-        # to the state of the chunk.
-        # But it's easier to just do the cumsum for all elements, the result will be the same.
-        torch.cumsum(ddA_cumsum, dim=-1, out=ddA_cumsum)
-    return dB if B is None else (dB, ddA_cumsum)
+    ddA_cumsum = finalize_tile_workspace(ddA_cumsum, deterministic)
+    # The first element of ddA_cumsum is always zero, since that dA_cumsum does not contribute
+    # to the state of the chunk.
+    # But it's easier to just do the cumsum for all elements, the result will be the same.
+    torch.cumsum(ddA_cumsum, dim=-1, out=ddA_cumsum)
+    return dB, ddA_cumsum
