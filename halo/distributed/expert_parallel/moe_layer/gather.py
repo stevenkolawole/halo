@@ -12,6 +12,7 @@ from typing import ClassVar
 import torch
 
 from halo.distributed.expert_parallel.config import EPConfig
+from halo.distributed.expert_parallel.moe_layer.expert_seats import ExpertSeats
 from halo.models.introspection.param_roles import persistent_buffers
 from halo.models.moe.expert_layout import ExpertLayout, to_hub_expert_tensors
 from halo.models.moe.expert_lora_spec import expert_lora_delta
@@ -58,6 +59,8 @@ class EPGatherMixin:
     expert_tp_group: object
     expert_lora_scaling: float
     has_expert_lora: bool
+    # Where each expert sits, None where the experts never leave the rank their id gives them.
+    expert_seats: ExpertSeats | None = None
     _expert_lora_attrs: frozenset[str]
     _base_expert_named_params: Callable[[], list]
     expert_named_params: Callable[[], list]
@@ -142,6 +145,11 @@ class EPGatherMixin:
                 f"(expert_tensor_parallel_size={self.expert_tp_size}) — the export would carry "
                 f"the FROZEN base experts. Gather with expert_tensor_parallel_size=1, or "
                 f"implement the fold for the sharded layout."
+            )
+        if self.expert_seats is not None and not self.expert_seats.at_home:
+            raise RuntimeError(
+                f"{type(self).__name__}: the experts are seated by load, so a gather would export them under each "
+                f"other's ids. Send them home first (ExpertPlacement.go_home), as save_model does."
             )
         layout = self.FAMILY.expert_layout
         if dst is not None and not group_holds_rank(self.ep_config.process_group, dst):

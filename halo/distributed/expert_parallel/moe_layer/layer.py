@@ -55,6 +55,9 @@ class EPMoELayerBase(
     # quantized banks; ``roster.frozen_bank_families`` unions the families that do.
     SUPPORTS_FROZEN_BANKS: ClassVar[bool] = False
 
+    # Whether the run may reseat this family's experts by load (``expert_seats``).
+    SUPPORTS_EXPERT_PLACEMENT: ClassVar[bool] = False
+
     # The family's checkpoint name, which becomes the export key in ``replicated_named_params``; resolved per instance
     # from ``FAMILY.shared_expert_attrs`` for a family that declares one.
     _shared_expert_attr: str = "shared_experts"
@@ -329,10 +332,16 @@ class EPMoELayerBase(
 
         flat = self._rank_uniform_dispatch_input(flat, weights)
 
+        if self.expert_seats is not None:
+            experts = self.expert_seats.route(experts)
+
         with self._perf("ep.dispatch"):
             recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = self.dispatcher.dispatch(
                 flat, experts, weights, owner=self
             )
+
+        if self.expert_seats is not None and self.training:
+            self.expert_seats.record(recv_counts)
 
         with self._perf("ep.expert_compute"):
             output = self._compute_experts(
