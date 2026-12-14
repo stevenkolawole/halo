@@ -129,7 +129,13 @@ def test_script_model_uses_resolved_checkpoint_identity_not_resume_flag(tmp_path
         runtime,
         training,
         model_config,
-        SimpleNamespace(reset_sinks=True, train_sinks=False, text_only_model=False, init_from_scratch=False),
+        SimpleNamespace(
+            reset_sinks=True,
+            train_sinks=False,
+            text_only_model=False,
+            fla_gated_norm_fixed_nb=True,
+            init_from_scratch=False,
+        ),
     )
     expected = resume in ("explicit", True)
     assert loader.call_args.kwargs["preserve_checkpoint_precision"] is expected

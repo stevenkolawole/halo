@@ -39,7 +39,7 @@ def _load(entry: str, *, resumed: bool, monkeypatch) -> str:
     )
     assert context.policy_from_checkpoint is resumed
     training_config = SimpleNamespace(use_liger_kernel=False, liger_kernel_config=None, bf16=True)
-    args = SimpleNamespace(reset_sinks=True, train_sinks=False, text_only_model=False)
+    args = SimpleNamespace(reset_sinks=True, train_sinks=False, text_only_model=False, fla_gated_norm_fixed_nb=True)
     model_config = ModelArguments(model_name_or_path=_BASE)
     if entry == "load_model_and_tokenizer":
         model, _ = model_setup.load_model_and_tokenizer(context, training_config, model_config, args)

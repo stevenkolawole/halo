@@ -333,7 +333,7 @@ def test_the_request_reaches_the_distributed_load_unchanged(tmp_path, monkeypatc
         context,
         training,
         ModelArguments(model_name_or_path="org/base"),
-        SimpleNamespace(reset_sinks=True, train_sinks=False, text_only_model=False),
+        SimpleNamespace(reset_sinks=True, train_sinks=False, text_only_model=False, fla_gated_norm_fixed_nb=True),
         mtp_head=request_value,
     )
     assert seen["mtp_head"] is request_value
@@ -360,7 +360,7 @@ def _resume_load(tmp_path, monkeypatch, caplog, *, policy_from_checkpoint: bool)
             ScriptContext(SimpleNamespace(), 0, checkpoint, source, object),
             training,
             ModelArguments(model_name_or_path="org/base"),
-            SimpleNamespace(reset_sinks=True, train_sinks=False, text_only_model=False),
+            SimpleNamespace(reset_sinks=True, train_sinks=False, text_only_model=False, fla_gated_norm_fixed_nb=True),
             mtp_head=MtpHeadRequest(MtpObjective(1.0)),
         )
     return [

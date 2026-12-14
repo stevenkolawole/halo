@@ -61,6 +61,7 @@ _EXPECTED = {
         "profiler_wait": "5",
         "profiler_warmup": "1",
         "project_name": "'default-project'",
+        "fla_gated_norm_fixed_nb": "True",
         "reasoning_effort_field": "None",
         "report_mfu_diagnostics": "False",
         "reset_sinks": "True",
@@ -83,6 +84,7 @@ _EXPECTED = {
         "generation_max_prompt_length": "512",
         "images_field": "None",
         "num_eval_examples": "50",
+        "pad_pairs": "False",
         "use_chunked_dpo_logprobs": "False",
     },
     "EmbeddingScriptArguments": {},
@@ -98,6 +100,7 @@ _EXPECTED = {
         "min_pixels": "None",
         "completion_field": "'completion'",
         "images_field": "None",
+        "kept_layers_per_step": "None",
         "label_field": "'label'",
     },
     "OfflineGRPOScriptArguments": {
