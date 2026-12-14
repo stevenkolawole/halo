@@ -69,7 +69,7 @@ _MEMBER_ORDERS = {
     "distributed": (
         ("group_layout", "mesh", "nvlink", "grad_reduce", "lora_fold", "transfer_savings"),
         ("fsdp", "tensor_parallel", "expert_parallel"),
-        ("rank_uniform_env", "context_parallel"),
+        ("rank_uniform_env", "context_parallel", "kept_gathers"),
         ("parallelism_rules",),
         ("parallelism_config",),
         ("pipeline_parallel",),

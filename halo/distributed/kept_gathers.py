@@ -1,16 +1,12 @@
 """FSDP2 groups that keep their gathered weights at fixed addresses from step to step, so a CUDA graph captured over
-them stays valid: no reshard after backward, and after each optimizer step the new shards are all-gathered into the
-same storage in place of FSDP2's free and re-gather. Opt-in through ``HALO_KTO_FSDP_GRAPH_BUFFERS``; nothing here runs
-otherwise. A replay skips FSDP2's per-module hooks, so the gradients a replay writes are reduced by the root's
-post-backward callback, which runs ``post_backward`` for every group whose hooks did not fire.
-
-Checked on a 2-rank gloo run of torch 2.11 (runs/dense_models/kto_fsdp_probe): losses and every sharded gradient bitwise
-equal to plain FSDP2 over 3 steps, with the layers' hooks bypassed and the gradients written into attached buffers."""
+them stays valid: no reshard after backward, and each optimizer step's new shards all-gathered into the same storage.
+Opt-in through ``HALO_KTO_FSDP_GRAPH_BUFFERS``. A replay skips FSDP2's per-module hooks, so the root's post-backward
+callback reduces the gradients it writes."""
 
 from __future__ import annotations
 
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 import torch
 import torch.distributed as dist
@@ -47,7 +43,9 @@ def regather_in_place(groups: list[FSDPParamGroup]) -> None:
         if not group.is_unsharded:
             continue
         process_group = group._all_gather_process_group
-        with dist._coalescing_manager(group=process_group, device=group.device):
+        # One coalesced launch where the backend has one (NCCL); gloo gathers each parameter by itself.
+        coalesced = dist.get_backend(process_group) != dist.Backend.GLOO
+        with dist._coalescing_manager(group=process_group, device=group.device) if coalesced else nullcontext():
             for fsdp_param in group.fsdp_params:
                 shard = fsdp_param._sharded_param_data
                 dtype = fsdp_param.param_dtype or shard.dtype

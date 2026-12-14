@@ -108,7 +108,10 @@ def _resolved(model_type, checkpointing=True, packs=True, saves=None, keeps=None
         gradient_checkpointing=checkpointing, checkpoint_saves_matmuls=saves, kept_layers_per_step=keeps
     )
     fake = SimpleNamespace(
-        args=args, _packs_rows=packs, model=SimpleNamespace(config=SimpleNamespace(model_type=model_type))
+        args=args,
+        _packs_rows=packs,
+        model=SimpleNamespace(config=SimpleNamespace(model_type=model_type)),
+        accelerator=SimpleNamespace(unwrap_model=lambda model: model),
     )
     return OfflineGRPOTrainer._resolve_kept_activations(fake)
 
