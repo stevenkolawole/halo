@@ -186,7 +186,8 @@ class GradientSyncMixin:
     def _send_experts_home(self) -> None:
         """COLLECTIVE. Before anything reads or replaces the expert weights or their optimizer state by expert id."""
         # The end of training, saves and loads: expert updates deferred to the next forward (ep_defer_expert_updates).
-        getattr(getattr(self.optimizer, "optimizer", self.optimizer), "flush_deferred_updates", lambda: None)()
+        optimizer = getattr(self, "optimizer", None)  # None before create_optimizer, as on an export-only save
+        getattr(getattr(optimizer, "optimizer", optimizer), "flush_deferred_updates", lambda: None)()
         if self._expert_placement is not None:
             self._expert_placement.go_home()
 
