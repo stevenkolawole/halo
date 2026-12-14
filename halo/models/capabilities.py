@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 
+from halo.kernels.logprobs import LogprobKernel
 from halo.models.attention.tree import PREFIX_FAMILIES, TREE_FAMILIES
 from halo.models.introspection.config_access import text_config
 from halo.models.moe.config_fields import has_routed_experts
@@ -30,16 +31,25 @@ class ModelCapabilities:
 
     ``kept_layers_with_experts``: a routed-expert family measured faster with kept layers than with full
     checkpointing (a dense family takes kept layers without a row). ``saved_matmuls_below_gib``: on packed rows under
-    checkpointing, keep the matrix products' outputs in place of kept layers on a card with less memory than this."""
+    checkpointing, keep the matrix products' outputs in place of kept layers on a card with less memory than this.
+    ``answer_logprob_kernel``: the fused kernel the preference trainers read answer log-probs with, the one measured on
+    the family's row."""
 
     model_types: tuple[str, ...]
     kept_layers_with_experts: bool = False
     saved_matmuls_below_gib: float | None = None
+    answer_logprob_kernel: LogprobKernel = LogprobKernel.CHUNKED
 
 
 MODEL_CAPABILITIES = (
-    ModelCapabilities(model_types=("gemma4", "gemma4_text"), kept_layers_with_experts=True),
+    ModelCapabilities(
+        model_types=("gemma4", "gemma4_text"),
+        kept_layers_with_experts=True,
+        answer_logprob_kernel=LogprobKernel.QUACK,
+    ),
+    ModelCapabilities(model_types=("gpt_oss",), answer_logprob_kernel=LogprobKernel.TRITON),
     ModelCapabilities(model_types=("muse_glimmer", "muse_glimmer_text"), saved_matmuls_below_gib=160.0),
+    ModelCapabilities(model_types=("qwen3_5", "qwen3_5_text"), answer_logprob_kernel=LogprobKernel.QUACK),
 )
 NO_CAPABILITIES = ModelCapabilities(model_types=())
 
@@ -84,6 +94,10 @@ def has_stateful_mixers(config) -> bool:
 def supports_kept_layers(config) -> bool:
     """Dense families take kept layers; a routed-expert family only where its row declares them measured."""
     return not has_routed_experts(config) or get_model_capabilities(config).kept_layers_with_experts
+
+
+def get_answer_logprob_kernel(config) -> LogprobKernel:
+    return get_model_capabilities(config).answer_logprob_kernel
 
 
 def uses_saved_matmuls(config, device_memory_gib: float) -> bool:

@@ -42,13 +42,18 @@ from halo.data.pipeline.preferences import VLM_SMPO_FEATURES, tokenize_preferenc
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds
 from halo.distributed.parallelism_config import ParallelismConfig
-from halo.kernels.logprobs import LABEL_IGNORE_INDEX, next_token_logprobs, selective_logprobs
+from halo.kernels.logprobs import (
+    LABEL_IGNORE_INDEX,
+    next_token_logprobs,
+    selective_logprobs,
+    warm_selective_logprobs,
+)
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.layout import has_gated_delta_net_layers
 from halo.models.attention.selection import effective_attn_implementation
-from halo.models.capabilities import supports_kept_layers
+from halo.models.capabilities import get_answer_logprob_kernel, supports_kept_layers
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.kept_layers import CUDA_MEMORY, DeviceMemory, KeptLayers
 from halo.models.moe.balancing import expert_load_token_weights
@@ -241,6 +246,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         chose_flattening = args.padding_free is None and self._flattens_rows
         self._shares_prompts = chose_flattening and resolve_prompt_sharing("SMPO", model, args)
         self._keeps_answer_logits = chose_flattening and takes_logits_to_keep(model)
+        self._answer_logprob_kernel = get_answer_logprob_kernel(base_transformers_model(model).config)
         # Verified for full weights, with every expert on each rank or all ranks in one expert group. With one pair per
         # rank there is nothing to even out.
         self._moves_pairs = (
@@ -288,6 +294,12 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         # args.gradient_checkpointing, so kept layers read the value the run was configured with.
         self._checkpoints_layers = bool(self.args.gradient_checkpointing)
         self._configure_distributed_modes()
+        if self._keeps_answer_logits:
+            warm_selective_logprobs(
+                self._answer_logprob_kernel,
+                next(self.model.parameters()).device,
+                base_transformers_model(self.model).config.vocab_size,
+            )
         self._keeps_layers = self._resolve_kept_layers(model, args)
         self._policy_graph_mode = self._resolve_policy_graphs(args)
         if self._policy_graph_mode != "off":
@@ -434,7 +446,9 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         chunk_start = (
             cp_chunk_bounds(labels.size(1), cp_config.cp_rank, cp_config.cp_size)[0] if cp_config is not None else 0
         )
-        per_token_logps, loss_mask = next_token_logprobs(logits, labels, chunk_start)
+        per_token_logps, loss_mask = next_token_logprobs(
+            logits, labels, chunk_start, kernel=self._answer_logprob_kernel
+        )
         per_token_logps = per_token_logps.masked_fill(~loss_mask, 0)
         # Pre-clip NLL for the SFT term: it anchors on the true likelihood, not the clipped one.
         per_token_nll = -per_token_logps
@@ -631,7 +645,9 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
                 forwards.unreplayed_context = nullcontext
 
         flat_mask = targets != LABEL_IGNORE_INDEX
-        flat_logps = selective_logprobs(flat_logits, targets.masked_fill(~flat_mask, 0).unsqueeze(0))[0]
+        flat_logps = selective_logprobs(
+            flat_logits, targets.masked_fill(~flat_mask, 0).unsqueeze(0), kernel=self._answer_logprob_kernel
+        )[0]
         flat_logps = flat_logps.masked_fill(~flat_mask, 0)
         if moved is not None:
             flat_logits, flat_logps, flat_mask, sequence = moved.return_home(
