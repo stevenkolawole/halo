@@ -340,7 +340,11 @@ class EPMoELayerBase(
                 flat, experts, weights, owner=self
             )
 
-        if self.expert_seats is not None and self.training and recv_counts is not None:
+        if self.expert_seats is not None and self.training:
+            if recv_counts is None:
+                raise RuntimeError(
+                    "expert placement records the dispatch's receive counts, and this dispatch gave none"
+                )
             self.expert_seats.record(recv_counts)
 
         with self._perf("ep.expert_compute"):
