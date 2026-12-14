@@ -21,6 +21,7 @@ from halo.distributed.parallelism_rules import (
     reject_invalid_composition,
     reject_unsupported_axes,
 )
+from halo.distributed.transfer_savings import TransferSavings
 from halo.kernels.lowp.spec import LowpPrecision, LowpSpec
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec
 from halo.runtime.consensus import refusal_text, reject_across_ranks, reject_divergent_settings
@@ -77,6 +78,10 @@ class ParallelismConfig:
     fsdp_defer_grad_sync: bool = False
     # At ep_group_size == 1, FSDP-shard the replicated experts so their reduce-scatter is the grad sync.
     fsdp_shard_ep1_experts: bool = True
+    # What the FSDP2 wrap saves on the wire (TransferSavings). Rows: None applies them where they hold, True raises
+    # where they do not, False turns them off.
+    fsdp_embedding_rows: bool | None = None
+    fsdp_early_output_layer: bool = True
     use_hsdp: bool = False  # shard within an NVLink domain, replicate across domains
     expert_lora: Optional[ExpertLoraSpec] = None
     merge_expert_lora_on_save: bool = False
@@ -272,6 +277,13 @@ class ParallelismConfig:
                 "lowp_* tuning options are set but lowp_precision='bf16' (low precision is OFF) — "
                 f"keep_blocks/apply_* have no effect until lowp_precision is one of {enabled}."
             )
+
+    @property
+    def transfer_savings(self) -> TransferSavings:
+        return TransferSavings(
+            embedding_rows=self.fsdp_embedding_rows,
+            early_output_layer=self.fsdp_early_output_layer,
+        )
 
     @property
     def experts_fsdp_managed(self) -> bool:

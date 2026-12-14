@@ -288,6 +288,23 @@ class ParallelismArguments(ValidatedConfig):
             "See agent-docs/parallelism/data-parallelism.md#ep1-expert-sharding."
         },
     )
+    fsdp_embedding_rows: bool | None = field(
+        default=ParallelismConfig.fsdp_embedding_rows,
+        metadata={
+            "help": "Keep each data-parallel rank's shard of the input embedding outside FSDP2's shard groups and move "
+            "only the rows a step embeds. Unset applies it where the embedding is a plain, untied nn.Embedding on a "
+            "one-dimensional mesh with a vocabulary that divides over the ranks; true raises where it does not hold; "
+            "false turns it off. See agent-docs/parallelism/data-parallelism.md#shard-groups."
+        },
+    )
+    fsdp_early_output_layer: bool = field(
+        default=ParallelismConfig.fsdp_early_output_layer,
+        metadata={
+            "help": "Shard an untied nn.Linear output layer apart from the root, gathered when the forward begins and "
+            "reduced when the backward leaves it; left in the root group where the model's output layer is tied or "
+            "adapted. False turns it off. See agent-docs/parallelism/data-parallelism.md#shard-groups."
+        },
+    )
     use_hsdp: bool = field(
         default=ParallelismConfig.use_hsdp,
         metadata={

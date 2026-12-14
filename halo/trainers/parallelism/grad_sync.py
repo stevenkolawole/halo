@@ -9,6 +9,7 @@ import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.tensor import DTensor
 
+from halo.distributed.expert_parallel.moe_layer.expert_seats import ExpertPlacement, find_placement_refusal
 from halo.distributed.fsdp import (
     complete_fsdp2_post_backward,
     fsdp2_modules,
@@ -18,6 +19,7 @@ from halo.distributed.fsdp import (
 from halo.distributed.grad_reduce import agree_grad_presence, reduce_grads_bucketed
 from halo.distributed.mesh import MeshDim, mesh_dim_names, tp_group
 from halo.distributed.tensor_parallel.plain_params import hand_sliced_suffixes, per_head_norm_param_names
+from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.parallelism.ep_layers import require_ep_config
 from halo.trainers.parallelism.grad_clipping import is_clipping_enabled
@@ -61,6 +63,9 @@ def claim_optimizer_step(trainer, marker_attr: str) -> bool:
 class GradientSyncMixin:
     # Set by the mode ladder over a quantized base: FSDP2 cannot shard it, so the trainer's own sweep is the sync.
     _qlora_grad_sync: bool = False
+    # Whether this trainer's runs may seat experts by load; its only reads of expert weights are the saves.
+    _supports_expert_placement: bool = False
+    _expert_placement: ExpertPlacement | None = None
 
     def _install_grad_accum_window(self) -> None:
         """Cache the FSDP2 modules :meth:`_set_window_end` toggles: empty unless ``fsdp_reshard_after_backward=False``
@@ -137,6 +142,15 @@ class GradientSyncMixin:
             lambda: self._ep_config is not None and self._ep_config.runs_post_backward_sweep,
             sweep_deferred_experts,
         )
+        # One EP group: the sweep takes the routers' averages off the layers' hooks and makes them one collective.
+        if (
+            self._ep_config is not None
+            and self._ep_config.runs_post_backward_sweep
+            and not (self._ep_config.sweep_reduces_across_replicas)
+        ):
+            self._router_params = getattr(self, "_router_params", []) + [
+                param for layer in self._ep_layers() for param in layer.take_dp_averaged_params()
+            ]
         # The QLoRA sweep's per-step marker makes the clip's second call a no-op.
         register_grad_sync_step_hook(
             self,
@@ -144,6 +158,35 @@ class GradientSyncMixin:
             lambda: getattr(self, "_qlora_grad_sync", False),
             self._sync_qlora_grads,
         )
+
+    def _install_expert_placement(self) -> None:
+        """Seat the experts by load from the first optimizer step on, where that is verified. Called with the optimizer,
+        whose state moves with the weights. Idempotent."""
+        config = self.parallelism_config
+        if self._expert_placement is not None or not self._supports_expert_placement or not config.has_ep_group:
+            return
+        refusal = find_placement_refusal(self._ep_layers())
+        if refusal is None and (config.is_tp_mode or config.is_cp_mode or config.is_pp_mode):
+            refusal = "not verified with tensor, context or pipeline parallelism"
+        # Muon, for one, orthogonalizes the expert biases of a rank as one matrix, so who sits together matters.
+        if refusal is None and type(self.optimizer) not in (AdamWBF16, torch.optim.AdamW):
+            refusal = f"{type(self.optimizer).__name__} may not update each expert by itself"
+        if is_global_main_process():
+            logger.info(f"Expert placement by load: {'on' if refusal is None else f'off, {refusal}'}")
+        if refusal is not None:
+            return
+        placement = self._expert_placement = ExpertPlacement(self._ep_layers(), self.optimizer)
+
+        def unless_materializing(action: Callable[[], None]) -> Callable:
+            return lambda *_: None if getattr(self, "_materializing_optimizer_state", False) else action()
+
+        self.optimizer.register_step_pre_hook(unless_materializing(placement.before_step))
+        self.optimizer.register_step_post_hook(unless_materializing(placement.after_step))
+
+    def _send_experts_home(self) -> None:
+        """COLLECTIVE. Before anything reads or replaces the expert weights or their optimizer state by expert id."""
+        if self._expert_placement is not None:
+            self._expert_placement.go_home()
 
     def _sync_qlora_grads(self) -> None:
         """DP-average every trainable grad once per optimizer step, over the membership :func:`agree_grad_presence`
@@ -169,19 +212,54 @@ class GradientSyncMixin:
                 f"_run_deferred_grad_sweep ran twice at global_step={self.state.global_step}: the expert "
                 f"SUM/world_size leg is not idempotent — a second pass halves every expert gradient."
             )
-        expert_params, world_params, replica_params = self._classify_deferred_params(ep_cfg)
+        self._deferred_grad_divide = (set(), 1)
+        # Which parameters train and how each is sharded is fixed once the model is wrapped. The key holds the identity
+        # and requires_grad of every parameter the optimizer steps, so a replaced parameter (a reshard, a load with
+        # assign, which also rebuilds the optimizer) or a change of what trains classifies again. It reads the
+        # optimizer's flat lists, not the model: a walk of the model's modules costs as much as the classification.
+        optimizer = getattr(self, "optimizer", None)
+        params = (
+            [p for group in optimizer.param_groups for p in group["params"]]
+            if optimizer is not None
+            else list(self._top_level_model().parameters())
+        )
+        key = (id(self._top_level_model()), tuple((id(p), p.requires_grad) for p in params))
+        cached = getattr(self, "_deferred_classes_cache", None)
+        if cached is None or cached[0] != key:
+            cached = (key, self._classify_deferred_params(ep_cfg))
+            self._deferred_classes_cache = cached
+        expert_params, world_params, replica_params = cached[1]
         replica_group = ep_cfg.expert_replica_group  # None ⇔ one EP group per rank block (R==1)
         # ETP partners slice one expert and share a batch, so the DP divisor drops the ETP factor.
         expert_divisor = ep_cfg.stage_world_size // ep_cfg.expert_tp_size
         fp32 = ep_cfg.fp32_grad_reduce
 
         if not ep_cfg.sweep_reduces_across_replicas:
-            # One EP group, its router averaged by the in-backward hook: the combine already summed every rank's
+            # One EP group, whose routers the trainer averages together below: the combine already summed every rank's
             # tokens, so the experts take only the divide, with no collective. Per-tensor div_, whose CUDA kernel
             # multiplies by the reciprocal unlike _foreach_div_'s true divide, is the rounding single-group expert
-            # grads train with.
-            for grad in (param.grad for param in expert_params if param.grad is not None):
-                grad.div_(expert_divisor)
+            # grads train with. By a power of two the reciprocal is exact, so both round alike and one launch takes
+            # many grads.
+            divided = [param for param in expert_params if param.grad is not None]
+            expert_grads = [param.grad for param in divided]
+            optimizer = self._grad_divide_deferring_optimizer(divided, expert_divisor)
+            if optimizer is not None:
+                # The step divides them as it reads them, and the clip's norm scales their bucket to match.
+                optimizer.defer_grad_divide(divided, expert_divisor)
+                self._deferred_grad_divide = ({id(param) for param in divided}, expert_divisor)
+            elif expert_grads and expert_divisor.bit_count() == 1:
+                torch._foreach_div_(expert_grads, expert_divisor)
+            else:
+                for grad in expert_grads:
+                    grad.div_(expert_divisor)
+            if routers := getattr(self, "_router_params", []):
+                reduce_grads_bucketed(
+                    [param.grad for param in agree_grad_presence(routers, ep_cfg.dp_scope_group)],
+                    op=dist.ReduceOp.SUM,
+                    divisor=ep_cfg.stage_world_size,
+                    group=ep_cfg.dp_scope_group,
+                    fp32=fp32,
+                )
             return
 
         if replica_group is not None:
@@ -208,6 +286,15 @@ class GradientSyncMixin:
             )
         replica_grads = [p.grad._local_tensor for p in agree_grad_presence(replica_params, replica_group)]
         reduce_grads_bucketed(replica_grads, op=dist.ReduceOp.AVG, group=replica_group, fp32=fp32)
+
+    def _grad_divide_deferring_optimizer(self, params: list[nn.Parameter], divisor: int):
+        """The optimizer that will step ``params`` if it takes a deferred divide (AdamWBF16) and ``divisor`` is a power
+        of two, else ``None``. A gradient divided in its step saves a read and a write of every expert gradient."""
+        optimizer = getattr(self, "optimizer", None)
+        optimizer = getattr(optimizer, "optimizer", optimizer)  # accelerate's AcceleratedOptimizer wrapper
+        if not params or divisor.bit_count() != 1 or not hasattr(optimizer, "defer_grad_divide"):
+            return None
+        return optimizer if optimizer.steps_params(params) else None
 
     def _classify_deferred_params(self, ep_cfg) -> tuple[list[nn.Parameter], list[nn.Parameter], list[nn.Parameter]]:
         """``(expert, world, replica)``: expert FFN shards (SUM over replicas, then the DP divide), router / replicated
