@@ -29,6 +29,7 @@ from halo.data.collators.collator_rules import (
 )
 from halo.distributed.tensor_parallel.hf_plan import is_input_embedding_tp_sharded
 from halo.entrypoints.script import ScriptContext
+from halo.kernels.fla_launch import configure_fla_launch
 from halo.model_loading.dtype import resolve_quantization_config, resolve_training_dtype
 from halo.model_loading.liger.dispatch import finalize_liger_after_direct_load
 from halo.model_loading.parallel.frozen_models import load_reference_model_for_preference
@@ -321,6 +322,7 @@ def load_model_and_tokenizer(
     unless a kernel limit moves it. Liger flags are captured before the load and replayed on the built model. A Path-B
     resume reads weights from the checkpoint at its own precision and keeps the run's base as ``_name_or_path``, the
     ``base_model`` TRL's model card names; where the weights were read stays on ``LOADED_WEIGHTS_FROM_ATTR``."""
+    configure_fla_launch(gated_norm_fixed_nb=args.fla_gated_norm_fixed_nb)
     overrides = {**(getattr(training_config, "model_init_kwargs", None) or {}), **(model_config_overrides or {})}
     # Non-TRL configs (TeacherDistillationConfig, the plain HF classification/embedding ones) carry none.
     if hasattr(training_config, "model_init_kwargs"):

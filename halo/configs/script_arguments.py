@@ -99,6 +99,16 @@ class ModelLoadArguments:
             "See agent-docs/models/gpt-oss.md#attention-sinks."
         },
     )
+    fla_gated_norm_fixed_nb: bool = field(
+        default=True,
+        metadata={
+            "help": "Launch FLA's gated output norm (Qwen3.5's GatedDeltaNet output) with a constant NB and drop NB from "
+            "its autotune key, so one compiled kernel and one tuned config per width and dtype serve every row count; "
+            "the warm-up tunes it at load. A pick can change the reduction order, not the value beyond fp32 rounding. "
+            "Raises at load where the locked FLA's kernels no longer look like that. "
+            "See agent-docs/reference/configuration-reference.md#model-checkpoint-and-from-scratch-flags."
+        },
+    )
 
 
 @dataclass
