@@ -11,7 +11,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 import torch
-from torch.utils.checkpoint import CheckpointPolicy
 from transformers.modeling_layers import GradientCheckpointingLayer
 
 from halo.models.gradient_checkpointing_plan import plan_layers
@@ -20,20 +19,6 @@ from halo.models.gradient_checkpointing_plan import plan_layers
 RESERVED_SHARE = 0.10
 # Added to every forecast of measured bytes. On an H200 a KTO step at batch 8 came 0.08 GiB above a forecast of 75 GiB.
 MARGIN_SHARE = 0.02
-# Kept by every checkpointed layer under saved matmuls, with torch's own attention kernels: everything between them
-# (norms, activations, rotary, gates) is recomputed in the backward.
-SAVED_MATMUL_OPS = frozenset(
-    {torch.ops.aten.mm.default, torch.ops.aten.addmm.default, torch.ops.aten.bmm.default}
-    | {
-        getattr(torch.ops.aten, name).default
-        for name in (
-            "_scaled_dot_product_flash_attention",
-            "_scaled_dot_product_efficient_attention",
-            "_flash_attention_forward",
-        )
-        if hasattr(torch.ops.aten, name)
-    }
-)
 # Measurements kept per kind. Each one bounds every step, so the forecast takes the smallest of their bounds.
 KEPT_MEASUREMENTS = 16
 
@@ -211,7 +196,3 @@ class KeptLayers:
             if self._rest is None:
                 self._rest = []
             _remember(self._rest, _Measured(sizes, rest))
-
-
-def _matmul_policy(ctx, op, *args, **kwargs) -> CheckpointPolicy:
-    return CheckpointPolicy.MUST_SAVE if op in SAVED_MATMUL_OPS else CheckpointPolicy.PREFER_RECOMPUTE

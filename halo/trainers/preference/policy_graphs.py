@@ -181,14 +181,6 @@ class CapturedTrainingForwards:
                 return self._eager(key, args, kwargs)
         return self._replay(pair, kwargs)
 
-    def drop_graphs(self) -> None:
-        """Forget every graph, trained and no-grad: the weights they read moved (a save or an evaluation resharded
-        them). Both kinds are captured again in the steps that need them."""
-        logger.info("The policy's gathered weights moved; its %d graphs are captured again.", self.graph_count)
-        self._pairs.clear()
-        self.no_grad.clear()
-        self.no_grad.capturing = True
-
     def clear_pending(self) -> None:
         """Forget replayed forwards whose backward never ran (the warm-up's, which only capture)."""
         for pair in self._pairs.values():
