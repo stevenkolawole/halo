@@ -175,6 +175,7 @@ class FlatRow(NamedTuple):
     sequence: torch.Tensor
     column: torch.Tensor | None = None
     prompt_weights: torch.Tensor | None = None
+    pad: int = 0  # tokens of the pad document at the row's end (a token bucket); routed to no expert
 
 
 def flatten_pairs(
@@ -187,26 +188,41 @@ def flatten_pairs(
     scored_only: bool,
     config=None,
     layout: RowLayout | None = None,
+    pad_to: int | tuple[int, ...] | None = None,
 ) -> FlatRow:
     """The ``[chosen ⧺ rejected]`` rows as one row: each becomes one document whose ``position_ids`` restart at 0, with
     the family's segment markers for mixers that read them. ``lengths``, each pair's prompt, chosen row and rejected row,
     share the prompts of rows flushed left (tree attention, read off the model ``config``): a rejected document starts at
     its last prompt token and reads the rest in the chosen one. ``scored_only`` asks the model for logits at the
     positions that predict a label. Without ``lengths``, ``layout`` (:func:`mask_layout` of these masks and labels, on
-    ``input_ids``' device) replaces the one read off them."""
+    ``input_ids``' device) replaces the one read off them. ``pad_to`` appends one document that fills the row to the
+    smallest of these token counts that holds it: the row's own tokens again, positions from 0, no logits, and (through
+    ``FlatRow.pad`` and :func:`unrouted_tokens`) no expert, so every step forwards one shape."""
     width = input_ids.size(1)
+    if pad_to is not None and not scored_only:
+        raise ValueError("flatten_pairs: pad_to needs scored_only, so the pad document has no logits")
     if lengths is None:
         layout = layout or mask_layout(attention_mask, labels != LABEL_IGNORE_INDEX, markers)
         tokens, position_ids, forward_kwargs, plan = layout.tokens, layout.position_ids, dict(layout.markers), None
+        pad = _pad_length(tokens.numel(), pad_to)
+        if pad:
+            forward_kwargs = segment_marker_kwargs(_with_pad_positions(position_ids, pad), markers)
     else:
         if layout is not None or config is None:
             raise ValueError(
                 "shared prompts take their layout from the tree plan of the model config, not a mask layout"
             )
         options = resolve_tree_plan_options(config, prefix=True)
+        forwarded = sum(chosen + rejected - max(prompt - 1, 0) for prompt, chosen, rejected in lengths)
+        pad = _pad_length(forwarded, pad_to)
         tokens, plan = send_to_device(
             share_pair_prompts(
-                lengths, width, sliding_window=options["sliding_window"], conv_kernel=options["conv_kernel"]
+                lengths,
+                width,
+                sliding_window=options["sliding_window"],
+                conv_kernel=options["conv_kernel"],
+                pad=pad,
+                fixed=_fixed_plan(input_ids, forwarded + pad, pad_to),
             ),
             input_ids.device,
         )
@@ -217,10 +233,34 @@ def flatten_pairs(
     # A document's first token is not predicted from inside its document.
     flat_labels = labels.flatten()[tokens].masked_fill(position_ids[0] == 0, LABEL_IGNORE_INDEX)
     targets = next_token_targets(flat_labels.unsqueeze(0))[0]
-    forward_kwargs |= {"input_ids": input_ids.flatten()[tokens].unsqueeze(0), "position_ids": position_ids}
+    row_ids = input_ids.flatten()[tokens]
+    if pad:
+        row_ids = torch.cat([row_ids, row_ids.repeat(-(-pad // row_ids.numel()))[:pad]])
+    forward_kwargs |= {"input_ids": row_ids.unsqueeze(0), "position_ids": _with_pad_positions(position_ids, pad)}
     if scored_only:
         # The output layer is a vocabulary wide per position, and only an answer token's prediction is read.
         scoring = layout.scoring if layout is not None else (targets != LABEL_IGNORE_INDEX).nonzero().squeeze(1)
         targets, tokens = targets[scoring], tokens[scoring]
         forward_kwargs["logits_to_keep"] = scoring
-    return FlatRow(forward_kwargs, targets, tokens // width, tokens % width, plan and plan["leaf_count"])
+    return FlatRow(forward_kwargs, targets, tokens // width, tokens % width, plan and plan["leaf_count"], pad)
+
+
+def _fixed_plan(input_ids: torch.Tensor, bucket: int, pad_to: int | tuple[int, ...] | None) -> tuple[int, int] | None:
+    """A bucketed row's plan shapes, the same for every row of the bucket: a sequence per input row and one for the pad,
+    and twice the bucket in keys. A row gathers its own tokens plus its rejected rows' shared prompts, which are tokens
+    of its chosen rows, so it never gathers more."""
+    return None if pad_to is None else (input_ids.size(0) + 1, 2 * bucket)
+
+
+def _pad_length(tokens: int, pad_to: int | tuple[int, ...] | None) -> int:
+    """Pad up to the smallest bucket that holds the row; a row longer than every bucket stays unpadded (it runs eager)."""
+    if pad_to is None:
+        return 0
+    fits = [bucket for bucket in ((pad_to,) if isinstance(pad_to, int) else pad_to) if bucket >= tokens]
+    return min(fits) - tokens if fits else 0
+
+
+def _with_pad_positions(position_ids: torch.Tensor, pad: int) -> torch.Tensor:
+    if not pad:
+        return position_ids
+    return torch.cat([position_ids, torch.arange(pad, device=position_ids.device).unsqueeze(0)], dim=1)

@@ -39,7 +39,11 @@ from halo.models.introspection.module_tree import (
     decoder_layers,
     input_embedding_backbone,
 )
-from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR, fp32_pinned_names
+from halo.models.introspection.param_roles import (
+    FP32_INTERLAYER_RESIDUAL_ATTR,
+    LEFT_OUT_OF_FSDP_ATTR,
+    fp32_pinned_names,
+)
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.mtp.head import find_mtp_head
 from halo.runtime.collectives import nccl_safe_broadcast
@@ -374,12 +378,16 @@ def apply_fsdp2_per_layer(
     row_fetched = IdentityParamSet(() if embedding_rows is None else (embedding_rows,))
 
     def _left_out(modules: tuple[nn.Module, ...], reserved: "IdentityParamSet") -> "IdentityParamSet":
-        return IdentityParamSet(
+        params = [
             p
             for module in modules
             for p in module.parameters()
             if p in ignored_params or p in reserved or p in row_fetched
-        )
+        ]
+        for p in params:
+            if p in ignored_params:
+                setattr(p, LEFT_OUT_OF_FSDP_ATTR, True)
+        return IdentityParamSet(params)
 
     def _shard(*modules: nn.Module, reserved: "IdentityParamSet") -> None:
         scoped = _left_out(modules, reserved)

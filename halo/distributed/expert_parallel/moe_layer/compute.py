@@ -23,6 +23,11 @@ from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
+# With the receive counts on the device, the expert compute keeps this many times a balanced rank's slots (received rows x
+# top_k / ep_size) after the sort and drops the rest, which are DeepEP's -1 slots; more valid slots than that trips a
+# device assert. 0 keeps every slot.
+DEVICE_COUNT_SLOT_FACTOR = 2.0
+
 # Tokens the expert-kernel warmup runs. The kernels do not specialize on their row count
 # (``do_not_specialize``), so one count compiles the binary every dispatch size runs.
 _WARMUP_TOKENS = 16
@@ -285,10 +290,45 @@ class EPExpertComputeMixin:
         """``(sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map)`` over the valid local
         assignments; DeepEP's -1 padding is dropped (it would misalign the groups). At ``ep_size > 1`` the host-side
         counts size the sort, so it reads nothing back from the device."""
-        counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
-        sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
-            experts, weights, self.experts_per_rank, counts
-        )
+        if isinstance(recv_counts, torch.Tensor):
+            # Counts on the device (no host read): DeepEP's -1 slots become a trailing group of their own with
+            # weight 0, sorted after every expert and left out of the products' offsets.
+            E = self.experts_per_rank
+            pad = (experts < 0) | (experts >= E)
+            experts = torch.where(pad, torch.full_like(experts, E), experts)
+            weights = torch.where(pad, torch.zeros_like(weights), weights)
+            sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
+                experts, weights, E + 1, None
+            )
+            offs = offs[:E]
+            # The valid slots sort first, so a fixed prefix holds them all; inv_map's entries past it are skipped as
+            # padding. Shapes stay a function of the receive's size, with no host read.
+            slots = experts.numel()
+            if DEVICE_COUNT_SLOT_FACTOR > 0:
+                bound = min(slots, -(-int(DEVICE_COUNT_SLOT_FACTOR * slots / self.ep_size) // 128) * 128)
+                torch._assert_async(
+                    offs[-1] <= bound,
+                    "More valid expert slots than DEVICE_COUNT_SLOT_FACTOR keeps; raise it.",
+                )
+                sorted_token_idx, sorted_weights, sorted_expert_ids = (
+                    sorted_token_idx[:bound],
+                    sorted_weights[:bound],
+                    sorted_expert_ids[:bound],
+                )
+            # Rows past offs[-1] (the padding group, outside every product's offsets) hold undefined values in the
+            # products' output and input gradient. inv_map sends their slots to the sentinel past the kept rows, which
+            # the unpermute and the gather backward skip, so no row of them is read and no mask pass is needed.
+            kept = sorted_token_idx.shape[0]
+            inv_map = inv_map.masked_fill(inv_map >= offs[-1], kept)
+            # Padding slots may point at receive rows DeepEP never wrote (no CPU sync: a worst-case buffer), whose bits can
+            # be NaN; a weight-0 product of NaN is still NaN in the products' weight gradients, so they read token 0.
+            past = torch.arange(kept, device=sorted_token_idx.device) >= offs[-1]
+            sorted_token_idx = sorted_token_idx.masked_fill(past, 0)
+        else:
+            counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
+            sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
+                experts, weights, self.experts_per_rank, counts
+            )
         # Atomic-free in both directions: the bf16 ``index_add_`` of the default gather backward and the
         # scatter-back is a CAS-loop atomic, ~1.5 ms per call on the gpt-oss-20b ep8 shape.
         sorted_tokens = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map)

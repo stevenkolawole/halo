@@ -42,6 +42,8 @@ _BALANCING_KEY_SUFFIXES = frozenset(
 _warned_unservable_auto: set[str] = set()
 _warned_transient_only_auto: set[str] = set()
 _expert_load_weights: ContextVar[torch.Tensor | None] = ContextVar("expert_load_weights", default=None)
+_unrouted_tokens: ContextVar[torch.Tensor | None] = ContextVar("unrouted_tokens", default=None)
+_no_host_read_dispatch: ContextVar[bool] = ContextVar("no_host_read_dispatch", default=False)
 
 
 @runtime_checkable
@@ -283,6 +285,11 @@ def expert_load_token_weights(weights: torch.Tensor | None) -> Iterator[None]:
         _expert_load_weights.reset(token)
 
 
+def current_expert_load_token_weights() -> torch.Tensor | None:
+    """The token weights :func:`expert_load_token_weights` set for this forward, or ``None``."""
+    return _expert_load_weights.get()
+
+
 def resolve_expert_load_weights(indices: torch.Tensor) -> torch.Tensor | None:
     weights = _expert_load_weights.get()
     if weights is None:
@@ -293,3 +300,41 @@ def resolve_expert_load_weights(indices: torch.Tensor) -> torch.Tensor | None:
             f"{indices[..., 0].numel()}: the weights do not describe this forward."
         )
     return weights.to(indices.device).reshape(indices.shape[:-1]).unsqueeze(-1).expand_as(indices)
+
+
+@contextmanager
+def unrouted_tokens(mask: torch.Tensor | None) -> Iterator[None]:
+    """Send token ``i`` of every forward inside the block to no expert where ``mask[i]``: the rows that pad a step to a
+    fixed shape serve no example, so they take no expert's compute, capacity or exchange. ``None`` changes nothing."""
+    reset_to = _unrouted_tokens.set(mask)
+    try:
+        yield
+    finally:
+        _unrouted_tokens.reset(reset_to)
+
+
+@contextmanager
+def no_cpu_sync_dispatch() -> Iterator[None]:
+    """Expert dispatches inside the block keep their receive counts on the device (DeepEP V2 with no host read), for a
+    caller that captures them in a CUDA graph. Every rank must enter it around the same dispatches."""
+    token = _no_host_read_dispatch.set(True)
+    try:
+        yield
+    finally:
+        _no_host_read_dispatch.reset(token)
+
+
+def is_no_cpu_sync_dispatch() -> bool:
+    """Whether this dispatch runs inside :func:`no_cpu_sync_dispatch`."""
+    return _no_host_read_dispatch.get()
+
+
+def resolve_unrouted_tokens(tokens: int) -> torch.Tensor | None:
+    """The ``[tokens]`` mask of the forward's unrouted tokens, or ``None`` outside an :func:`unrouted_tokens` block."""
+    mask = _unrouted_tokens.get()
+    if mask is not None and mask.numel() != tokens:
+        raise ValueError(
+            f"the unrouted-token mask covers {mask.numel()} tokens but the router selected for {tokens}: "
+            f"the mask does not describe this forward."
+        )
+    return mask

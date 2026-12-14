@@ -53,12 +53,17 @@ from halo.model_loading.parallel.whole_model import resolve_trainer_model
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.layout import has_gated_delta_net_layers
 from halo.models.attention.selection import effective_attn_implementation
-from halo.models.capabilities import get_answer_logprob_kernel, supports_kept_layers
+from halo.models.capabilities import (
+    get_answer_logprob_kernel,
+    resolve_layer_graph_buckets,
+    supports_kept_layers,
+)
+from halo.models.compiled_layers import LayerGraphRun, configure_layer_graphs, layer_graph_run
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.kept_layers import CUDA_MEMORY, DeviceMemory, KeptLayers
-from halo.models.moe.balancing import expert_load_token_weights
+from halo.models.moe.balancing import expert_load_token_weights, unrouted_tokens
 from halo.models.segment_markers import SegmentMarkers
-from halo.runtime.consensus import rank_min
+from halo.runtime.consensus import rank_max, rank_min
 from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
@@ -248,6 +253,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         self._shares_prompts = chose_flattening and resolve_prompt_sharing("SMPO", model, args)
         self._keeps_answer_logits = chose_flattening and takes_logits_to_keep(model)
         self._answer_logprob_kernel = get_answer_logprob_kernel(base_transformers_model(model).config)
+        self._configure_layer_graphs(model, args)
         # Verified for full weights, with every expert on each rank or all ranks in one expert group. With one pair per
         # rank there is nothing to even out.
         self._moves_pairs = (
@@ -602,6 +608,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
                 lengths = lengths.tolist()
             if moved is not None:
                 input_ids, labels, lengths = moved.input_ids, moved.labels, moved.lengths
+        buckets = layer_graph_run().buckets if torch.is_grad_enabled() else ()
         if self._graphs_this_pass(model):
             row = build_graphed_row(input_ids, attention_mask, labels, self._graphed_row_plan(model))
         else:
@@ -613,8 +620,24 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
                 config=self._base_model(model).config,
                 markers=self._segment_markers,
                 scored_only=self._keeps_answer_logits,
+                pad_to=buckets or None,
             )
         return self._forward_flat_row(model, row, num_chosen, moved)
+
+    def _configure_layer_graphs(self, model: nn.Module, args: SMPOConfig) -> None:
+        """The run's layer graphs (``layer_graph_token_buckets``, off unless set), which pad rows with shared prompts to a
+        token bucket: their tree plan then has one shape per bucket."""
+        buckets: tuple[int, ...] = ()
+        if self._shares_prompts:
+            buckets = resolve_layer_graph_buckets(self._base_model(model).config, args.layer_graph_token_buckets)
+        elif args.layer_graph_token_buckets:
+            raise ValueError(
+                "layer_graph_token_buckets pads SMPO's rows with shared prompts; this run repeats each prompt. "
+                "Leave it unset."
+            )
+        configure_layer_graphs(LayerGraphRun(buckets=buckets, reduce_max=rank_max))
+        if buckets and is_global_main_process():
+            logger.info("SMPO pads its rows to %s tokens and replays each decoder layer as a CUDA graph.", buckets)
 
     def _graphs_this_pass(self, model: nn.Module) -> bool:
         return self._policy_graph_mode != "off" and model.training and torch.is_grad_enabled()
@@ -637,8 +660,11 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         if forwards is not None and forwards.ready:
             # Graphs run on one rank only, so the forecast's collective is not skipped on any peer.
             forwards.unreplayed_context, keeping = keeping, nullcontext
+        unrouted = None
+        if row.pad:  # the bucket's pad document takes no expert, so the exchange carries only real tokens
+            unrouted = torch.arange(sizes[0], device=targets.device) >= sizes[0] - row.pad
         try:
-            with expert_load_token_weights(row.prompt_weights), keeping():
+            with expert_load_token_weights(row.prompt_weights), unrouted_tokens(unrouted), keeping():
                 flat_logits = model(**forward_kwargs, use_cache=False).logits
         finally:
             if forwards is not None:

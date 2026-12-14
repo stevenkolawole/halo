@@ -137,6 +137,17 @@ class SMPOConfig(
             "are those of full checkpointing. See KeptLayers."
         },
     )
+    layer_graph_token_buckets: list[int] | None = field(
+        default=None,
+        metadata={
+            "help": "Token counts a training row with shared prompts pads to (the smallest that holds it; a longer row "
+            "runs unpadded and eager), at which each decoder layer replays its forward and backward, the expert "
+            "exchange included, as one CUDA graph. The pad document takes no logits and no expert. Unset or empty: off, "
+            "on every card (an H200 cannot hold the graph pools at expert parallel 8, and no 8-rank run has passed step 13). "
+            "Refused for a family whose capability row declares no layer graphs (Gemma 4 declares them) and for rows "
+            "that repeat their prompts. See LayerGraphRun."
+        },
+    )
     use_margin_schedule: bool = field(
         default=True, metadata={"help": "Linearly increase target_margin during training."}
     )

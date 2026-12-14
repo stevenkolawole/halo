@@ -13,6 +13,7 @@ import torch
 
 import halo.distributed.expert_parallel.config as ep_config_module
 from halo.distributed.expert_parallel.deepep.backends import _ElasticBackend, _LegacyBackend
+from halo.distributed.expert_parallel.moe_layer import compute as expert_compute
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, named_ep_layers
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE
@@ -280,6 +281,35 @@ def test_the_legacy_backend_hands_on_its_fourth_dispatch_output():
     *_, handle, counts = backend.dispatch_forward(torch.zeros(4, 64), recv[1], recv[2])
     assert handle == "v1-handle"
     assert counts == (1, 4, 0, 2) and isinstance(counts, tuple)
+
+
+@pytest.mark.parametrize("family", ["gemma4_text", "qwen3_moe"])
+@pytest.mark.parametrize("slot_factor", [0.0, 2.0], ids=["keep_all", "factor2"])
+def test_device_receive_counts_compute_bit_identically(family, slot_factor, monkeypatch):
+    """Device receive counts (the Gemma 4 layer graphs' dispatch): the counts stay a device tensor and DeepEP's -1 slots
+    sort into a trailing group no product reads. Output, token and weight gradients and every expert gradient match the
+    host-count path bit for bit, with DEVICE_COUNT_SLOT_FACTOR keeping every slot (0) or its default bound (2)."""
+    monkeypatch.setattr(expert_compute, "DEVICE_COUNT_SLOT_FACTOR", slot_factor)
+    layer = _ep_layer(family, grouped=True)
+    tokens, experts, weights, grad_out, _ = _family_inputs(layer)
+    # Two DeepEP padding slots, as a worst-case receive buffer leaves them; the host path never sees them.
+    padded = experts.clone()
+    padded[0, -1] = -1
+    padded[5, 0] = -1
+    host = padded.clone()
+    host_weights = weights.clone()
+    host_weights[padded < 0] = 0
+    counts = receive_counts(padded, layer.experts_per_rank)
+
+    def device(x, w):
+        return layer._compute_experts(x, padded, w, tokens.dtype, recv_counts=torch.tensor(counts))
+
+    def on_host(x, w):
+        return layer._compute_experts(x, host, w, tokens.dtype, recv_counts=counts)
+
+    got = _expert_step(layer, device, tokens, host_weights, grad_out)
+    want = _expert_step(layer, on_host, tokens, host_weights, grad_out)
+    _assert_steps_identical(family, got, want)
 
 
 if __name__ == "__main__":

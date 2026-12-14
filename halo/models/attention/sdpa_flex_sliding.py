@@ -14,7 +14,7 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.env import env_flag
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
-from halo.kernels.wide_tree_attention import folded_tree_attention, key_ranges
+from halo.kernels.wide_tree_attention import every_key_tile, folded_tree_attention, key_ranges
 from halo.log import warn_once
 from halo.models.attention.backend_setup import register_tree_kernel_warmup
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
@@ -686,7 +686,10 @@ def tree_key_bounds(plan: dict, part: dict, window: int | None, q_len: int) -> t
 
 def _tree_masks(plan: dict, part: dict, window: int | None, q_len: int) -> dict:
     """The bounds of :func:`tree_key_bounds` and the masks built from them, filled as calls need them and shared by
-    every layer of a forward."""
+    every layer of a forward. A fixed-shape plan's tensors are refilled in place each step, so its masks are built per
+    call: a cache would hand a captured graph the bounds of the row it was captured on."""
+    if plan.get("fixed_shape"):
+        return dict(zip(("first", "last"), tree_key_bounds(plan, part, window, q_len), strict=True))
     by_window = getattr(part["k_index"], _TREE_MASKS_ATTR, None)
     if by_window is None:
         by_window = {}
@@ -718,7 +721,7 @@ def _tree_attention(
             "Install tree attention with full_form='gather'."
         )
     part = plan["sliding" if sliding_window is not None else "full"]
-    key, value = (GatherTokens.apply(states, part["k_index"], 2) for states in (key, value))
+    key, value = (GatherTokens.apply(states, part["k_index"], 2, part.get("k_live")) for states in (key, value))
     q_len = query.shape[-2]
     scale = query.shape[-1] ** -0.5 if scaling is None else scaling
     flash = _flash_sliding_kernel(query, value, sliding_window)
@@ -727,7 +730,11 @@ def _tree_attention(
     if sliding_window is None and _folded_tree_runs(query, key, value):
         masks = _tree_masks(plan, part, None, q_len)
         if "folded_ranges" not in masks:
-            masks["folded_ranges"] = key_ranges(masks["first"], masks["last"], q_len)
+            masks["folded_ranges"] = (
+                every_key_tile(q_len, key.shape[-2])
+                if plan.get("fixed_shape")
+                else key_ranges(masks["first"], masks["last"], q_len)
+            )
         query, key, value = to_autocast_dtype(query, key, value)
         return folded_tree_attention(query, key, value, masks["first"], masks["last"], scale, masks["folded_ranges"])
     if sliding_window is None and _wide_tree_call(module, query, key, value, scaling):

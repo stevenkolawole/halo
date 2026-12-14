@@ -33,12 +33,14 @@ class ModelCapabilities:
     checkpointing (a dense family takes kept layers without a row). ``saved_matmuls_below_gib``: on packed rows under
     checkpointing, keep the matrix products' outputs in place of kept layers on a card with less memory than this.
     ``answer_logprob_kernel``: the fused kernel the preference trainers read answer log-probs with, the one measured on
-    the family's row."""
+    the family's row. ``layer_graphs``: the family's decoder layers can replay as CUDA graphs at padded token buckets
+    (``layer_graph_token_buckets``, :class:`halo.models.compiled_layers.LayerGraphRun`); off unless a run sets them."""
 
     model_types: tuple[str, ...]
     kept_layers_with_experts: bool = False
     saved_matmuls_below_gib: float | None = None
     answer_logprob_kernel: LogprobKernel = LogprobKernel.CHUNKED
+    layer_graphs: bool = False
 
 
 MODEL_CAPABILITIES = (
@@ -46,6 +48,9 @@ MODEL_CAPABILITIES = (
         model_types=("gemma4", "gemma4_text"),
         kept_layers_with_experts=True,
         answer_logprob_kernel=LogprobKernel.QUACK,
+        # Opt-in on every card: an H200 cannot hold the graph pools at expert parallel 8, and on 8 B300s two trees hung
+        # at the first exchange of step 14, when one rank never reached the DeepEP barrier its peers waited in.
+        layer_graphs=True,
     ),
     ModelCapabilities(model_types=("gpt_oss",), answer_logprob_kernel=LogprobKernel.TRITON),
     ModelCapabilities(model_types=("muse_glimmer", "muse_glimmer_text"), saved_matmuls_below_gib=160.0),
@@ -109,3 +114,16 @@ def uses_packing_over_rows_alone(config) -> bool:
     """Whether packing replaces the per-row forward: a llama-4 query scale reads the per-document positions a packed
     row restarts. A config field, not a family fact."""
     return llama_4_scaling_beta(config) > 0
+
+
+def resolve_layer_graph_buckets(config, requested: list[int] | None) -> tuple[int, ...]:
+    """The token buckets of the run's layer graphs: ``requested`` sorted once each, or none when unset or empty."""
+    if not requested:
+        return ()
+    if not get_model_capabilities(config).layer_graphs:
+        raise ValueError(
+            f"layer_graph_token_buckets: model_type={_text_model_type(config)!r} has no layer graphs; leave it unset."
+        )
+    if any(bucket <= 0 for bucket in requested):
+        raise ValueError(f"layer_graph_token_buckets={requested!r}: give positive token counts.")
+    return tuple(sorted(set(requested)))
