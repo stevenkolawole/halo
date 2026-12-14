@@ -80,6 +80,10 @@ the model changes. A flash softmax layer runs the stock packed path on a batch w
   permutation per input instead of a gather's zero-filled, scattered gradient per depth. The plan
   carries each depth's varlen bounds as host integers as well, which reach fla as `cu_seqlens_cpu`, so
   building its chunk indices costs no host sync per depth and layer.
+- **Convolutions inside a projection** (Zaya's CCA): the attention layer hands the plan to its
+  projection, which runs each node behind the last `cca_time0 + cca_time1 - 2` tokens of its path, with
+  the conv taps and the delayed value reset where a path starts. Prompt-state and pair-prompt plans
+  carry no part for it, so the projection raises on one.
 - **DeepSeek sparse attention layers** (GLM-5 Next) read the plan in their own forward
   (`halo/models/attention/tree_sparse.py`), never at the attention interface:
   - **Pools.** The indexer's pools of `index_kpool` tokens run along each token's own path: a pool is

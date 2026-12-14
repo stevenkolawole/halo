@@ -103,9 +103,8 @@ def patch_zaya_fp32_interlayer_residual() -> None:
     setattr(zaya_modeling.ZayaDecoderLayer, FP32_INTERLAYER_RESIDUAL_ATTR, True)
 
 
-def _same_document_masks(position_ids: torch.Tensor | None, seq_len: int, max_shift: int, device) -> list:
+def _same_document_masks(seq_idx: torch.Tensor | None, seq_len: int, max_shift: int, device) -> list:
     """Per shift ``s`` in ``1..max_shift``, the mask of tokens whose token ``t - s`` shares their document."""
-    seq_idx = None if position_ids is None else document_ids(position_ids)
     rows = 1 if seq_idx is None else seq_idx.shape[0]
     offsets = torch.arange(seq_len, device=device) - document_starts(seq_idx, rows, seq_len, device)
     return [offsets >= shift for shift in range(1, max_shift + 1)]
@@ -151,6 +150,55 @@ def _document_causal_cca_conv(projection, qk_states: torch.Tensor, same_document
     return out if grouped.bias is None else out + grouped.bias
 
 
+def cca_tree_conv_kernel(config) -> int:
+    """The tokens a CCA tap window spans, its own included."""
+    return config.cca_time0 + config.cca_time1 - 1
+
+
+def project_documents_apart(projection, hidden_states: torch.Tensor, seq_idx: torch.Tensor | None, cache=None):
+    """``ZayaCCAProjection``'s query, key and value, with no conv tap or delayed value reaching across a document of
+    ``seq_idx`` (``[batch, sequence]`` document indices; ``None`` is one document per row)."""
+    input_shape = hidden_states.shape[:-1]
+    hidden_shape = (*input_shape, -1, projection.head_dim)
+
+    projected_queries = projection.q_proj(hidden_states)
+    projected_keys = projection.k_proj(hidden_states)
+    qk_states = torch.cat([projected_queries, projected_keys], dim=-1)
+
+    query_residual = projected_queries.view(*hidden_shape)
+    key_residual = projected_keys.view(*hidden_shape).transpose(1, 2)
+    key_residual = zaya_modeling.repeat_kv(key_residual, projection.num_key_value_groups).transpose(1, 2)
+    query_residual = (query_residual + key_residual) * 0.5
+    key_residual = query_residual.view(*input_shape, -1, projection.num_key_value_groups, projection.head_dim).mean(
+        dim=-2
+    )
+
+    if cache is not None:
+        conv_state = F.pad(qk_states.transpose(1, 2), (projection.conv_kernel_size, 0))[
+            ..., -projection.conv_kernel_size :
+        ]
+        cache.update_conv_state(conv_state, projection.layer_idx)
+
+    same_document = _same_document_masks(seq_idx, input_shape[1], projection.conv_kernel_size, hidden_states.device)
+    qk_states = _document_causal_cca_conv(projection, qk_states, same_document)
+
+    query_hidden_size = query_residual.shape[-2] * query_residual.shape[-1]
+    query = qk_states[..., :query_hidden_size].view(*hidden_shape) + query_residual
+    key = qk_states[..., query_hidden_size:].view(*hidden_shape) + key_residual
+
+    value_current = projection.v_proj_current(hidden_states)
+    delayed_v_state = projection.v_proj_delayed(hidden_states)
+    start_v_state = projection.v_proj_delayed(hidden_states.new_zeros(input_shape[0], 1, projection.hidden_size))
+    previous_v_state = torch.cat([start_v_state, delayed_v_state[:, :-1]], dim=1)
+    value_delayed = torch.where(same_document[0][..., None], previous_v_state, start_v_state)
+
+    if cache is not None:
+        cache.update_recurrent_state(delayed_v_state[:, -1, :], projection.layer_idx)
+
+    value = torch.cat([value_current, value_delayed], dim=-1).view(*hidden_shape)
+    return query, key, value
+
+
 def _install_document_isolated_cca(projection_cls) -> None:
     """Outside cached decoding the conv taps and delayed value reset at every packed document start."""
     original_forward = projection_cls.forward
@@ -161,44 +209,9 @@ def _install_document_isolated_cca(projection_cls) -> None:
             return original_forward(self, hidden_states, cache, conv_mask)
         if conv_mask is not None:
             hidden_states = hidden_states * conv_mask[:, :, None].to(hidden_states.dtype)
-
-        input_shape = hidden_states.shape[:-1]
-        hidden_shape = (*input_shape, -1, self.head_dim)
-
-        projected_queries = self.q_proj(hidden_states)
-        projected_keys = self.k_proj(hidden_states)
-        qk_states = torch.cat([projected_queries, projected_keys], dim=-1)
-
-        query_residual = projected_queries.view(*hidden_shape)
-        key_residual = projected_keys.view(*hidden_shape).transpose(1, 2)
-        key_residual = zaya_modeling.repeat_kv(key_residual, self.num_key_value_groups).transpose(1, 2)
-        query_residual = (query_residual + key_residual) * 0.5
-        key_residual = query_residual.view(*input_shape, -1, self.num_key_value_groups, self.head_dim).mean(dim=-2)
-
-        if cache is not None:
-            conv_state = F.pad(qk_states.transpose(1, 2), (self.conv_kernel_size, 0))[..., -self.conv_kernel_size :]
-            cache.update_conv_state(conv_state, self.layer_idx)
-
-        same_document = _same_document_masks(
-            get_stashed_position_ids(self), input_shape[1], self.conv_kernel_size, hidden_states.device
-        )
-        qk_states = _document_causal_cca_conv(self, qk_states, same_document)
-
-        query_hidden_size = query_residual.shape[-2] * query_residual.shape[-1]
-        query = qk_states[..., :query_hidden_size].view(*hidden_shape) + query_residual
-        key = qk_states[..., query_hidden_size:].view(*hidden_shape) + key_residual
-
-        value_current = self.v_proj_current(hidden_states)
-        delayed_v_state = self.v_proj_delayed(hidden_states)
-        start_v_state = self.v_proj_delayed(hidden_states.new_zeros(input_shape[0], 1, self.hidden_size))
-        previous_v_state = torch.cat([start_v_state, delayed_v_state[:, :-1]], dim=1)
-        value_delayed = torch.where(same_document[0][..., None], previous_v_state, start_v_state)
-
-        if cache is not None:
-            cache.update_recurrent_state(delayed_v_state[:, -1, :], self.layer_idx)
-
-        value = torch.cat([value_current, value_delayed], dim=-1).view(*hidden_shape)
-        return query, key, value
+        position_ids = get_stashed_position_ids(self)
+        seq_idx = None if position_ids is None else document_ids(position_ids)
+        return project_documents_apart(self, hidden_states, seq_idx, cache)
 
     setattr(forward, _DOCUMENT_ISOLATED_ATTR, True)
     patch_layer_forward(projection_cls, forward)
