@@ -101,6 +101,23 @@ def _document_masks(seq_idx: torch.Tensor, pad_size: int, chunk_size: int) -> _D
     )
 
 
+def _masked_diagonal_blocks(A_cumsum, B, C, x, within, groups: int) -> torch.Tensor:
+    """The scan's in-chunk part with documents kept apart, its [chunk, head, l, s] tensors laid out for one batched
+    matmul, so no pass reads them strided: decay from position s to l as the difference of the chunk's cumulative sums,
+    zero where s follows l or sits in another document. Same letters as :func:`_grouped_chunk_scan`."""
+    batch, chunks, chunk_size, heads, head_dim = x.shape
+    cumsum = A_cumsum.permute(0, 2, 1, 3)  # b c h l
+    causal = torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=x.device).tril()
+    keep = causal & within[:, :, None].bool()
+    decay = torch.exp((cumsum[..., :, None] - cumsum[..., None, :]).masked_fill(~keep, float("-inf")))
+    G = torch.einsum("bclgn,bcsgn->bcgls", C, B)
+    M = decay.view(batch, chunks, groups, heads // groups, chunk_size, chunk_size) * G[:, :, :, None]
+    del decay, G
+    x_heads = x.permute(0, 1, 3, 2, 4).reshape(-1, chunk_size, head_dim)
+    y = torch.bmm(M.reshape(-1, chunk_size, chunk_size), x_heads)
+    return y.view(batch, chunks, heads, chunk_size, head_dim).permute(0, 1, 3, 2, 4)
+
+
 def _grouped_chunk_scan(
     hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initial_states, dt_softplus, dt_limit, seq_idx=None
 ):
@@ -129,15 +146,16 @@ def _grouped_chunk_scan(
     A = A.permute(0, 3, 1, 2)
     A_cumsum = torch.cumsum(A, dim=-1)
 
-    L = torch.exp(nemotron_modeling.segment_sum(A))
     masks = None if seq_idx is None else _document_masks(seq_idx, pad_size, chunk_size)
-    if masks is not None:
-        L = L * masks.within[:, None]
-    G = torch.einsum("bclgn,bcsgn->bclsg", C, B)
-    M = G.repeat_interleave(heads_per_group, dim=-1) * L.permute(0, 2, 3, 4, 1)
-    del G, L
-    y_diag = torch.einsum("bclsh,bcshp->bclhp", M, x)
-    del M
+    if masks is None:
+        L = torch.exp(nemotron_modeling.segment_sum(A))
+        G = torch.einsum("bclgn,bcsgn->bclsg", C, B)
+        M = G.repeat_interleave(heads_per_group, dim=-1) * L.permute(0, 2, 3, 4, 1)
+        del G, L
+        y_diag = torch.einsum("bclsh,bcshp->bclhp", M, x)
+        del M
+    else:
+        y_diag = _masked_diagonal_blocks(A_cumsum, B, C, x, masks.within, groups)
 
     decay = torch.exp(A_cumsum[:, :, :, -1:] - A_cumsum).permute(0, 2, 3, 1)[..., None]
     x_decay = x * decay

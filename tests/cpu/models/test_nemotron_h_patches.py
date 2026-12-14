@@ -260,7 +260,12 @@ def test_every_input_reaches_its_documents_through_one_split():
     row; a split's backward joins them at once."""
     lengths = (4,) * 16
     inputs = _scan_inputs(1, sum(lengths), requires_grad=True)
-    out = nemotron_h._document_chunk_scan(**inputs, **_scan_arguments(), seq_idx=_seq_idx(lengths))
+    arguments = _scan_arguments()
+    A, _ = arguments.pop("A"), arguments.pop("return_final_states")
+    layout = nemotron_h._row_layout(_seq_idx(lengths))
+    out = nemotron_h._scan_documents(
+        layout, inputs["hidden_states"], inputs["dt"], A, inputs["B"], inputs["C"], **arguments
+    )
     seen, stack, names = set(), [out.grad_fn], []
     while stack:
         node = stack.pop()
@@ -313,14 +318,14 @@ def test_the_masked_scan_leaves_a_cached_call_to_the_document_layout():
         )
 
 
-def test_every_mamba_layer_reads_one_host_copy_of_the_boundaries(patched, monkeypatch):
+def test_a_packed_row_reads_no_host_copy_of_the_boundaries(patched, monkeypatch):
     calls = []
     derive = nemotron_h.row_documents
     monkeypatch.setattr(nemotron_h, "row_documents", lambda *args: calls.append(args) or derive(*args))
     row = _packed_row(_LENGTHS)
     with torch.no_grad():
         _crossing_model()(**row, use_cache=False)
-    assert len(calls) == 1, "the tiny model holds two Mamba layers"
+    assert not calls, "the masked scan reads the boundaries on the device"
 
 
 @pytest.mark.parametrize("attn_implementation", ["eager", "sdpa"])
