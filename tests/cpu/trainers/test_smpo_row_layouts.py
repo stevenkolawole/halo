@@ -748,10 +748,6 @@ def test_gated_delta_hybrids_flatten_where_their_segment_kernels_are_installed(t
     _assert_same_step(_step(flat), _step(padded))
 
 
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))
-
-
 @pytest.mark.parametrize("attn", ["sdpa", "flash_attention_2"])
 def test_mamba_hybrids_flatten_where_their_segment_conv_is_installed(tmp_path, monkeypatch, attn):
     """Nemotron-H's Mamba layers keep a flattened row's documents apart through ``seq_idx``: the conv kernel reads it
