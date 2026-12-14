@@ -649,6 +649,8 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         )[0]
         flat_logps = flat_logps.masked_fill(~flat_mask, 0)
         if moved is not None:
+            if row.column is None:
+                raise ValueError("moved pairs return to their ranks by column, and a worker-built row carries none")
             flat_logits, flat_logps, flat_mask, sequence = moved.return_home(
                 flat_logits, flat_logps, sequence, row.column
             )
