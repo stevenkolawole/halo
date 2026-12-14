@@ -1,0 +1,156 @@
+"""A flattened row padded to a fixed bucket, and the call signatures its CUDA graphs are keyed by.
+The padding is a tail of extra documents, so the real tokens, which come first and are read causally, keep their values;
+the tail is sized so every row of a bucket has the same token count, document count and gated delta chunk count, which
+fix every kernel's grid."""
+
+from __future__ import annotations
+
+import math
+from typing import NamedTuple
+
+import torch
+import torch.nn.functional as F
+from fla.ops.utils import prepare_chunk_indices
+
+from halo.models.segment_markers import (
+    GATED_DELTA_CHUNK_SIZE,
+    SegmentMarkers,
+    segment_marker_kwargs,
+    send_marker_kwargs,
+)
+
+# A bucket's tokens are a multiple of this, itself a multiple of the gated delta chunk.
+BUCKET_TOKENS = 512
+# Rows of more real tokens than this run eagerly and unpadded; the warm-up covers Qwen3.5 SMPO's longest row.
+GRAPHED_TOKENS = 12288
+
+
+class RowBucket(NamedTuple):
+    """The fixed shape of a padded row: its tokens, its documents (the real ones and the tail) and its gated delta
+    chunks."""
+
+    tokens: int
+    documents: int
+    chunks: int
+
+
+def resolve_bucket_granularity() -> int:
+    return BUCKET_TOKENS
+
+
+def resolve_graphed_tokens() -> int:
+    return GRAPHED_TOKENS
+
+
+def resolve_tail_reserve(documents: int) -> int:
+    """The fewest tail tokens a row of ``documents`` documents takes: what ``documents + 1`` tail documents of 1 to 64
+    tokens each need to make up any real chunk count."""
+    return (GATED_DELTA_CHUNK_SIZE - 1) * documents + GATED_DELTA_CHUNK_SIZE
+
+
+def resolve_row_bucket(tokens: int, documents: int, granularity: int) -> RowBucket:
+    """The bucket of a row of ``tokens`` real tokens in ``documents`` documents."""
+    padded = math.ceil((tokens + resolve_tail_reserve(documents)) / granularity) * granularity
+    return RowBucket(padded, 2 * documents + 1, padded // GATED_DELTA_CHUNK_SIZE + documents)
+
+
+def tail_lengths(lengths: list[int], bucket: RowBucket) -> list[int]:
+    """Lengths of the tail documents that bring real documents of ``lengths`` to ``bucket``'s tokens, documents and
+    chunks; each is at least one token, so no document is empty."""
+    size = GATED_DELTA_CHUNK_SIZE
+    count, tokens = bucket.documents - len(lengths), bucket.tokens - sum(lengths)
+    chunks = bucket.chunks - sum(math.ceil(length / size) for length in lengths)
+    if not (count <= chunks and size * (chunks - count) + count <= tokens <= size * chunks):
+        raise ValueError(f"No tail of {count} documents fills {lengths} to {bucket}.")
+    # The first document takes every extra chunk; each starts at the fewest tokens its chunks need.
+    per_document = [chunks - count + 1] + [1] * (count - 1)
+    tail = [size * (chunk - 1) + 1 for chunk in per_document]
+    spare = tokens - sum(tail)
+    for index, chunk in enumerate(per_document):
+        grow = min(spare, size * chunk - tail[index])
+        tail[index] += grow
+        spare -= grow
+    return tail
+
+
+def pad_flat_row(forward_kwargs: dict, cu_seq_lens: torch.Tensor, bucket: RowBucket) -> dict:
+    """``forward_kwargs`` of one flattened row, followed by a tail of documents up to ``bucket``. ``cu_seq_lens`` is the
+    row's varlen set on the host; the tail's markers are built there too, so padding reads nothing off the device.
+    ``logits_to_keep`` indexes the real tokens, which keep their places."""
+    lengths = cu_seq_lens.diff().tolist()
+    tail = tail_lengths(lengths, bucket)
+    input_ids = forward_kwargs["input_ids"]
+    device, real = input_ids.device, len(lengths)
+    positions = torch.cat([torch.arange(length) for length in tail]).unsqueeze(0)
+    bounds = cu_seq_lens.new_tensor(tail).cumsum(0) + cu_seq_lens[-1]
+    markers = {"cu_seq_lens_q": torch.cat([cu_seq_lens, bounds]).to(cu_seq_lens.dtype)}
+    markers["cu_seq_lens_k"] = markers["cu_seq_lens_q"]
+    if "chunk_indices" in forward_kwargs:
+        markers["chunk_indices"] = prepare_chunk_indices(markers["cu_seq_lens_q"], GATED_DELTA_CHUNK_SIZE)
+        if len(markers["chunk_indices"]) != bucket.chunks:
+            raise RuntimeError(f"The padded row holds {len(markers['chunk_indices'])} chunks, not {bucket.chunks}.")
+    padded = dict(forward_kwargs) | send_marker_kwargs(markers, device)
+    padded["input_ids"] = F.pad(input_ids, (0, sum(tail)))
+    padded["position_ids"] = torch.cat(
+        [
+            forward_kwargs["position_ids"],
+            positions.to(device, forward_kwargs["position_ids"].dtype, non_blocking=True),
+        ],
+        dim=1,
+    )
+    if "seq_idx" in forward_kwargs:
+        tail_ids = torch.arange(real, real + len(tail)).repeat_interleave(torch.tensor(tail)).unsqueeze(0)
+        padded["seq_idx"] = torch.cat(
+            [forward_kwargs["seq_idx"], tail_ids.to(device, forward_kwargs["seq_idx"].dtype, non_blocking=True)], dim=1
+        )
+    padded["max_length_q"] = padded["max_length_k"] = bucket.tokens
+    return padded
+
+
+def synthetic_bucket_rows(markers: SegmentMarkers, rows: int, device: torch.device) -> list[tuple[RowBucket, dict]]:
+    """One synthetic flattened row of ``rows`` documents per bucket up to the graphed tokens, padded to its bucket, for
+    capturing every bucket before the timed steps."""
+    granularity = resolve_bucket_granularity()
+    largest = resolve_row_bucket(resolve_graphed_tokens(), rows, granularity).tokens
+    built = []
+    for tokens in range(granularity, largest + 1, granularity):
+        real = tokens - resolve_tail_reserve(rows)
+        if real < rows:
+            continue
+        bucket = resolve_row_bucket(real, rows, granularity)
+        lengths = [real - rows + 1] + [1] * (rows - 1)
+        position_ids = torch.cat([torch.arange(length) for length in lengths]).unsqueeze(0)
+        host_markers = segment_marker_kwargs(position_ids, markers)
+        row = send_marker_kwargs(host_markers, device) | {
+            "input_ids": torch.zeros(1, real, dtype=torch.long, device=device),
+            "position_ids": position_ids.to(device),
+            "logits_to_keep": torch.zeros(1, dtype=torch.long, device=device),
+        }
+        built.append((bucket, pad_flat_row(row, host_markers["cu_seq_lens_q"], bucket)))
+    return built
+
+
+def call_signature(args: tuple, kwargs: dict) -> tuple | None:
+    """Shapes and dtypes of the tensors, which tensors are one, and every other argument by value; ``None`` when an
+    argument cannot be keyed."""
+    places: dict[int, int] = {}
+    key = []
+    for name, value in [*enumerate(args), *sorted(kwargs.items())]:
+        if isinstance(value, torch.Tensor):
+            place = places.setdefault(id(value), len(places))
+            key.append((name, place, tuple(value.shape), value.dtype, value.device, value.requires_grad))
+            continue
+        try:
+            hash(value)
+        except TypeError:
+            return None
+        key.append((name, type(value), value))
+    return tuple(key)
+
+
+def distinct_tensors(args: tuple, kwargs: dict) -> list[torch.Tensor]:
+    seen: dict[int, torch.Tensor] = {}
+    for _, value in [*enumerate(args), *sorted(kwargs.items())]:
+        if isinstance(value, torch.Tensor):
+            seen.setdefault(id(value), value)
+    return list(seen.values())

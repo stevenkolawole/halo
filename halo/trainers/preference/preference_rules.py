@@ -3,7 +3,14 @@
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from halo.data.collators.collator_rules import reject_multi_document_rows
+from halo.data.collators.smpo import DataCollatorForSMPO
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.models.attention.selection import effective_attn_implementation
+from halo.models.capabilities import has_stateful_mixers
+from halo.models.introspection.model_classes import remote_code_model_class
+from halo.models.moe.family_specs import attention_reads_row_positions, llama_4_query_scale_start
+from halo.models.segment_markers import has_segment_aware_kernels, packing_isolation_is_measured
 from halo.trainers.parallelism.pipeline_rules import reject_pp_peft
 
 # Why each DPO loss type that couples the whole batch cannot be split into pipeline microbatches.
@@ -24,6 +31,59 @@ def reject_smpo_options(args, parallelism_config: ParallelismConfig | None) -> N
             "CP requires fixed-length sequences for collective synchronization. "
             "Please disable padding_free when using CP."
         )
+
+
+def find_flattening_refusal(
+    model,
+    args,
+    parallelism_config: ParallelismConfig,
+    *,
+    is_vlm: bool,
+    data_collator,
+    allow_stateful_layers: bool = False,
+    allow_flex_document_rows: bool = False,
+) -> str | None:
+    """Why a run with ``padding_free`` unset keeps its padded batches. Reads config and module types only, so every rank
+    reaches the same verdict. ``allow_stateful_layers`` admits the hybrids whose conv and recurrent layers read segment
+    markers (GatedDeltaNet, Nemotron-H's Mamba) where the segment-aware kernels are installed, on a dense attention
+    kernel too: only their few softmax layers pay for its mask. ``allow_flex_document_rows`` admits
+    ``sdpa_flex_sliding``, for a trainer whose flattened step is verified on it. A router bias update counts the
+    flattened row's trained tokens only, each shared prompt weighted by its answers, so balancing routers flatten too."""
+    config = model.config
+    stateful = has_stateful_mixers(config)
+    is_hybrid = allow_stateful_layers and stateful
+    if is_vlm:
+        return "image placeholders must stay aligned with their patches."
+    if max(parallelism_config.cp_size, parallelism_config.pp_size, parallelism_config.tp_size) > 1:
+        return "context and pipeline parallelism need fixed-length rows, and tensor parallelism is unverified."
+    if data_collator is not None and type(data_collator) is not DataCollatorForSMPO:
+        return f"{type(data_collator).__name__} may not pad prompts on the left, as DataCollatorForSMPO does."
+    if args.torch_compile:
+        return "torch_compile is unverified on rows whose length changes every step."
+    if args.neftune_noise_alpha is not None:
+        return "neftune_noise_alpha scales its noise by the row length, and a flattened batch is one long row."
+    if not packing_isolation_is_measured(config) or remote_code_model_class(model) is not None:
+        return f"{type(model).__name__} is not measured to keep the rows of a flattened batch apart."
+    if stateful and not (is_hybrid and has_segment_aware_kernels(config)):
+        return f"the state of model_type={config.model_type!r} layers is kept apart by kernels not every host has."
+    if attention_reads_row_positions(config):
+        # Flattening moves a token's index, and a llama-4 query scale is 1 at every index before its start.
+        scale_start = llama_4_query_scale_start(config)
+        if scale_start is None or not args.max_length or args.max_length > scale_start:
+            return f"the attention of model_type={config.model_type!r} reads a token's index in its row."
+    try:
+        reject_multi_document_rows(
+            config,
+            "packing" if is_hybrid else "padding_free",
+            attn_impl=effective_attn_implementation(config),
+            allow_cross_document_linear_attention=False,
+            keeps_packed_rows=False,
+            varlen_rows=True,
+            flex_document_rows=allow_flex_document_rows,
+        )
+    except ValueError as exc:
+        return str(exc)
+    return None
 
 
 def reject_smpo_vlm_options(args, parallelism_config: ParallelismConfig | None, *, is_vlm: bool) -> None:
