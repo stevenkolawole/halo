@@ -16,6 +16,7 @@ from halo.checkpoint.format import SAFETENSORS_FAMILY_GLOB
 from halo.checkpoint.parallel.writing import save_pretrained_on_save_rank
 from halo.trainers.embedding.preloaded_transformer import PreloadedTransformer
 from halo.trainers.loop.checkpointing import CheckpointingMixin
+from halo.trainers.parallelism.grad_sync import GradientSyncMixin
 from tests.common.gloo import run_gloo_ranks
 
 WORLD_SIZE = 2
@@ -94,10 +95,13 @@ class _BaseTrainer:
         self.model.save_pretrained(output_dir)
 
 
-class _Trainer(CheckpointingMixin, _BaseTrainer):
+class _Trainer(CheckpointingMixin, GradientSyncMixin, _BaseTrainer):
+    """The mixins in DistributedTrainerMixin's order: saves send placed experts home through GradientSyncMixin."""
+
     def __init__(self, output_dir):
         self.args = types.SimpleNamespace(output_dir=output_dir, should_save=True)
         self.model = LlamaForCausalLM(LlamaConfig(**_TINY))
+        self.optimizer = None
         self._pristine_special_token_ids = []
         self.parallelism_config = types.SimpleNamespace(is_pp_mode=False)
 
