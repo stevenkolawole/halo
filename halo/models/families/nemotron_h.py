@@ -15,6 +15,7 @@ import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_mode
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
+from halo.kernels.mamba_ssd.ssd_combined import mamba_chunk_scan_combined
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.row_documents import row_documents
@@ -253,6 +254,22 @@ def _document_chunk_scan(
         # A training row of documents scans at its own shapes, its states masked at each boundary: no host copy of the
         # layout, and shapes that depend only on the row's length.
         if seq_idx is not None and initial_states is None and not return_final_states:
+            if hidden_states.is_cuda:
+                # mamba_ssm's fused Triton SSD scan, documents kept apart by seq_idx, on the fp32 inputs the torch body
+                # reads; the torch body below stays for CPU.
+                return mamba_chunk_scan_combined(
+                    hidden_states.float(),
+                    dt,
+                    A,
+                    B.float(),
+                    C.float(),
+                    chunk_size,
+                    D=D,
+                    dt_bias=dt_bias,
+                    seq_idx=seq_idx.to(torch.int32),
+                    dt_softplus=dt_softplus,
+                    dt_limit=dt_limit,
+                )
             output, _ = _grouped_chunk_scan(
                 hidden_states, dt, A, B, C, initial_states=None, seq_idx=seq_idx, **scan_arguments
             )

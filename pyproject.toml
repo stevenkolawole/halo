@@ -148,7 +148,8 @@ explicit = true
 target-version = "py312"
 line-length = 119
 # docker/vllm/parity/fixtures carries hub remote-code modules verbatim.
-extend-exclude = ["docker/vllm/parity/fixtures"]
+# halo/kernels/mamba_ssd carries mamba_ssm's Triton SSD scan verbatim.
+extend-exclude = ["docker/vllm/parity/fixtures", "halo/kernels/mamba_ssd"]
 
 [tool.ruff.lint]
 # E,F,W,I = pycodestyle/pyflakes/isort; UP = pyupgrade; B = bugbear; C4 = comprehensions;
@@ -200,7 +201,7 @@ known-third-party = ["wandb", "accelerate"]
 # torch); a bare-host run only checks our-code-to-our-code with third-party imports relaxed.
 typeCheckingMode = "basic"
 pythonVersion = "3.12"
-exclude = ["**/__pycache__", ".venv"]
+exclude = ["**/__pycache__", ".venv", "halo/kernels/mamba_ssd"]
 reportMissingTypeStubs = false      # third-party libs without py.typed shouldn't spam diagnostics
 reportMissingModuleSource = false   # host runs may not have the torch env installed
 
