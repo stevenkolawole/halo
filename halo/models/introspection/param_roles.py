@@ -20,6 +20,16 @@ EMBEDDING_HEAD_MARKERS: tuple[str, ...] = (
 # leaves its forward-input cast off, so the tensor reaches the layer as one process hands it over.
 FP32_INTERLAYER_RESIDUAL_ATTR = "_fp32_interlayer_residual"
 
+# Set on each parameter the FSDP2 wrap ignores (EP experts, frozen dtype exclusions): FSDP never frees or re-gathers its
+# storage, so a CUDA graph can read it at its own address.
+LEFT_OUT_OF_FSDP_ATTR = "_halo_left_out_of_fsdp"
+
+
+def is_storage_fixed(param: torch.nn.Parameter, module: torch.nn.Module) -> bool:
+    """Whether ``param`` of ``module`` keeps its storage from step to step: FSDP2 ignored it, or no FSDP manages
+    ``module``."""
+    return getattr(param, LEFT_OUT_OF_FSDP_ATTR, False) or not getattr(module, "_is_fsdp_managed_module", False)
+
 
 def persistent_buffers(model, exclude_prefixes=()):
     """Read from ``_non_persistent_buffers_set``, as diffing ``model.state_dict()`` reshards the calling rank's

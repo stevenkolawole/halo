@@ -25,6 +25,7 @@ _GPU_COUNT_MARKERS = frozenset(marker for marker in ALL_MARKERS if marker[0].isd
 # Manifest scripts that keep their own lifecycle, each for a reason the harness cannot express.
 _OWN_LIFECYCLE = {
     "kernels/test_deepgemm.py": "prints SKIP: when deep_gemm is absent; the harness has no skip channel",
+    "parallelism/ep/test_ep_no_cpu_sync_sort.py": "one card, no process group: times both expert paths, prints its verdict",
 }
 
 

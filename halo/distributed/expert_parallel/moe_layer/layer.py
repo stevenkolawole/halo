@@ -23,6 +23,8 @@ from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
 from halo.env import env_flag
 from halo.hardware import current_device
+from halo.models.gradient_checkpointing import active_recompute_scope
+from halo.models.moe.balancing import resolve_unrouted_tokens
 from halo.models.moe.family_specs import MoEFamilySpec
 from halo.runtime.ranks import is_global_main_process
 
@@ -334,6 +336,12 @@ class EPMoELayerBase(
 
         if self.expert_seats is not None:
             experts = self.expert_seats.route(experts)
+        unrouted = self._unrouted_rows(flat.shape[0])
+        if unrouted is not None:
+            # Rows routed nowhere get no expert output; zeroing them on both sides keeps whatever DeepEP leaves in
+            # such a row, forward or in the dispatch backward, out of every gradient.
+            experts = experts.masked_fill(unrouted[:, None], -1)
+            flat = flat.masked_fill(unrouted[:, None], 0)
 
         with self._perf("ep.dispatch"):
             recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = self.dispatcher.dispatch(
@@ -354,6 +362,8 @@ class EPMoELayerBase(
 
         with self._perf("ep.combine"):
             combined = self.dispatcher.combine(output, recv_topk_weights, handle, owner=self)
+        if unrouted is not None:
+            combined = combined.masked_fill(unrouted[:, None], 0)
 
         if self.expert_tp_size > 1:
             # The partners' partial outputs summed in token space: exact because the combine is linear, and the
@@ -361,6 +371,17 @@ class EPMoELayerBase(
             combined = SumAcrossGroup.apply(combined.clone(), self.expert_tp_group)
 
         return combined
+
+    def _unrouted_rows(self, tokens: int) -> torch.Tensor | None:
+        """The rows the forward sends to no expert; a checkpoint recompute, which runs outside the forward's
+        :func:`unrouted_tokens` block, reads the forward's."""
+        scope = active_recompute_scope()
+        if scope is None:
+            return resolve_unrouted_tokens(tokens)
+        slot = scope.slot(self, "unrouted")
+        if not scope.is_recompute:
+            slot["mask"] = resolve_unrouted_tokens(tokens)
+        return slot["mask"]
 
     def _rank_uniform_dispatch_input(self, flat: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
         """``flat`` as a grad-requiring leaf when the experts train but no dispatch operand needs grad, so every rank

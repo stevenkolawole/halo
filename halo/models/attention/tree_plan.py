@@ -22,23 +22,28 @@ GATHER_KEYS_PER_CALL = 1 << 19
 
 class GatherTokens(torch.autograd.Function):
     """``index_select`` whose backward sums a token's copies in fp32. Accumulated in bf16 by the stock backward, a
-    shared token's gradient is percents off at a fan-out of fifteen."""
+    shared token's gradient is percents off at a fan-out of fifteen. ``live``, a bool per gathered key, drops the
+    gradient of the padding keys of a fixed-shape plan: a varlen kernel need not write the keys no sequence holds."""
 
     @staticmethod
-    def forward(ctx, states, index, dim):
-        ctx.save_for_backward(index)
+    def forward(ctx, states, index, dim, live=None):
+        ctx.save_for_backward(index, live)
         ctx.dim, ctx.shape, ctx.dtype = dim, states.shape, states.dtype
         return states.index_select(dim, index)
 
     @staticmethod
     def backward(ctx, grad):
-        (index,) = ctx.saved_tensors
+        index, live = ctx.saved_tensors
+        if live is not None:
+            view = [1] * grad.dim()
+            view[ctx.dim] = live.numel()
+            grad = torch.where(live.view(view), grad, 0)
         summed = torch.zeros(ctx.shape, dtype=torch.float32, device=grad.device)
         # A call's worth at a time, as the gathered gradient can be many times the row.
         for start in range(0, index.numel(), GATHER_KEYS_PER_CALL):
             piece = index[start : start + GATHER_KEYS_PER_CALL]
             summed.index_add_(ctx.dim, piece, grad.narrow(ctx.dim, start, piece.numel()).float())
-        return summed.to(ctx.dtype), None, None
+        return summed.to(ctx.dtype), None, None, None
 
 
 def resolve_node_depths(parents: Iterable[int]) -> list[int]:
@@ -171,10 +176,28 @@ def build_prefix_attention_plan(
     *,
     sliding_window: int | None,
     conv_kernel: int | None = None,
+    fixed: tuple[int, int] | None = None,
 ) -> dict:
     """For a row of sequences ``lengths`` long, where sequence ``i`` continues the earlier tokens ``prefixes[i]`` names
     as ``(start, length)``. One attention call per layer, as on a row of separate sequences. ``leaf_count`` as in
-    :func:`build_tree_attention_plan`. With ``conv_kernel``, a Mamba-2 family's ``conv`` and ``prefix_state`` parts."""
+    :func:`build_tree_attention_plan`. With ``conv_kernel``, a Mamba-2 family's ``conv`` and ``prefix_state`` parts.
+    ``fixed``, as ``(sequences, keys)``, gives every row of a token bucket one set of tensor shapes and maxima, so a
+    CUDA graph captured on one row replays on any other: empty sequences fill the count, each part's gather index is
+    padded with key 0 to ``keys`` (no query's bounds reach a padding key, and ``k_live`` drops its gradient), and the
+    maxima are the row length and ``keys``. Its ``fixed_shape`` entry tells the attention to walk every key tile instead
+    of spans read back to the host."""
+    if fixed is not None:
+        if conv_kernel is not None:
+            raise ValueError(
+                "build_prefix_attention_plan: fixed shapes have no conv_kernel parts; pass one or the other"
+            )
+        sequences, keys = fixed
+        if sequences < len(lengths):
+            raise ValueError(
+                f"build_prefix_attention_plan: fixed holds {sequences} sequences, the row has {len(lengths)}"
+            )
+        lengths = [*lengths, *[0] * (sequences - len(lengths))]
+        prefixes = [*prefixes, *[(0, 0)] * (sequences - len(prefixes))]
     runs = [(sum(lengths[:i]), length) for i, length in enumerate(lengths)]
     ancestors = [[prefix] for prefix in prefixes]
     leaf_count = torch.ones(sum(lengths), dtype=torch.int64)
@@ -191,7 +214,21 @@ def build_prefix_attention_plan(
     if conv_kernel is not None:
         plan["conv"] = _conv_part(ancestors, runs, conv_kernel)
         plan["prefix_state"] = _prefix_state_part(lengths, prefixes)
+    if fixed is not None:
+        plan["max_seqlen_q"], plan["fixed_shape"] = sum(lengths), True
+        for name in ("full", "sliding"):
+            if name in plan:
+                plan[name] = _pad_keys(plan[name], keys)
     return plan
+
+
+def _pad_keys(part: dict, keys: int) -> dict:
+    index = part["k_index"]
+    if index.numel() > keys:
+        raise ValueError(f"build_prefix_attention_plan: the row gathers {index.numel()} keys, fixed holds {keys}")
+    live = torch.arange(keys) < index.numel()
+    padded = torch.cat([index, index.new_zeros(keys - index.numel())])
+    return {**part, "k_index": padded, "k_live": live, "max_seqlen_k": keys}
 
 
 def _with_call_chunks(part: dict, node_lengths: np.ndarray) -> dict:

@@ -49,6 +49,30 @@ _NORMS = (
 _ATTENTION_NORMS = ("q_norm", "k_norm", "v_norm")
 
 
+@dataclass(frozen=True)
+class LayerGraphRun:
+    """The run's whole-layer CUDA graphs, set by the trainer before the first step and read by a family's layer forward
+    (:func:`configure_layer_graphs`). ``buckets``: the token counts a training row pads to, the smallest that holds it,
+    whose layers replay as graphs; empty turns the graphs off. ``reduce_max``: each value's MAX across the world, by
+    which every rank agrees when to capture (models import no collective)."""
+
+    buckets: tuple[int, ...] = ()
+    reduce_max: Callable[[list[int]], list[int]] | None = field(default=None, compare=False)
+
+
+_layer_graph_run = LayerGraphRun()
+
+
+def configure_layer_graphs(run: LayerGraphRun) -> None:
+    """Run setup, before the first training step: the layer graphs every later forward reads."""
+    global _layer_graph_run
+    _layer_graph_run = run
+
+
+def layer_graph_run() -> LayerGraphRun:
+    return _layer_graph_run
+
+
 def register_compiled_layer_glue(model_types: tuple[str, ...], glue: Callable[[], None]) -> None:
     """Called by a family module at import: the process-wide, idempotent patch its compiled layers take."""
     for model_type in model_types:

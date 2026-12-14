@@ -189,12 +189,20 @@ def concatenate_pairs(batch: dict[str, torch.Tensor], pad_token_id: int, cp_size
 
 
 def share_pair_prompts(
-    lengths: list[list[int]], width: int, *, sliding_window: int | None, conv_kernel: int | None = None
+    lengths: list[list[int]],
+    width: int,
+    *,
+    sliding_window: int | None,
+    conv_kernel: int | None = None,
+    pad: int = 0,
+    fixed: tuple[int, int] | None = None,
 ) -> tuple[torch.Tensor, dict]:
     """Which tokens of the ``concatenate_pairs`` rows, ``width`` wide, to forward so each prompt runs once, as indices
     into the flattened rows, and the attention plan of that row, from each pair's prompt, chosen row and rejected row
     length. A pair is its chosen row, then its rejected row from the last prompt token
-    on, which predicts the first rejected token; the rejected part reads the rest of the prompt in the chosen row."""
+    on, which predicts the first rejected token; the rejected part reads the rest of the prompt in the chosen row. A
+    ``pad`` above 0 adds a document of that many tokens after the pairs to the plan only; the caller forwards it. ``fixed`` as in
+    :func:`build_prefix_attention_plan`."""
     tokens, sequence_lengths, prefixes = [], [], []
     for pair, (prompt, chosen, rejected) in enumerate(lengths):
         shared = max(prompt - 1, 0)
@@ -205,6 +213,10 @@ def share_pair_prompts(
             torch.arange(chosen_start, chosen_start + chosen),
             torch.arange(rejected_start + shared, rejected_start + rejected),
         ]
-    return torch.cat(tokens), build_prefix_attention_plan(
-        sequence_lengths, prefixes, sliding_window=sliding_window, conv_kernel=conv_kernel
+    if pad:
+        sequence_lengths.append(pad)
+        prefixes.append((0, 0))
+    plan = build_prefix_attention_plan(
+        sequence_lengths, prefixes, sliding_window=sliding_window, conv_kernel=conv_kernel, fixed=fixed
     )
+    return torch.cat(tokens), plan

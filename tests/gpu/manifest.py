@@ -838,6 +838,9 @@ MANIFEST: dict[str, TestSpec] = {
         markers=("gpu", "core", "1gpu", "ep", "moe", *_family_markers(("gpt_oss", "qwen3_5_moe_text", "qwen3_moe"))),
         timeout=1500,
     ),
+    "parallelism/ep/test_ep_no_cpu_sync_sort.py": TestSpec(
+        nproc=1, markers=("gpu", "core", "1gpu", "ep", "moe", *_family_markers(("qwen3_moe",))), timeout=900
+    ),
     "parallelism/ep/test_ep_receive_counts.py": TestSpec(
         nproc=2,
         markers=("gpu", "core", "2gpu", "ep", "moe", *_family_markers(_TINY_MOE_FAMILIES)),

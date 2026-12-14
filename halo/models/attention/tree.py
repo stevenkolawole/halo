@@ -224,7 +224,7 @@ class _MergeAncestors(torch.autograd.Function):
 def _gather_form(interface, module, query, key, value, plan, part, **kwargs):
     """Keys are gathered once, so a token shared across calls still sums its gradient in fp32; a part with ``chunks``
     then attends one run of whole nodes per call."""
-    key, value = (GatherTokens.apply(states, part["k_index"], 2) for states in (key, value))
+    key, value = (GatherTokens.apply(states, part["k_index"], 2, part.get("k_live")) for states in (key, value))
     if "chunks" not in part:
         return interface(
             module,
@@ -284,8 +284,8 @@ def _split_form(module, query, key, value, plan, *, dropout=0.0, scaling=None, s
     index = part["q_index"]
     out_anc, lse_anc = varlen(
         q.index_select(0, index),
-        GatherTokens.apply(k, part["k_index"], 0),
-        GatherTokens.apply(v, part["k_index"], 0),
+        GatherTokens.apply(k, part["k_index"], 0, part.get("k_live")),
+        GatherTokens.apply(v, part["k_index"], 0, part.get("k_live")),
         cu_seqlens_q=part["cu_seqlens_q"],
         cu_seqlens_k=part["cu_seqlens_k"],
         return_lse=True,

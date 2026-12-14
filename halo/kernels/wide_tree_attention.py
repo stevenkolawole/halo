@@ -97,6 +97,12 @@ def key_ranges(first, last, seq, bq=TILE):
     return list(zip(starts, lo.tolist(), (hi + 1).tolist(), strict=False))
 
 
+def every_key_tile(seq, keys, bq=TILE):
+    """Per query tile, every key: the spans of a fixed-shape plan, read with no device sync and the same for every row of
+    a token bucket, so the calls can be captured. Exact: a tile outside a query's bounds adds p = 0 at alpha = 1."""
+    return [(start, 0, keys) for start in range(0, seq, bq)]
+
+
 class _FoldedIntervalAttention(torch.autograd.Function):
     @staticmethod
     def forward(ctx, q, k, v, first, last, sm_scale, bq, bk, ranges=None):
