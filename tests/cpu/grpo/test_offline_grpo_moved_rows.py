@@ -11,7 +11,7 @@ from transformers import modeling_flash_attention_utils as flash_utils
 from halo.data.collators.offline_grpo import REF_PER_TOKEN_LOGPS_COLUMN, OfflineGRPODataCollatorWithPadding
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.trainers.grpo.offline import trainer as trainer_module
-from halo.trainers.grpo.offline.moved_rows import move_rows, moved_rows
+from halo.trainers.grpo.offline.moved_rows import moved_rows
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 from tests.common.gloo import run_gloo_ranks
 from tests.common.offline_grpo import make_offline_tokenizer, offline_grpo_config, skewed_length_groups
@@ -73,7 +73,7 @@ def _rows(batch: dict[str, torch.Tensor]) -> list[tuple]:
 def _batches_rank(rank: int, ranks: int) -> None:
     for reference in (False, True):
         batch = _batch(LENGTHS, rank, reference=reference)
-        moved = move_rows(batch)
+        moved = moved_rows(batch)[0]
         assert moved.keys() == batch.keys()
         before, after = [None] * ranks, [None] * ranks
         dist.all_gather_object(before, _rows(batch))
@@ -88,7 +88,7 @@ def _batches_rank(rank: int, ranks: int) -> None:
             longest = int(moved[f"{side}_attention_mask"].sum(dim=1).max())
             assert moved[f"{side}_input_ids"].size(1) == max(longest, 1), "no column is all padding"
     batch = _batch(EQUAL, rank, reference=False)
-    assert move_rows(batch) is batch
+    assert moved_rows(batch)[0] is batch
 
 
 @pytest.mark.parametrize("ranks", [2, 4])
