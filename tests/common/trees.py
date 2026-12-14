@@ -74,8 +74,8 @@ def tree_columns(paths: list[list[int]], trained: list[list[bool]]) -> dict[str,
 
 
 def reference_varlen(calls: list[dict]):
-    """A flash varlen kernel in plain torch: per sequence a bottom-right causal/window softmax with the sink in the
-    normalizer; returns ``(out, lse)``."""
+    """A flash varlen kernel in plain torch: per sequence a bottom-right causal/window softmax, its scores softcapped
+    where asked, with the sink in the normalizer; returns ``(out, lse)``."""
 
     def varlen(
         q,
@@ -90,6 +90,7 @@ def reference_varlen(calls: list[dict]):
         softmax_scale,
         window_size=(None, None),
         learnable_sink=None,
+        softcap=0.0,
         dropout_p=0.0,
         deterministic=False,
         return_lse=False,
@@ -111,6 +112,8 @@ def reference_varlen(calls: list[dict]):
             keys = k[cu_seqlens_k[b] : cu_seqlens_k[b + 1]].repeat_interleave(group, dim=1)
             values = v[cu_seqlens_k[b] : cu_seqlens_k[b + 1]].repeat_interleave(group, dim=1)
             scores = torch.einsum("qhd,khd->hqk", queries, keys) * softmax_scale
+            if softcap:
+                scores = softcap * torch.tanh(scores / softcap)
             i = torch.arange(len(queries), device=q.device)[:, None] + len(keys) - len(queries)
             j = torch.arange(len(keys), device=q.device)[None, :]
             keep = torch.ones(len(queries), len(keys), dtype=torch.bool, device=q.device)

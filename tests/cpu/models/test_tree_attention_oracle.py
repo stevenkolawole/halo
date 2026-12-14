@@ -30,11 +30,15 @@ from halo.models.introspection.config_access import text_config
 from tests.common.tiny_models import (
     TINY_DENSE_ATTENTION_FAMILIES,
     TINY_DENSE_FAMILY,
+    TINY_GEMMA_FAMILY,
+    TINY_LLAMA4_FAMILY,
     TINY_MINISTRAL3_VLM_FAMILY,
     TINY_MOE_FAMILIES,
     TINY_MUSE_GLIMMER_FAMILY,
+    TINY_QWEN3_VL_FAMILY,
     TINY_QWEN35_DENSE_FAMILY,
     TINY_SLIDING_DENSE_FAMILIES,
+    TINY_UNWRAPPED_COMPOSITE_FAMILIES,
     TINY_UNWRAPPED_MOE_FAMILY,
     tiny_family_model,
 )
@@ -71,6 +75,14 @@ FAMILIES = {
     "qwen3_moe": (TINY_MOE_FAMILIES["qwen3_moe"], {"num_hidden_layers": 3}),
     "qwen3_5_text": (TINY_QWEN35_DENSE_FAMILY, {"num_hidden_layers": 4}),
     "qwen3_5_moe_text": (TINY_MOE_FAMILIES["qwen3_5_moe_text"], {"num_hidden_layers": 4}),
+    "gemma": (TINY_GEMMA_FAMILY, {}),
+    "gemma2": (TINY_DENSE_ATTENTION_FAMILIES["gemma2"], {"sliding_window": WINDOW}),
+    "gemma3_text": (TINY_DENSE_ATTENTION_FAMILIES["gemma3_text"], {"sliding_window": WINDOW}),
+    "llama4_text": (TINY_LLAMA4_FAMILY, {}),
+    "minimax_m3_vl_text": (TINY_UNWRAPPED_COMPOSITE_FAMILIES["minimax_m3_vl"], {}),
+    "qwen3_next": (TINY_MOE_FAMILIES["qwen3_next"], {"num_hidden_layers": 4}),
+    "qwen3_vl_text": (TINY_QWEN3_VL_FAMILY, {}),
+    "step3p5": (TINY_MOE_FAMILIES["step3p7"], {}),
 }
 # Every family under the split form with a reentrant checkpoint and the gather form with a non-reentrant one, and the
 # gather form's no-grad first pass of a reentrant checkpoint once.

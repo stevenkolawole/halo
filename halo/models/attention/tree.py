@@ -13,11 +13,16 @@ from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.integrations.flash_attention import get_target_dtype
 from transformers.models.cohere2 import modeling_cohere2
 from transformers.models.cohere2_moe import modeling_cohere2_moe
+from transformers.models.gemma import modeling_gemma
+from transformers.models.gemma2 import modeling_gemma2
+from transformers.models.gemma3 import modeling_gemma3
 from transformers.models.glm4_moe_lite import modeling_glm4_moe_lite
 from transformers.models.glm5_next import modeling_glm5_next
 from transformers.models.gpt_oss import modeling_gpt_oss
 from transformers.models.laguna import modeling_laguna
 from transformers.models.llama import modeling_llama
+from transformers.models.llama4 import modeling_llama4
+from transformers.models.minimax_m3_vl import modeling_minimax_m3_vl
 from transformers.models.ministral3 import modeling_ministral3
 from transformers.models.mistral import modeling_mistral
 from transformers.models.mistral4 import modeling_mistral4
@@ -30,6 +35,9 @@ from transformers.models.qwen3 import modeling_qwen3
 from transformers.models.qwen3_5 import modeling_qwen3_5
 from transformers.models.qwen3_5_moe import modeling_qwen3_5_moe
 from transformers.models.qwen3_moe import modeling_qwen3_moe
+from transformers.models.qwen3_next import modeling_qwen3_next
+from transformers.models.qwen3_vl import modeling_qwen3_vl
+from transformers.models.step3p7 import modeling_step3p7
 
 from halo.models.attention.backend_setup import WARMUP_MIN_SEQ_LEN, warm_fa4_kernels
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
@@ -114,6 +122,9 @@ _KIMI_DELTA_ATTENTION = _StatefulMixer(
 TREE_FAMILIES = {
     "cohere2": TreeFamily(modeling_cohere2),
     "cohere2_moe": TreeFamily(modeling_cohere2_moe),
+    "gemma": TreeFamily(modeling_gemma),
+    "gemma2": TreeFamily(modeling_gemma2),
+    "gemma3_text": TreeFamily(modeling_gemma3),
     "glm4_moe_lite": TreeFamily(modeling_glm4_moe_lite),
     "glm5_next_text": TreeFamily(
         modeling_glm5_next, _KIMI_DELTA_ATTENTION, sparse=modeling_glm5_next.Glm5NextTextAttention
@@ -121,6 +132,8 @@ TREE_FAMILIES = {
     "gpt_oss": TreeFamily(modeling_gpt_oss),
     "laguna": TreeFamily(modeling_laguna),
     "llama": TreeFamily(modeling_llama),
+    "llama4_text": TreeFamily(modeling_llama4),
+    "minimax_m3_vl_text": TreeFamily(modeling_minimax_m3_vl),
     "ministral3": TreeFamily(modeling_ministral3),
     "mistral": TreeFamily(modeling_mistral),
     "mistral4": TreeFamily(modeling_mistral4),
@@ -130,9 +143,12 @@ TREE_FAMILIES = {
     "olmo3": TreeFamily(modeling_olmo3),
     "qwen2": TreeFamily(modeling_qwen2),
     "qwen3": TreeFamily(modeling_qwen3),
-    "qwen3_moe": TreeFamily(modeling_qwen3_moe),
-    "qwen3_5_text": TreeFamily(modeling_qwen3_5, _GATED_DELTA_NET),
     "qwen3_5_moe_text": TreeFamily(modeling_qwen3_5_moe, _GATED_DELTA_NET),
+    "qwen3_5_text": TreeFamily(modeling_qwen3_5, _GATED_DELTA_NET),
+    "qwen3_moe": TreeFamily(modeling_qwen3_moe),
+    "qwen3_next": TreeFamily(modeling_qwen3_next, _GATED_DELTA_NET),
+    "qwen3_vl_text": TreeFamily(modeling_qwen3_vl),
+    "step3p5": TreeFamily(modeling_step3p7),
 }
 
 
