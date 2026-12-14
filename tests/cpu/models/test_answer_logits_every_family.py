@@ -12,6 +12,8 @@ from tests.common.tiny_models import TINY_FAMILY_ROSTER, tiny_family_model
 ROW = 16
 # Scattered answer positions, the row's last among them, as a flattened batch keeps them.
 KEPT = torch.tensor([2, 3, 4, 9, 10, 11, 15])
+# Remote code whose forward takes no ``logits_to_keep``; the trainers score every position there.
+KEEPS_EVERY_POSITION = frozenset({"bailing_moe"})
 
 
 def _grads(model) -> dict[str, torch.Tensor]:
@@ -22,7 +24,8 @@ def _grads(model) -> dict[str, torch.Tensor]:
 def test_kept_positions_give_the_full_forwards_logits_and_gradients(family):
     torch.manual_seed(0)
     model = tiny_family_model(TINY_FAMILY_ROSTER[family]).eval()
-    if not takes_logits_to_keep(model):
+    assert takes_logits_to_keep(model) is (family not in KEEPS_EVERY_POSITION)
+    if family in KEEPS_EVERY_POSITION:
         pytest.skip(f"{type(model).__name__}.forward takes no logits_to_keep, so the trainers keep every position")
     vocab = text_config(model.config).vocab_size
     input_ids = torch.randint(0, vocab, (1, ROW), generator=torch.Generator().manual_seed(1))
@@ -41,9 +44,9 @@ def test_kept_positions_give_the_full_forwards_logits_and_gradients(family):
     torch.testing.assert_close(kept, full, rtol=1e-5, atol=1e-6)
     assert not torch.allclose(kept[:-1], full[1:]), "neighbouring positions agree: the comparison is blind"
     assert kept_grads.keys() == full_grads.keys()
-    scale = max(grad.abs().max().item() for grad in full_grads.values())
     for name, grad in kept_grads.items():
-        assert (grad - full_grads[name]).abs().max().item() <= 1e-5 * scale, name
+        scale = full_grads[name].abs().max().item()
+        assert (grad - full_grads[name]).abs().max().item() <= 1e-5 * scale + 1e-12, name
 
 
 if __name__ == "__main__":

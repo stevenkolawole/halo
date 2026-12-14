@@ -719,10 +719,6 @@ def test_prompt_state_plans_are_refused_where_a_projection_convolves():
     reject_prompt_state_plans(tiny_family_model(TINY_DENSE_FAMILY).config)
 
 
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))
-
-
 def test_a_llama4_row_longer_than_its_attention_chunk_fails_loudly(tree, monkeypatch):
     """The tree plan has no chunked layout, so a chunk shorter than the row must stop the forward, not run unchunked."""
     _, _, columns = tree
@@ -732,3 +728,7 @@ def test_a_llama4_row_longer_than_its_attention_chunk_fails_loudly(tree, monkeyp
     _install(model, monkeypatch, "gather")
     with pytest.raises(ValueError, match="chunked attention"):
         _tree_forward(model, columns, **_plan(model, columns, "gather"))
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
