@@ -80,4 +80,4 @@ def test_wide_global_tree_calls_take_the_folded_kernel_on_hopper_only(monkeypatc
 
 
 if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
+    raise SystemExit(pytest.main([__file__, "-v"]))
