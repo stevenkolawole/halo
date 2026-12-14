@@ -15,7 +15,7 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-SMPO's preference pairs are forwarded as one row per batch without padding, through FlashAttention 2's varlen kernel, on Nemotron-H, which Halo kept padded. Its Mamba layers keep documents apart through seq_idx: causal_conv1d reads the markers, and on CUDA the chunked SSD scan runs through mamba_ssm's Triton kernels with seq_idx, vendored under halo/kernels/mamba_ssd (Apache-2.0) with only the code the scan runs; on CPU the torch scan runs the whole row at its own shapes with the state masked at each document boundary. The router's bias update counts trained tokens only. The changes sit in halo/trainers/preference (the row layout and the refusal rules), halo/models/families/nemotron_h.py (the scan), halo/kernels/mamba_ssd and halo/models/segment_markers.py; every change is on by default and the row config is unchanged.
+SMPO's preference pairs are forwarded as one row per batch without padding, through FlashAttention 2's varlen kernel, on Nemotron-H, which Halo kept padded. Its Mamba layers keep documents apart through seq_idx: causal_conv1d reads the markers, and on CUDA the chunked SSD scan runs through mamba_ssm's Triton kernels with seq_idx, vendored under halo/kernels/mamba_ssd (Apache-2.0) with only the code the scan runs; on CPU the torch scan runs the whole row at its own shapes with the state masked at each document boundary. Each pair's prompt is forwarded once: the attention layers read it through Halo's tree path, and each answer's Mamba layers continue from the prompt's last convolution inputs and its final scan state, so the prompt's gradient collects both answers. The router's bias update counts trained tokens only. The changes sit in halo/trainers/preference (the row layout and the refusal rules), halo/models/families/nemotron_h.py (the scan), halo/kernels/mamba_ssd and halo/models/segment_markers.py; every change is on by default and the row config is unchanged.
 
 ## Result
 
@@ -39,7 +39,7 @@ python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-sm
 
 ## Limits
 
-Measured at the row's one point only (seq 4k, batch 4). Each pair's prompt is still forwarded twice (no Mamba state fork). Not timed on B200 or B300. The vendored Triton kernels add about 2,050 lines of code.
+Measured at the row's one point only (seq 4k, batch 4). Not timed on B200 or B300. The vendored Triton kernels add about 2,050 lines of code.
 
 ## Acknowledgment
 
