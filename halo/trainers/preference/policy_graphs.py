@@ -1,0 +1,269 @@
+"""SMPO's policy passes over rows padded to fixed buckets, replayed from CUDA graphs: the trained forward and its
+backward through one pair of graphs per bucket. The backward graph hands each parameter the gradient it wrote in the
+graph pool, so a replay writes the memory the optimizer reads."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable
+from contextlib import nullcontext
+from dataclasses import dataclass
+from typing import Any, Literal
+
+import torch
+import torch.nn as nn
+
+from halo.trainers.preference.reference_graphs import call_signature, distinct_tensors
+
+logger = logging.getLogger(__name__)
+
+# ``padded`` pads the rows and keeps the gradient buffers without capturing: the CPU form of ``captured``.
+PolicyGraphMode = Literal["off", "padded", "captured"]
+
+
+class GradientBuffers:
+    """One gradient buffer per trained parameter, kept across steps. Attached and zeroed where a step's backward starts
+    with no gradient, so autograd adds into them (0 + g is g) in place of allocating a new gradient each step; a step
+    of a gradient accumulation window that already holds them keeps adding."""
+
+    def __init__(self, parameters: list[nn.Parameter]):
+        self.parameters = parameters
+        self.buffers = [torch.zeros_like(parameter) for parameter in parameters]
+
+    def attach(self, owned: frozenset[int] = frozenset()) -> None:
+        """``owned``: ids of the parameters whose gradients the captured graphs hand over; they keep no buffer."""
+        attached = [(p, b) for p, b in zip(self.parameters, self.buffers, strict=True) if id(p) not in owned]
+        if all(parameter.grad is buffer for parameter, buffer in attached):
+            return
+        if any(parameter.grad is not None for parameter in self.parameters):
+            raise RuntimeError(
+                "Policy graphs add the policy's gradients into its own buffers, but a step began with "
+                "gradients of another origin. Clear them (zero_grad) between steps."
+            )
+        torch._foreach_zero_([buffer for _, buffer in attached])
+        for parameter, buffer in attached:
+            parameter.grad = buffer
+
+
+@dataclass
+class _Pair:
+    forward_graph: torch.cuda.CUDAGraph
+    backward_graph: torch.cuda.CUDAGraph
+    inputs: list[torch.Tensor]  # one static tensor per distinct tensor argument, the embeddings among them
+    embeddings: torch.Tensor  # the static leaf the forward graph reads its input from
+    hidden: torch.Tensor  # the forward graph's output
+    grad: torch.Tensor  # the backward graph's incoming gradient
+    output_type: type
+    # With pool_gradients: each parameter with the pool tensor the backward graph writes its gradient to.
+    gradients: tuple[tuple[nn.Parameter, torch.Tensor], ...] = ()
+    pending: bool = False  # a replayed forward whose backward has not run: its activations live in the static pool
+
+
+class _Replay(torch.autograd.Function):
+    """The decoder between its input embeddings and its last hidden state, as a pair of graphs; the parameters'
+    gradients are added inside the backward graph, the embeddings' gradient is handed on."""
+
+    @staticmethod
+    def forward(ctx, pair: _Pair, embeddings: torch.Tensor) -> torch.Tensor:
+        if pair.pending:
+            raise RuntimeError(
+                "A captured policy forward replayed twice before its backward: the second replay would overwrite the "
+                "activations the first one's backward reads."
+            )
+        pair.pending = True
+        pair.embeddings.detach().copy_(embeddings)
+        pair.forward_graph.replay()
+        ctx.pair = pair
+        return pair.hidden.detach()
+
+    @staticmethod
+    def backward(ctx, grad: torch.Tensor):
+        pair: _Pair = ctx.pair
+        pair.grad.copy_(grad)
+        pair.backward_graph.replay()
+        pair.pending = False
+        for parameter, gradient in pair.gradients:
+            if parameter.grad is gradient:
+                raise RuntimeError(
+                    "A replay hands its gradients over whole, but a parameter still holds the last replay's: "
+                    "gradients cannot accumulate across replays."
+                )
+            if parameter.grad is not None:  # a gradient that reached it outside the graph first
+                gradient.add_(parameter.grad)
+            parameter.grad = gradient
+        return None, pair.embeddings.grad
+
+
+class CapturedTrainingForwards:
+    """A decoder's trained forward replayed from CUDA graphs, one pair of graphs per call signature, captured while
+    :attr:`capturing` is set; a pass without gradients runs eagerly. A trained pair replays at its call signature
+    whatever layers the step checkpoints: its activations live in the pool, sized when it was captured. Token ids are
+    embedded eagerly first, so the graphs start at the embeddings and the embedding's sparse backward stays outside
+    them. A replay's outputs live in the pool until the next replay of the same kind."""
+
+    def __init__(self, decoder: nn.Module, forward: Callable):
+        self._decoder = decoder
+        self._forward = forward
+        self._pairs: dict[tuple, _Pair] = {}
+        self._missed: set[tuple | None] = set()
+        self._failed: set[tuple] = set()
+        self._pool: tuple | None = None
+        self._stream: torch.cuda.Stream | None = None
+        self.capturing = False
+        # Under ``lazy``, a trained call whose signature (its bucket) has no pair yet is captured in
+        # the step itself, then replayed for that step, up to ``max_pairs`` pairs.
+        self.lazy = False
+        # Set by the trainer each step: the gradient buffers are attached and the gathered weights sit where the graphs
+        # were captured. Until then every call runs eagerly.
+        self.ready = True
+        # Set by the trainer around a step's call: held only where that call captures or runs eagerly. A replay keeps the
+        # layers its pair was captured with, so the context's per-step work (SMPO's kept-layer forecast) is skipped there.
+        self.unreplayed_context: Callable[[], Any] = nullcontext
+        self.max_pairs = 64
+        # Whether the pairs add their gradients into fixed buffers, and the ids of the parameters they hand them over for.
+        self.pool_gradients = False
+        self.owned: frozenset[int] = frozenset()
+        self.replays = 0
+        self.eager_calls = 0
+
+    @property
+    def trained_graph_count(self) -> int:
+        return len(self._pairs)
+
+    def __call__(self, *args, **kwargs):
+        if not self.ready or not torch.is_grad_enabled():
+            return self._forward(*args, **kwargs)
+        if args or kwargs.get("input_ids") is None and kwargs.get("inputs_embeds") is None:
+            return self._eager(None, args, kwargs)
+        if kwargs.get("input_ids") is not None:
+            kwargs = dict(kwargs) | {
+                "input_ids": None,
+                "inputs_embeds": self._decoder.get_input_embeddings()(kwargs["input_ids"]),
+            }
+        key = self._key(kwargs)
+        pair = self._pairs.get(key) if key is not None else None
+        if pair is None:
+            if (
+                key is not None
+                and key not in self._failed
+                and (self.capturing or self.lazy and len(self._pairs) < self.max_pairs)
+            ):
+                try:
+                    with self.unreplayed_context():
+                        pair = self._capture(key, kwargs)
+                    return self._replay(pair, kwargs)
+                except Exception:  # noqa: BLE001 -- a signature that cannot be captured runs eagerly from then on
+                    self._failed.add(key)
+                    logger.exception("Capturing a trained policy pass failed; its call signature runs eagerly.")
+                    torch.cuda.synchronize()
+            with self.unreplayed_context():
+                return self._eager(key, args, kwargs)
+        return self._replay(pair, kwargs)
+
+    def clear_pending(self) -> None:
+        """Forget replayed forwards whose backward never ran (the warm-up's, which only capture)."""
+        for pair in self._pairs.values():
+            pair.pending = False
+
+    def _replay(self, pair: _Pair, kwargs: dict):
+        self.replays += 1
+        for static, given in zip(pair.inputs, distinct_tensors((), kwargs), strict=True):
+            if static is not pair.embeddings:
+                static.copy_(given)
+        return pair.output_type(last_hidden_state=_Replay.apply(pair, kwargs["inputs_embeds"]))
+
+    def _eager(self, key: tuple | None, args: tuple, kwargs: dict):
+        self.eager_calls += 1
+        if key not in self._missed:
+            self._missed.add(key)
+            logger.warning("A trained policy pass ran eagerly: no CUDA graph was captured for its call signature.")
+        return self._forward(*args, **kwargs)
+
+    def _key(self, kwargs: dict) -> tuple | None:
+        signature = call_signature((), kwargs)
+        if signature is None:
+            return None
+        return signature, self._decoder.training
+
+    def _capture(self, key: tuple, kwargs: dict):
+        """A local forward and backward on the capture stream first (loading and tuning the kernels of both; its
+        gradients add zero, the incoming gradient being zero), then the forward and the backward captured on tensors of
+        their own. The caller then replays the new pair on its own tensors, so the call returns its real output and its
+        backward its real gradients."""
+        stream = self._stream
+        if stream is None:
+            stream = torch.cuda.Stream()
+            self._pool, self._stream = torch.cuda.graph_pool_handle(), stream
+        current = torch.cuda.current_stream()
+        stream.wait_stream(current)
+        given = distinct_tensors((), kwargs)
+        # Tensors of their own: fla memoizes its chunk offsets by the identity of cu_seqlens.
+        inputs = [tensor.detach().clone() for tensor in given]
+        static = {id(tensor): copy for tensor, copy in zip(given, inputs, strict=True)}
+        embeddings = static[id(kwargs["inputs_embeds"])].requires_grad_()
+        static_kwargs = {
+            name: static.get(id(value), value) if isinstance(value, torch.Tensor) else value
+            for name, value in kwargs.items()
+        }
+        with torch.cuda.stream(self._stream):
+            # On the caller's tensors: fla memoizes chunk offsets by the identity of cu_seqlens, so a warm-up on the
+            # static ones would leave the capture with no kernel for them and every replay on this row's offsets.
+            warm_kwargs = kwargs | {"inputs_embeds": kwargs["inputs_embeds"].detach().clone().requires_grad_()}
+            warm = self._forward(**warm_kwargs)
+            torch.autograd.backward(warm.last_hidden_state, torch.zeros_like(warm.last_hidden_state))
+        current.wait_stream(self._stream)
+        forward_graph, backward_graph = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
+        # thread_local: the dataloader's pinning thread may call CUDA while this thread captures.
+        with torch.cuda.graph(forward_graph, pool=self._pool, stream=self._stream, capture_error_mode="thread_local"):
+            outputs = self._forward(**static_kwargs)
+        hidden = outputs.last_hidden_state
+        extra = [name for name, value in outputs.items() if name != "last_hidden_state" and value is not None]
+        if extra:
+            raise RuntimeError(f"The policy decoder returns {extra} beside its last hidden state; it cannot replay.")
+        grad = torch.zeros_like(hidden)
+        trained = [parameter for parameter in self._decoder.parameters() if parameter.requires_grad]
+        held = [parameter.grad for parameter in trained] if self.pool_gradients else []
+        if self.pool_gradients:
+            # Each gradient the capture makes then lands in a pool tensor of its own, which a replay rewrites whole.
+            for parameter in trained:
+                parameter.grad = None
+        with torch.cuda.graph(backward_graph, pool=self._pool, stream=self._stream, capture_error_mode="thread_local"):
+            torch.autograd.backward(hidden, grad)
+        if embeddings.grad is None:
+            raise RuntimeError("The captured policy backward gave its input embeddings no gradient.")
+        gradients = ()
+        if self.pool_gradients:
+            gradients = tuple((p, p.grad) for p in trained if p.grad is not None)
+            for parameter, before in zip(trained, held, strict=True):
+                parameter.grad = None if parameter.grad is not None else before
+            owned = frozenset(id(parameter) for parameter, _ in gradients)
+            if self.owned and owned != self.owned:
+                raise RuntimeError(
+                    "A captured policy backward wrote gradients to other parameters than earlier pairs."
+                )
+            self.owned = owned
+        pair = _Pair(forward_graph, backward_graph, inputs, embeddings, hidden, grad, type(outputs), gradients)
+        self._pairs[key] = pair
+        return pair
+
+
+def install_policy_graphs(module: nn.Module) -> CapturedTrainingForwards:
+    """Replays ``module``, the policy's decoder, from graphs."""
+    forwards = CapturedTrainingForwards(module, module.forward)
+    module.forward = forwards
+    return forwards
+
+
+def policy_graph_refusal(model: nn.Module, parallelism_config: Any, args: Any) -> str | None:
+    """Why the policy's passes cannot replay from graphs on one card, or ``None``: the kernel shapes must stay fixed."""
+    config = model.config.get_text_config() if hasattr(model.config, "get_text_config") else model.config
+    for name in ("num_experts", "num_local_experts", "n_routed_experts", "moe_num_experts"):
+        if getattr(config, name, None):
+            return f"the model routes tokens to experts ({name}={getattr(config, name)}), so its kernel shapes change"
+    for name in ("ep_size", "cp_size", "tp_size", "expert_tp_size", "pp_size"):
+        size = getattr(parallelism_config, name, 1) or 1
+        if size > 1:
+            return f"{name}={size}: only plain data parallelism keeps the policy's kernels fixed"
+    if getattr(args, "use_peft", False) or hasattr(model, "peft_config"):
+        return "an adapter model switches adapters between passes"
+    return None

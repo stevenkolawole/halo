@@ -20,8 +20,13 @@ from halo.models.introspection.config_access import config_sources, model_type_m
 from halo.models.moe.family_specs import find_moe_family_spec_for_config
 from halo.runtime.ranks import is_global_main_process
 
+if is_flash_linear_attention_available():  # fla is installed only where GatedDeltaNet runs
+    from fla.ops.utils import prepare_chunk_indices
+
 logger = logging.getLogger(__name__)
 
+# fla's chunk length for the gated delta rule, which transformers' GatedDeltaNet layers leave at its default.
+GATED_DELTA_CHUNK_SIZE = 64
 # A script refuses before the model load and the collator again after it.
 _crossing_allowed_warned: set[tuple[str | None, str]] = set()
 
@@ -56,19 +61,19 @@ _PACKING_MEASURED_DENSE_MODEL_TYPES = frozenset(
 
 # transformers' own predicates selecting its segment-aware GatedDeltaNet kernels (a bare ``find_spec`` would drop the
 # ``fla>=0.2.2`` floor and the CUDA-capable-torch conjunct); the torch fallbacks ignore the markers.
-GDN_SEGMENT_AWARE_BACKENDS = (
-    ("causal_conv1d", is_causal_conv1d_available),
-    ("fla>=0.2.2", is_flash_linear_attention_available),
-)
+SEQ_IDX_CONV_BACKEND = ("causal_conv1d", is_causal_conv1d_available)
+GDN_SEGMENT_AWARE_BACKENDS = (SEQ_IDX_CONV_BACKEND, ("fla>=0.2.2", is_flash_linear_attention_available))
 
 
 @dataclass(frozen=True)
 class SegmentMarkers:
     """``seq_idx``: the per-token document index (LFM2 ShortConv, the GatedDeltaNet conv). ``cu_seq_lens``: the varlen
-    set (GatedDeltaNet's chunked delta rule; flash attention consumes it too)."""
+    set (GatedDeltaNet's chunked delta rule; flash attention consumes it too). ``chunk_indices``: fla's chunk table for
+    that set, which fla otherwise derives from the device copy with a host read."""
 
     seq_idx: bool = False
     cu_seq_lens: bool = False
+    chunk_indices: bool = False
 
 
 def has_dense_packing_leak(model_config) -> bool:
@@ -170,6 +175,13 @@ def reject_compressed_kv_rows(model_config, mode: str) -> None:
     )
 
 
+def has_segment_aware_kernels(model_config) -> bool:
+    """Whether this host runs the kernels that keep a multi-document row's stateful layers apart: GatedDeltaNet's two,
+    or the conv a ``seq_idx`` family (Nemotron-H's Mamba, LFM2's ShortConv) reads its markers through."""
+    backends = GDN_SEGMENT_AWARE_BACKENDS if has_gated_delta_net_layers(model_config) else (SEQ_IDX_CONV_BACKEND,)
+    return all(is_available() for _, is_available in backends)
+
+
 def require_segment_aware_kernels(model_config, mode: str) -> None:
     if not has_gated_delta_net_layers(model_config):
         return
@@ -218,11 +230,6 @@ def document_starts(seq_idx: torch.Tensor | None, batch: int, length: int, devic
     return starts.cummax(dim=1).values
 
 
-def flattened_document_positions(attention_mask: torch.Tensor) -> torch.Tensor:
-    """Each row's real tokens become one document, counted from 0 wherever the row's padding sat."""
-    return (attention_mask.cumsum(dim=1) - 1)[attention_mask.bool()].unsqueeze(0)
-
-
 def positions_restart(position_ids: torch.Tensor) -> bool:
     """transformers' own test for a packed row (``_is_packed_sequence``), where its flash path goes varlen."""
     return bool((position_ids[..., 1:] == 0).any())
@@ -244,7 +251,17 @@ def segment_marker_kwargs(position_ids: torch.Tensor, markers: SegmentMarkers) -
         cu_seq_lens = torch.cat([starts, starts.new_tensor([positions.numel()])]).to(torch.int32)
         kwargs["cu_seq_lens_q"] = kwargs["cu_seq_lens_k"] = cu_seq_lens
         kwargs["max_length_q"] = kwargs["max_length_k"] = int(cu_seq_lens.diff().max())
+        if markers.chunk_indices:
+            kwargs["chunk_indices"] = prepare_chunk_indices(cu_seq_lens, GATED_DELTA_CHUNK_SIZE)
     return kwargs
+
+
+def send_marker_kwargs(kwargs: dict[str, torch.Tensor | int], device: torch.device) -> dict[str, torch.Tensor | int]:
+    """Markers built on the host, copied to ``device`` without a sync; the q and k entries of the varlen set stay one
+    tensor."""
+    tensors = {id(value): value for value in kwargs.values() if isinstance(value, torch.Tensor)}
+    on_device = {key: tensor.to(device, non_blocking=True) for key, tensor in tensors.items()}
+    return {key: on_device.get(id(value), value) for key, value in kwargs.items()}
 
 
 def single_row_varlen_kwargs(batch: Mapping[str, Any]) -> dict[str, torch.Tensor | int]:
@@ -264,11 +281,7 @@ def packed_row_segment_kwargs(position_ids: torch.Tensor, markers: SegmentMarker
     host = position_ids.cpu()
     if not positions_restart(host):
         return {}
-    kwargs = segment_marker_kwargs(host, markers)
-    # The q and k entries of the varlen set are one tensor, copied once.
-    tensors = {id(value): value for value in kwargs.values() if isinstance(value, torch.Tensor)}
-    on_device = {key: tensor.to(position_ids.device, non_blocking=True) for key, tensor in tensors.items()}
-    return {key: on_device.get(id(value), value) for key, value in kwargs.items()}
+    return send_marker_kwargs(segment_marker_kwargs(host, markers), position_ids.device)
 
 
 def packed_row_varlen_kwargs(position_ids: torch.Tensor) -> dict[str, torch.Tensor | int]:

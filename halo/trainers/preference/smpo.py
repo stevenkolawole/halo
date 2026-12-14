@@ -12,11 +12,15 @@
 """SMPO: reference-free margin loss plus an optional SFT term. EP/CP/TP and PP (:class:`SMPOPipelineLoss`). ``is_vlm``
 takes raw message rows plus ``images``, processed in the collator, and excludes ``padding_free``, CP and PP."""
 
+import dataclasses
 import logging
 from collections.abc import Callable
+from contextlib import nullcontext
+from functools import partial
 from typing import Any, Literal
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 from datasets import Dataset, IterableDataset
 from transformers import (
@@ -38,29 +42,56 @@ from halo.data.pipeline.preferences import VLM_SMPO_FEATURES, tokenize_preferenc
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds
 from halo.distributed.parallelism_config import ParallelismConfig
-from halo.kernels.logprobs import LABEL_IGNORE_INDEX, next_token_logprobs, token_logprobs
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX, next_token_logprobs, selective_logprobs
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
-from halo.models.attention.selection import effective_attn_implementation, is_flash_attn_implementation
-from halo.models.segment_markers import (
-    SegmentMarkers,
-    document_ids,
-    flattened_document_positions,
-    segment_marker_kwargs,
-    segment_markers_for,
-)
-from halo.runtime.ranks import is_global_main_process
+from halo.models.attention.layout import has_gated_delta_net_layers
+from halo.models.attention.selection import effective_attn_implementation
+from halo.models.capabilities import supports_kept_layers
+from halo.models.introspection.unwrapping import base_transformers_model
+from halo.models.kept_layers import CUDA_MEMORY, DeviceMemory, KeptLayers
+from halo.models.moe.balancing import expert_load_token_weights
+from halo.models.segment_markers import SegmentMarkers
+from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.loop.evaluation import split_rows_head, split_rows_mean
 from halo.trainers.metrics.stored_metrics import StoredMetricsMixin
 from halo.trainers.parallelism.pipeline_loss_adapter import PipelineLossAdapter
+from halo.trainers.preference.moved_pairs import MovedPairs, move_pairs
+from halo.trainers.preference.pair_rows import (
+    FlatRow,
+    flat_row_markers,
+    flatten_pairs,
+    log_flattening,
+    log_varlen,
+    resolve_prompt_sharing,
+    set_attention,
+    takes_logits_to_keep,
+    varlen_in_place_of_sdpa,
+)
+from halo.trainers.preference.policy_graphs import (
+    CapturedTrainingForwards,
+    GradientBuffers,
+    PolicyGraphMode,
+    install_policy_graphs,
+    policy_graph_refusal,
+)
 from halo.trainers.preference.preference_rules import (
+    find_flattening_refusal,
     reject_smpo_options,
     reject_smpo_pp_options,
     reject_smpo_vlm_options,
 )
+from halo.trainers.preference.prepared_rows import (
+    PREPARED_ROW_KEY,
+    GraphedRowPlan,
+    PreparedRowCollator,
+    build_graphed_row,
+    received_row,
+)
+from halo.trainers.preference.reference_graphs import resolve_bucket_granularity, synthetic_bucket_rows
 from halo.trainers.preference.smpo_objective import (
     SMPOObjective,
     SMPOStepConstants,
@@ -139,6 +170,18 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
     LOSS_IS_OWN_MEAN = True
     # chosen ⧺ rejected ride one forward, so every MoE layer sees twice the collator's rows.
     FORWARD_ROWS_PER_EXAMPLE = 2
+    _supports_expert_placement = True
+    # kept_layers_per_step: built at the first training step, when the model holds its sharded weights.
+    _kept_layers: KeptLayers | None = None
+    _kept_layers_memory: DeviceMemory = CUDA_MEMORY
+    _kept_count: int | None = None
+    _keeps_layers = False
+    # Policy graphs: the flattened row padded to a bucket, the decoder replayed from CUDA graphs under ``captured``,
+    # the gradients added into fixed buffers.
+    _policy_graph_mode: PolicyGraphMode = "off"
+    _policy_forwards: CapturedTrainingForwards | None = None
+    _stepped_on_worker_row = False
+    _gradient_buffers: GradientBuffers | None = None
 
     def __init__(
         self,
@@ -184,6 +227,30 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
             model=model,
         )
         model = dist_kwargs.pop("model")
+        # Unset padding_free: joined rows take FlashAttention 2's varlen kernel where the config asks for SDPA.
+        varlen = args.padding_free is None and varlen_in_place_of_sdpa([model])
+        self._flattens_rows = self._resolve_flattening(model, args, data_collator)
+        if varlen and not self._flattens_rows:  # the rows stay padded, so SDPA serves them as the config asked
+            set_attention([model], "sdpa")
+        elif varlen:
+            log_varlen("SMPO")
+            self._segment_markers = flat_row_markers(base_transformers_model(model).config)
+        # padding_free: true is the plain flattened batch, also for models not verified for the rest.
+        chose_flattening = args.padding_free is None and self._flattens_rows
+        self._shares_prompts = chose_flattening and resolve_prompt_sharing("SMPO", model, args)
+        self._keeps_answer_logits = chose_flattening and takes_logits_to_keep(model)
+        # Verified for full weights, with every expert on each rank or all ranks in one expert group. With one pair per
+        # rank there is nothing to even out.
+        self._moves_pairs = (
+            self._shares_prompts
+            and is_multi_rank_run()
+            and args.per_device_train_batch_size > 1
+            and self.parallelism_config.ep_group_size in (1, dist.get_world_size())
+            and self.parallelism_config.expert_tp_size == 1
+            and not hasattr(model, "peft_config")
+        )
+        if self._moves_pairs and is_global_main_process():
+            logger.info("SMPO evens out pairs across ranks: a pair may be forwarded away from the rank that owns it.")
         reject_cp_packed_collator(data_collator, is_cp_mode=self.parallelism_config.is_cp_mode)
 
         if data_collator is None and self.is_vlm:
@@ -215,7 +282,16 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
             **dist_kwargs,
         )
         self.model.add_model_tags(self._tag_names)
+        # Expert parallelism takes over checkpointing in _configure_distributed_modes and clears
+        # args.gradient_checkpointing, so kept layers read the value the run was configured with.
+        self._checkpoints_layers = bool(self.args.gradient_checkpointing)
         self._configure_distributed_modes()
+        self._keeps_layers = self._resolve_kept_layers(model, args)
+        self._policy_graph_mode = self._resolve_policy_graphs(args)
+        if self._policy_graph_mode != "off":
+            self.data_collator = PreparedRowCollator(self.data_collator, self._graphed_row_plan(self.model))
+            if is_global_main_process():
+                logger.info("SMPO builds its graphed rows in the dataloader workers.")
 
     def compute_loss(
         self,
@@ -315,6 +391,14 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
     ) -> dict[str, torch.Tensor]:
         """One forward over the chosen ⧺ rejected concat. ``real_pairs`` supervises only the batch's first pairs, since
         the rest pad the split's final round; ``None`` supervises every pair."""
+        prepared = batch.get(PREPARED_ROW_KEY)
+        if prepared is not None:
+            if real_pairs is None and self._graphs_this_pass(model):
+                if not self._stepped_on_worker_row and is_global_main_process():
+                    logger.info("SMPO steps on a row built in a dataloader worker.")
+                self._stepped_on_worker_row = True
+                return self._forward_flat_row(model, received_row(prepared), batch["prompt_input_ids"].size(0))
+            batch = {key: value for key, value in batch.items() if key != PREPARED_ROW_KEY}
         concat_batch = concatenate_pairs(batch, self.pad_token_id, self.parallelism_config.cp_size)
         num_chosen = concat_batch["num_chosen"]
         device = model.device if hasattr(model, "device") else next(model.parameters()).device
@@ -332,13 +416,14 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
             if key not in ("input_ids", "attention_mask", "labels", "num_chosen")
         }
 
-        if self.args.padding_free:
+        if self._flattens_rows:
             if vision_inputs:
                 raise ValueError(
                     "padding_free received a batch carrying vision tensors "
                     f"({sorted(vision_inputs)}) — VLM SMPO does not support padding_free."
                 )
-            return self._forward_padding_free(model, input_ids, attention_mask, labels, num_chosen)
+            prompt_mask = batch["prompt_attention_mask"].to(device)
+            return self._forward_padding_free(model, input_ids, attention_mask, labels, num_chosen, prompt_mask)
 
         cp_config = self.cp_config
         logits = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False, **vision_inputs).logits
@@ -393,17 +478,27 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
                 allow_cross_document_linear_attention=args.allow_cross_document_linear_attention,
                 keeps_packed_rows=False,
                 varlen_rows=True,
+                flex_document_rows=True,
             )
-        # position_ids alone keep the padding-free row's documents apart in attention; these are the
-        # segment markers this family's conv / linear-attention mixers read on top. A flash backend takes the
-        # varlen set too, which every attention layer would otherwise derive from position_ids, each a host read.
-        markers = segment_markers_for(model.config)
-        self._segment_markers = SegmentMarkers(
-            seq_idx=markers.seq_idx,
-            cu_seq_lens=markers.cu_seq_lens
-            or is_flash_attn_implementation(effective_attn_implementation(model.config)),
-        )
+        self._segment_markers = flat_row_markers(model.config)
         return model
+
+    def _resolve_flattening(self, model: nn.Module, args: SMPOConfig, data_collator: DataCollator | None) -> bool:
+        """``padding_free`` as set; unset, whether this run is verified to train a flattened batch as it trains a padded
+        one."""
+        if args.padding_free is not None:
+            return args.padding_free
+        refusal = find_flattening_refusal(
+            model,
+            args,
+            self.parallelism_config,
+            is_vlm=self.is_vlm,
+            data_collator=data_collator,
+            allow_stateful_layers=True,
+            allow_flex_document_rows=True,
+        )
+        log_flattening("SMPO", refusal)
+        return refusal is None
 
     def _prepare_dataset(
         self,
@@ -479,46 +574,198 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         attention_mask: torch.Tensor,
         labels: torch.Tensor,
         num_chosen: int,
+        prompt_mask: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
-        """The concat flattened to ``[1, total_non_pad_tokens]``: each row becomes one document whose
-        ``position_ids`` restart at 0, with the family's segment markers for mixers that read them."""
-        flat_input_ids = input_ids[attention_mask.bool()].unsqueeze(0)
-        flat_labels = labels[attention_mask.bool()].unsqueeze(0)
-        position_ids = flattened_document_positions(attention_mask)
+        """The concat forwarded as one row (:func:`flatten_pairs`)."""
+        lengths = moved = None
+        if self._shares_prompts:
+            lengths = torch.stack([prompt_mask.sum(dim=1), *attention_mask.sum(dim=1).chunk(2)], dim=1)
+            if self._moves_pairs and torch.is_grad_enabled():
+                lengths, moved = move_pairs(input_ids, labels, lengths, self._train_batch_size)
+            else:
+                lengths = lengths.tolist()
+            if moved is not None:
+                input_ids, labels, lengths = moved.input_ids, moved.labels, moved.lengths
+        if self._graphs_this_pass(model):
+            row = build_graphed_row(input_ids, attention_mask, labels, self._graphed_row_plan(model))
+        else:
+            row = flatten_pairs(
+                input_ids,
+                attention_mask,
+                labels,
+                lengths,
+                config=self._base_model(model).config,
+                markers=self._segment_markers,
+                scored_only=self._keeps_answer_logits,
+            )
+        return self._forward_flat_row(model, row, num_chosen, moved)
 
-        flat_logits = model(
-            input_ids=flat_input_ids,
-            position_ids=position_ids,
-            use_cache=False,
-            **segment_marker_kwargs(position_ids, self._segment_markers),
-        ).logits
+    def _graphs_this_pass(self, model: nn.Module) -> bool:
+        return self._policy_graph_mode != "off" and model.training and torch.is_grad_enabled()
 
-        token_logps, loss_mask = token_logprobs(flat_logits, flat_labels)
-        # A document's first token is not predicted from inside its document.
-        flat_mask = loss_mask[0] & (position_ids[0, 1:] != 0)
-        flat_logps = token_logps[0].masked_fill(~flat_mask, 0)
+    def _graphed_row_plan(self, model: nn.Module) -> GraphedRowPlan:
+        return GraphedRowPlan(self.pad_token_id, self._base_model(model).config, self._row_markers())
+
+    def _forward_flat_row(
+        self, model: nn.Module, row: FlatRow, num_chosen: int, moved: MovedPairs | None = None
+    ) -> dict[str, torch.Tensor]:
+        """The flattened row forwarded, its log-probabilities sent back to the ranks that own their pairs (``moved``),
+        clipped and summed per sequence."""
+        targets, sequence, forward_kwargs = row.targets, row.sequence, row.forward_kwargs
+        graphed = self._graphs_this_pass(model)
+        if graphed:
+            self._prepare_policy_graphs(model, 2 * num_chosen)
+        sizes = (int(forward_kwargs["input_ids"].numel()), int(targets.numel()))
+        keeping = partial(self._keeping_layers, model, sizes)
+        forwards = self._policy_forwards if graphed else None
+        if forwards is not None and forwards.ready:
+            # Graphs run on one rank only, so the forecast's collective is not skipped on any peer.
+            forwards.unreplayed_context, keeping = keeping, nullcontext
+        try:
+            with expert_load_token_weights(row.prompt_weights), keeping():
+                flat_logits = model(**forward_kwargs, use_cache=False).logits
+        finally:
+            if forwards is not None:
+                forwards.unreplayed_context = nullcontext
+
+        flat_mask = targets != LABEL_IGNORE_INDEX
+        flat_logps = selective_logprobs(flat_logits, targets.masked_fill(~flat_mask, 0).unsqueeze(0))[0]
+        flat_logps = flat_logps.masked_fill(~flat_mask, 0)
+        if moved is not None:
+            flat_logits, flat_logps, flat_mask, sequence = moved.return_home(
+                flat_logits, flat_logps, sequence, row.column
+            )
         flat_nll = -flat_logps
 
-        shift_seq_idx = document_ids(position_ids[0])[1:]
-        is_chosen = shift_seq_idx < num_chosen
+        is_chosen = sequence < num_chosen
         flat_logps = self.objective.clip_log_probs(flat_logps, flat_mask, is_chosen)
 
         # Scatter-adds over the masked values: nonzero() would sync.
         num_seqs = 2 * num_chosen
-        logp_sums = flat_logps.new_zeros(num_seqs).scatter_add_(0, shift_seq_idx, flat_logps)
-        token_counts = flat_logps.new_zeros(num_seqs).scatter_add_(0, shift_seq_idx, flat_mask.to(flat_logps.dtype))
+        logp_sums = flat_logps.new_zeros(num_seqs).scatter_add_(0, sequence, flat_logps)
+        token_counts = flat_logps.new_zeros(num_seqs).scatter_add_(0, sequence, flat_mask.to(flat_logps.dtype))
         # padding_free is refused under CP, so these means are rank-local.
         seq_logps = cp_global_mean(logp_sums, token_counts, None)
 
-        shift_logits_flat = flat_logits[0, :-1]
         chosen_valid, rejected_valid = flat_mask & is_chosen, flat_mask & ~is_chosen
         return _side_statistics(
             seq_logps,
             num_chosen,
             None,
-            chosen=(shift_logits_flat, chosen_valid, flat_nll * chosen_valid),
-            rejected=(shift_logits_flat, rejected_valid, flat_nll * rejected_valid),
+            chosen=(flat_logits[0], chosen_valid, flat_nll * chosen_valid),
+            rejected=(flat_logits[0], rejected_valid, flat_nll * rejected_valid),
         )
+
+    def _resolve_kept_layers(self, model: nn.Module, args: SMPOConfig) -> bool:
+        """Unset: on where pairs flatten under checkpointing on a GPU, for a model whose capabilities take kept layers.
+        Set, taken as given where it can run."""
+        able = bool(self._flattens_rows and self._checkpoints_layers and self.parallelism_config.pp_size == 1)
+        wanted = args.kept_layers_per_step
+        if wanted is None:  # the forecast reads the GPU's memory
+            return able and supports_kept_layers(self._base_model(model).config) and torch.cuda.is_available()
+        if wanted and not able:
+            raise ValueError(
+                "kept_layers_per_step chooses which checkpointed layers keep their activations on SMPO's flattened pairs: "
+                "set gradient_checkpointing: true, and let SMPO flatten its pairs."
+            )
+        return bool(wanted)
+
+    def _resolve_policy_graphs(self, args: SMPOConfig) -> PolicyGraphMode:
+        """On where the decoder can replay from CUDA graphs: one GPU, flattened rows that keep answer logits alone."""
+        why = None
+        if not (self._flattens_rows and self._keeps_answer_logits) or self._shares_prompts:
+            why = "SMPO pads only flattened rows that keep answer logits alone and repeat each prompt"
+        elif is_multi_rank_run():
+            why = "several ranks: SMPO keeps no gathered weights at fixed addresses"
+        elif args.gradient_accumulation_steps > 1:
+            why = "a replay hands its gradients over whole, so none accumulate"
+        else:
+            why = policy_graph_refusal(self.model, self.parallelism_config, args)
+        if why is None and not torch.cuda.is_available():
+            why = "no GPU"
+        if why is not None:
+            if is_global_main_process():
+                logger.info("SMPO runs its decoder eagerly: %s.", why)
+            return "off"
+        if is_global_main_process():
+            logger.info(
+                "SMPO pads its rows to %d-token buckets and replays its decoder from CUDA graphs.",
+                resolve_bucket_granularity(),
+            )
+        return "captured"
+
+    def _prepare_policy_graphs(self, model: nn.Module, rows: int) -> None:
+        """Each training step: the gradient buffers attached; under ``captured``, the decoder's graphs installed at the
+        first step and every bucket's pair captured at the second, once the kept layers' gate has measured a step."""
+        decoder = self._base_model(self.model).get_decoder()
+        if self._gradient_buffers is None:
+            self._gradient_buffers = GradientBuffers(
+                [parameter for parameter in decoder.parameters() if parameter.requires_grad]
+            )
+        forwards = self._policy_forwards
+        self._gradient_buffers.attach(forwards.owned if forwards is not None else frozenset())
+        if self._policy_graph_mode != "captured":
+            return
+        if forwards is None:
+            self._policy_forwards = forwards = install_policy_graphs(decoder)
+            forwards.pool_gradients = True
+            forwards.ready = False  # the first step runs eagerly, so the gate measures it
+            return
+        if forwards.ready:
+            if is_global_main_process() and self.state.global_step % 10 == 0:
+                logger.info(
+                    "SMPO policy graphs so far: %d replays, %d eager passes, %d pairs.",
+                    forwards.replays,
+                    forwards.eager_calls,
+                    forwards.trained_graph_count,
+                )
+            return
+        measured = self._kept_layers is not None and self._kept_layers.has_measured_step
+        if self._keeps_layers and not measured and self.state.global_step < 2:
+            return
+        forwards.ready = forwards.capturing = True
+        try:
+            # Largest first, each bucket keeping the layers the gate affords at its tokens. A row past the graphed
+            # tokens, or a bucket whose capture failed, runs eagerly.
+            buckets = synthetic_bucket_rows(self._row_markers(), rows, self.accelerator.device)
+            for bucket, padded in sorted(buckets, key=lambda item: -item[0].tokens):
+                with self._keeping_layers(model, (bucket.tokens, bucket.tokens)):
+                    model(**padded, use_cache=False)
+                forwards.clear_pending()
+        finally:
+            forwards.capturing = False
+        # A real row whose signature the synthetic buckets missed captures in the step that first needs it.
+        forwards.lazy = True
+        forwards.replays = forwards.eager_calls = 0
+        if is_global_main_process():
+            logger.info("SMPO captured %d trained decoder pairs of %d rows.", forwards.trained_graph_count, rows)
+
+    def _base_model(self, model: nn.Module) -> nn.Module:
+        """``base_transformers_model``, unwrapped once per wrapper: unwrapping walks every module (about 13 ms of host time
+        per call on Qwen3.5-0.8B), which a step should not pay three times."""
+        cache = self.__dict__.setdefault("_base_models", {})
+        if id(model) not in cache:
+            cache[id(model)] = (model, base_transformers_model(model))
+        return cache[id(model)][1]
+
+    def _row_markers(self) -> SegmentMarkers:
+        return dataclasses.replace(
+            self._segment_markers, chunk_indices=has_gated_delta_net_layers(self._base_model(self.model).config)
+        )
+
+    def _keeping_layers(self, model: nn.Module, sizes: tuple[int, int]):
+        """COLLECTIVE on a training step with kept layers: every rank keeps the count the poorest one can afford. The
+        step's sizes are the row's tokens and the logit positions it keeps."""
+        if not (self._keeps_layers and model.training and torch.is_grad_enabled()):
+            return nullcontext()
+        if self._kept_layers is None:
+            self._kept_layers = KeptLayers(model, self._kept_layers_memory)
+        device = next(model.parameters()).device
+        count = self._kept_layers.agree(self._kept_layers.forecast(sizes).kept, device)
+        if count != self._kept_count and is_global_main_process():
+            logger.info("SMPO keeps the activations of %d of %d decoder layers.", count, len(self._kept_layers.layers))
+        self._kept_count = count
+        return self._kept_layers.keeping(count, sizes)
 
     def _get_current_margin(self) -> float:
         """Written by the scheduler callback each step. No default: ``__init__`` seeds ``target_margin`` on the model
