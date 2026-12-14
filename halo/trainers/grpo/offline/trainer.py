@@ -398,14 +398,15 @@ class OfflineGRPOTrainer(
         tower with a llama-4 query scale, the per-row one: a packed row restarts each row's positions as the per-row
         path does. A batch of one row, an image run, whose pixels no flattened row carries, and any other run whose
         rows go alone keep their path."""
-        config = self.accelerator.unwrap_model(self.model).config
         if (
             self._is_vlm
             or self.args.per_device_train_batch_size == 1
             or self.parallelism_config.is_cp_mode
             or self._pp_runner is not None
-            or (self._trains_rows_densely and not uses_packing_over_rows_alone(config))
         ):
+            return
+        config = self.accelerator.unwrap_model(self.model).config
+        if self._trains_rows_densely and not uses_packing_over_rows_alone(config):
             return
         refusal = find_row_packing_refusal(
             self.accelerator.unwrap_model(self.model), resolve_head=self._resolve_output_embedding
