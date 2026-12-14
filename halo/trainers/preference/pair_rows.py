@@ -42,33 +42,29 @@ def log_flattening(method: str, refusal: str | None) -> None:
         )
 
 
-def varlen_in_place_of_sdpa(models: list[nn.Module]) -> bool:
-    """Where the config asks for SDPA (built as ``sdpa_flex_sliding`` for a windowed model) and FlashAttention 2 runs here, joined rows take its varlen kernel, which this sets
-    on ``models``: SDPA would need a dense block mask over every joined token, and tree attention runs on flash kernels
+def varlen_in_place_of_sdpa(model: nn.Module) -> bool:
+    """Where the config asks for SDPA (built as ``sdpa_flex_sliding`` for a windowed model) and FlashAttention 2 runs
+    here, joined rows take its varlen kernel, which this sets on ``model``: SDPA would need a dense block mask over every joined token, and tree attention runs on flash kernels
     only. The attention of each row is the same; on the KTO row at batch 8 on an H200 the 8 full-attention layers took
     11.1 ms per step against 125 ms, with outputs and gradients as near float32 (runs/dense_models/results/fa3_kto).
     The caller sets SDPA back where its rows stay padded."""
     if not (torch.cuda.is_available() and is_flash_attn_2_available() and supports_flash_attention()):
         return False
-    for model in models:
-        config = base_transformers_model(model).config
-        if effective_attn_implementation(config) not in ("sdpa", SDPA_FLEX_SLIDING) or has_head_dim_beyond_flash(
-            config
-        ):
-            return False
-        if has_attention_logit_softcap(config):
-            return False
-    set_attention(models, "flash_attention_2")
+    config = base_transformers_model(model).config
+    if effective_attn_implementation(config) not in ("sdpa", SDPA_FLEX_SLIDING):
+        return False
+    if has_head_dim_beyond_flash(config) or has_attention_logit_softcap(config):
+        return False
+    set_attention(model, "flash_attention_2")
     return True
 
 
-def set_attention(models: list[nn.Module], attn_implementation: str) -> None:
-    """On the loaded models' configs (each level, as the load resolves it), with the family patches the load applies."""
-    for model in models:
-        config = base_transformers_model(model).config
-        for level in {id(c): c for c in (config, config.get_text_config())}.values():
-            level._attn_implementation = attn_implementation
-        apply_family_patches(config, attn_implementation)
+def set_attention(model: nn.Module, attn_implementation: str) -> None:
+    """On the loaded model's config (each level, as the load resolves it), with the family patches the load applies."""
+    config = base_transformers_model(model).config
+    for level in {id(c): c for c in (config, config.get_text_config())}.values():
+        level._attn_implementation = attn_implementation
+    apply_family_patches(config, attn_implementation)
 
 
 def log_varlen(method: str) -> None:

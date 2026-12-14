@@ -45,14 +45,13 @@ def _chunk_layout(
         ends = (rows - starts[None, :] + length).flatten()
         starts = rows.flatten()
     else:
-        indices = chunk_indices
-        if indices is None:
+        if chunk_indices is None:
             lengths = cu_seqlens[1:] - cu_seqlens[:-1]
             counts = (lengths + chunk_size - 1) // chunk_size
             segments = torch.repeat_interleave(torch.arange(len(counts), device=device), counts)
             first = torch.repeat_interleave(torch.cumsum(counts, 0) - counts, counts)
-            indices = torch.stack((segments, torch.arange(len(segments), device=device) - first), dim=1)
-        segment, chunk = indices[:, 0].long(), indices[:, 1].long()
+            chunk_indices = torch.stack((segments, torch.arange(len(segments), device=device) - first), dim=1)
+        segment, chunk = chunk_indices[:, 0].long(), chunk_indices[:, 1].long()
         starts = cu_seqlens[segment].long() + chunk * chunk_size
         ends = cu_seqlens[segment + 1].long()
     index = starts[:, None] + offsets[None, :]

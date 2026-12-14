@@ -226,10 +226,10 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         )
         model = dist_kwargs.pop("model")
         # Unset padding_free: joined rows take FlashAttention 2's varlen kernel where the config asks for SDPA.
-        varlen = args.padding_free is None and varlen_in_place_of_sdpa([model])
+        varlen = args.padding_free is None and varlen_in_place_of_sdpa(model)
         self._flattens_rows = self._resolve_flattening(model, args, data_collator)
         if varlen and not self._flattens_rows:  # the rows stay padded, so SDPA serves them as the config asked
-            set_attention([model], "sdpa")
+            set_attention(model, "sdpa")
         elif varlen:
             log_varlen("SMPO")
             self._segment_markers = flat_row_markers(base_transformers_model(model).config)
