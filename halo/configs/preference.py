@@ -83,6 +83,30 @@ class KTOScriptArguments(VisionTrainingArguments, CommonScriptArguments):
             "precompute_ref_log_probs and any chosen/rejected column."
         },
     )
+    reference_graphs: Literal["off", "padded", "captured"] | None = field(
+        default=None,
+        metadata={
+            "help": "KTO's reference passes over rows padded to 512-token buckets: ``captured`` replays them from one "
+            "CUDA graph per bucket, ``padded`` pads without capturing. Unset: ``captured`` wherever it can run, off "
+            "elsewhere; set, refused where it cannot run."
+        },
+    )
+    policy_graphs: Literal["off", "padded", "captured"] = field(
+        default="off",
+        metadata={
+            "help": "KTO's policy passes over rows padded to the same buckets, with the gradients kept in fixed "
+            "buffers: ``captured`` also replays the trained forward and backward from CUDA graphs (FSDP2 keeps its "
+            "weights gathered at fixed addresses), ``padded`` captures nothing. Refused where it cannot run."
+        },
+    )
+    prompt_fork: Literal["off", "reference", "both"] = field(
+        default="off",
+        metadata={
+            "help": "KTO forwards each prompt once for the answer row and the KL row that share it: ``reference`` in "
+            "the reference's pass, ``both`` also resumes the policy's KL rows from the prompt states its answer forward "
+            "records. Refused where it cannot run."
+        },
+    )
     kept_layers_per_step: bool | None = field(
         default=None,
         metadata={

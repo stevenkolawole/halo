@@ -1,11 +1,6 @@
-"""FSDP2 groups that keep their gathered weights at fixed addresses from step to step, so a CUDA graph captured over
-them stays valid: no reshard after backward, and after each optimizer step the new shards are all-gathered into the
-same storage in place of FSDP2's free and re-gather. Opt-in through ``HALO_KTO_FSDP_GRAPH_BUFFERS``; nothing here runs
-otherwise. A replay skips FSDP2's per-module hooks, so the gradients a replay writes are reduced by the root's
-post-backward callback, which runs ``post_backward`` for every group whose hooks did not fire.
-
-Checked on a 2-rank gloo run of torch 2.11 (runs/dense_models/kto_fsdp_probe): losses and every sharded gradient bitwise
-equal to plain FSDP2 over 3 steps, with the layers' hooks bypassed and the gradients written into attached buffers."""
+"""FSDP2 groups that keep their gathered weights at fixed addresses from step to step, so a CUDA graph captured over them
+stays valid. Opt-in through KTO's ``policy_graphs=captured``; nothing here runs otherwise. Checked on a 2-rank gloo run
+(runs/dense_models/kto_fsdp_probe): losses and sharded gradients bitwise equal to plain FSDP2 over 3 steps."""
 
 from __future__ import annotations
 

@@ -20,7 +20,6 @@ def test_rows_padded_to_a_graph_bucket_train_the_flattened_step(tmp_path, monkey
     """HALO_SMPO_POLICY_GRAPHS=padded: the row read off one host copy of the masks, padded with tail documents to its
     bucket and its gradients added into fixed buffers, trains what the plain flattened row trains, twice in a row."""
     install_segment_kernel_stand_in(monkeypatch)
-    monkeypatch.setenv("HALO_KTO_REFERENCE_GRAPH_BUCKET", "64")
     torch.manual_seed(1234)
     model = tiny_family_model(TINY_DENSE_FAMILIES["qwen3_5"]).double()
     flat = _trainer(model, f"{tmp_path}/flat", "sdpa")
@@ -52,7 +51,6 @@ def test_rows_built_by_the_collator_train_as_the_rows_built_on_the_step(tmp_path
     """HALO_SMPO_WORKER_ROWS: the padded row the collator builds trains what the step's own build trains (loss, logps
     and every gradient), and the step takes that row in place of building one."""
     install_segment_kernel_stand_in(monkeypatch)
-    monkeypatch.setenv("HALO_KTO_REFERENCE_GRAPH_BUCKET", "64")
     monkeypatch.setenv("HALO_SMPO_POLICY_GRAPHS", "padded")
     torch.manual_seed(1234)
     model = tiny_family_model(TINY_DENSE_FAMILIES["qwen3_5"]).double()
@@ -116,8 +114,6 @@ def test_captured_graphs_warm_every_bucket_at_the_second_step_and_replay_the_rea
     """HALO_SMPO_POLICY_GRAPHS=captured: the first step runs eagerly, the second captures a pair per bucket from
     synthetic rows, and every real row after that finds its bucket's signature."""
     install_segment_kernel_stand_in(monkeypatch)
-    monkeypatch.setenv("HALO_KTO_REFERENCE_GRAPH_BUCKET", "64")
-    monkeypatch.setenv("HALO_KTO_REFERENCE_GRAPH_TOKENS", "512")
     monkeypatch.setenv("HALO_SMPO_POLICY_GRAPHS", "captured")
     monkeypatch.setattr(policy_graphs, "CapturedForwards", _NoGradStandIn)
     monkeypatch.setattr(policy_graphs, "CapturedTrainingForwards", _TrainedRecorder)
@@ -146,8 +142,6 @@ def test_a_replayed_step_skips_the_kept_layer_forecast(tmp_path, monkeypatch):
     """A replayed pair keeps the layers it was captured with, so the kept-layer context (its forecast reads the GPU's
     memory every step) is held only around a call that captures or runs eagerly."""
     install_segment_kernel_stand_in(monkeypatch)
-    monkeypatch.setenv("HALO_KTO_REFERENCE_GRAPH_BUCKET", "64")
-    monkeypatch.setenv("HALO_KTO_REFERENCE_GRAPH_TOKENS", "512")
     monkeypatch.setenv("HALO_SMPO_POLICY_GRAPHS", "captured")
     monkeypatch.setattr(policy_graphs, "CapturedForwards", _NoGradStandIn)
     monkeypatch.setattr(policy_graphs, "CapturedTrainingForwards", _TrainedRecorder)

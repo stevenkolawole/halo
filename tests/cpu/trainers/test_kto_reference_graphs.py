@@ -11,7 +11,6 @@ import torch
 from halo.models.segment_markers import GATED_DELTA_CHUNK_SIZE, SegmentMarkers, segment_marker_kwargs
 from halo.trainers.preference import flat_kto
 from halo.trainers.preference.reference_graphs import (
-    REFERENCE_GRAPHS_ENV,
     call_signature,
     pad_flat_row,
     resolve_row_bucket,
@@ -79,8 +78,7 @@ def test_rows_of_one_bucket_share_a_signature_and_keep_their_tokens():
     [("qwen3_5", "sdpa", "kto"), ("qwen3_5_composite", "sdpa", "kto"), ("qwen3_5", FA2, "apo_zero_unpaired")],
 )
 def test_a_padded_reference_trains_the_unpadded_step_bitwise(tmp_path, monkeypatch, family, attn, loss_type):
-    monkeypatch.setenv(REFERENCE_GRAPHS_ENV, "padded")
-    trainer = _trainer(tmp_path, family, attn, loss_type=loss_type)
+    trainer = _trainer(tmp_path, family, attn, loss_type=loss_type, reference_graphs="padded")
     assert trainer._reference_graph_mode == "padded"
     seen = []
     trainer.ref_model.get_decoder().embed_tokens.register_forward_pre_hook(
@@ -109,15 +107,13 @@ def test_a_padded_reference_trains_the_unpadded_step_bitwise(tmp_path, monkeypat
 
 @pytest.mark.parametrize(("mode", "args"), [("captured", {}), ("padded", {"precompute_ref_log_probs": True})])
 def test_reference_graphs_refuse_a_run_they_cannot_serve(tmp_path, monkeypatch, mode, args):
-    monkeypatch.setenv(REFERENCE_GRAPHS_ENV, mode)
-    with pytest.raises(ValueError, match=REFERENCE_GRAPHS_ENV):
-        _trainer(tmp_path, **args)
+    with pytest.raises(ValueError, match="reference_graphs"):
+        _trainer(tmp_path, reference_graphs=mode, **args)
 
 
-def test_an_unknown_mode_is_refused(tmp_path, monkeypatch):
-    monkeypatch.setenv(REFERENCE_GRAPHS_ENV, "on")
+def test_an_unknown_mode_is_refused(tmp_path):
     with pytest.raises(ValueError, match="none of"):
-        _trainer(tmp_path)
+        _trainer(tmp_path, reference_graphs="on")
 
 
 class _SignatureRecorder:
@@ -143,22 +139,17 @@ class _SignatureRecorder:
 
 @pytest.mark.parametrize("family", ["qwen3_5", "qwen3_5_composite"])
 def test_a_steps_reference_passes_select_warmed_signatures(tmp_path, monkeypatch, family):
-    monkeypatch.setenv(REFERENCE_GRAPHS_ENV, "padded")
     monkeypatch.setattr(flat_kto, "CapturedForwards", _SignatureRecorder)
-    trainer = _trainer(tmp_path, family)
+    trainer = _trainer(tmp_path, family, reference_graphs="padded")
     trainer._reference_graph_mode = "captured"
     _step(trainer, _batch(trainer, [0, 1]))
     recorder = trainer._reference_forwards
     assert recorder.graph_count > 0 and (recorder.hits, recorder.misses) == (2, 0)
 
 
-@pytest.mark.parametrize(("given", "mode"), [(None, "off"), ("0", "off"), ("padded", "padded")])
-def test_an_unset_mode_captures_only_where_it_can(tmp_path, monkeypatch, given, mode):
-    if given is None:
-        monkeypatch.delenv(REFERENCE_GRAPHS_ENV, raising=False)
-    else:
-        monkeypatch.setenv(REFERENCE_GRAPHS_ENV, given)
-    assert _trainer(tmp_path)._reference_graph_mode == mode
+@pytest.mark.parametrize(("given", "mode"), [(None, "off"), ("off", "off"), ("padded", "padded")])
+def test_an_unset_mode_captures_only_where_it_can(tmp_path, given, mode):
+    assert _trainer(tmp_path, **({} if given is None else {"reference_graphs": given}))._reference_graph_mode == mode
 
 
 if __name__ == "__main__":

@@ -1,18 +1,17 @@
 """KTO's prompt fork. KL row j holds prompt j with answer j-1, and prompt j is answer row j's, so neither model needs to
 forward it twice: the reference runs answer row j and KL row j from one copy of the prompt, on a tree of two levels, and
 the policy's KL rows, which take no gradient, resume from the prompt states its answer forward records. Rows are read
-off the host copy of the step's layout. Off by default; ``HALO_KTO_PROMPT_FORK`` turns it on."""
+off the host copy of the step's layout. Off by default; the trainer's ``prompt_fork`` turns it on."""
 
 from __future__ import annotations
 
-from typing import Literal, NamedTuple, cast, get_args
+from typing import Literal, NamedTuple
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 from accelerate.utils import send_to_device
 
-from halo.env import env_str
 from halo.models.attention.prompt_states import PromptStates
 from halo.models.attention.tree_plan import (
     TREE_ATTENTION_KEY,
@@ -21,17 +20,7 @@ from halo.models.attention.tree_plan import (
     prefix_tree_tokens,
 )
 
-PROMPT_FORK_ENV = "HALO_KTO_PROMPT_FORK"
 PromptForkMode = Literal["off", "reference", "both"]
-
-
-def resolve_prompt_fork_mode() -> PromptForkMode:
-    """Unset or ``0`` means ``off``; ``1`` means ``both``. ``reference`` forks the reference's prompts only."""
-    given = env_str(PROMPT_FORK_ENV)
-    mode = {None: "off", "": "off", "0": "off", "1": "both"}.get(given, given)
-    if mode not in get_args(PromptForkMode):
-        raise ValueError(f"{PROMPT_FORK_ENV}={mode!r} is none of {(*get_args(PromptForkMode), '0', '1')}.")
-    return cast(PromptForkMode, mode)
 
 
 class RowSet(NamedTuple):

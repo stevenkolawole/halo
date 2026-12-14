@@ -1,13 +1,7 @@
-"""Log-probs and entropies of a flattened row's logits, scored where TRL reads them, without the padded plane.
-
-A flattened forward returns logits only at the positions it scores, ``[N, V]``. TRL's preference losses read a padded
-``[rows, width, V]`` plane: building one zero-fills it and scatters the ``N`` rows in, and TRL's log-softmax and entropy
-then run over every padded position too. In its place the forward hands TRL a stand-in of shape ``[rows, width, 1]``
-holding each position's mean logit (what TRL's ``logits/chosen`` and ``logits/rejected`` metrics read, as the mean of a
-single value is that value). TRL's log-prob functions, rebound by ``TRLPreferenceMixin``, find the real logits behind the
-stand-in here and score the ``N`` rows alone, then scatter the per-position results to ``[rows, width]``. Positions no
-flattened row covers hold no answer token (the row mask zeroes them), so every value TRL sums is the one the padded plane
-gives, from the same per-row arithmetic."""
+"""Log-probs and entropies of a flattened row's logits, scored where TRL reads them, without the padded plane. The forward
+hands TRL a ``[rows, width, 1]`` stand-in holding each scored position's mean logit; TRL's log-prob functions find the real
+``[N, V]`` logits behind it here, score the ``N`` rows alone and scatter the results to ``[rows, width]``. Each value TRL
+sums is the one the padded plane gives, from the same per-row arithmetic."""
 
 from __future__ import annotations
 
@@ -18,7 +12,7 @@ from typing import NamedTuple
 import torch
 
 # data_ptr of a live stand-in -> the flattened logits behind it. Filled and cleared by ``scoring_flat_logits``.
-_BEHIND: dict[int, _FlatLogits] = {}
+_behind: dict[int, _FlatLogits] = {}
 _ACTIVE = [0]
 
 
@@ -39,7 +33,7 @@ def scoring_flat_logits() -> Iterator[None]:
     finally:
         _ACTIVE[0] -= 1
         if not _ACTIVE[0]:
-            _BEHIND.clear()
+            _behind.clear()
 
 
 def stand_in(
@@ -53,16 +47,16 @@ def stand_in(
     with torch.no_grad():
         means = logits.detach().mean(-1, keepdim=True)
         plane = means.new_zeros(*shape, 1).index_put_((sequence, column), means)
-    _BEHIND[plane.data_ptr()] = _FlatLogits(logits, sequence, column, last_column, plane)
+    _behind[plane.data_ptr()] = _FlatLogits(logits, sequence, column, last_column, plane)
     return plane
 
 
 def behind(logits: torch.Tensor) -> _FlatLogits | None:
     """The flattened logits behind a stand-in, or a view of one starting at its first position (TRL's
     ``logits[:, :-1, :]``); None for real logits."""
-    if not _BEHIND or logits.dim() != 3 or logits.size(-1) != 1:
+    if not _behind or logits.dim() != 3 or logits.size(-1) != 1:
         return None
-    return _BEHIND.get(logits.data_ptr())
+    return _behind.get(logits.data_ptr())
 
 
 def _scored(flat: _FlatLogits, width: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
