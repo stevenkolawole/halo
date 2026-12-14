@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
+from fla.ops.utils import prepare_chunk_indices
 from transformers.utils.import_utils import is_causal_conv1d_available, is_flash_linear_attention_available
 
 from halo.log import warn_once
@@ -19,9 +20,6 @@ from halo.models.attention.layout import (
 from halo.models.introspection.config_access import config_sources, model_type_matches
 from halo.models.moe.family_specs import find_moe_family_spec_for_config
 from halo.runtime.ranks import is_global_main_process
-
-if is_flash_linear_attention_available():  # fla is installed only where GatedDeltaNet runs
-    from fla.ops.utils import prepare_chunk_indices
 
 logger = logging.getLogger(__name__)
 

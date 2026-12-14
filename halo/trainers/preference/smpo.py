@@ -176,6 +176,8 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
     _kept_layers_memory: DeviceMemory = CUDA_MEMORY
     _kept_count: int | None = None
     _keeps_layers = False
+    # Set in __init__; a trainer built around it (tests) shares no prompts.
+    _shares_prompts = False
     # Policy graphs: the flattened row padded to a bucket, the decoder replayed from CUDA graphs under ``captured``,
     # the gradients added into fixed buffers.
     _policy_graph_mode: PolicyGraphMode = "off"

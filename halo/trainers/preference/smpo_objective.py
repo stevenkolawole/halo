@@ -81,10 +81,13 @@ def cp_quantile(values: torch.Tensor, q: float, cp_config) -> torch.Tensor | Non
 def selected_quantile(values: torch.Tensor, selected: torch.Tensor, q: float, cp_config) -> torch.Tensor | None:
     """:func:`cp_quantile` of ``values[selected]``. On one rank the mask stays on the device: ``nanquantile`` ranks the
     values that are not NaN as ``quantile`` ranks the selected ones, where the index would make the host wait for the
-    whole forward. With nothing selected it is NaN, which no value is below or above."""
+    whole forward. With nothing selected it is NaN, which no value is below or above; with no values at all (a row of
+    filler pairs keeps no logit position) it is None, as for :func:`cp_quantile`."""
     group = cp_config.process_group if cp_config else None
     if group is not None and dist.get_world_size(group) > 1:
         return cp_quantile(values[selected], q, cp_config)
+    if values.numel() == 0:
+        return None
     return torch.nanquantile(values.detach().float().masked_fill(~selected, torch.nan), q)
 
 
