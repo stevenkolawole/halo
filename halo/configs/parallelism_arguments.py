@@ -181,6 +181,15 @@ class ParallelismArguments(ValidatedConfig):
             "See agent-docs/infrastructure/deepep.md#transport-backend."
         },
     )
+    ep_expert_placement: bool = field(
+        default=ParallelismConfig.ep_expert_placement,
+        metadata={
+            "help": "Seat each MoE layer's experts on the EP ranks by their counted load after steps 1, 2, 4, ..., "
+            "moving expert rows and their optimizer state between optimizer steps; checkpoints keep the home layout. "
+            "Applies where the family declares SUPPORTS_EXPERT_PLACEMENT, on one EP group within an NVLink domain, "
+            "without expert TP, expert LoRA, low-precision or FSDP-sharded experts."
+        },
+    )
     context_parallel_size: int = field(
         default=ParallelismConfig.cp_size,
         metadata={

@@ -45,6 +45,7 @@ class EPConfig:
         expert_lora: ExpertLoraSpec | None = None,
         experts_fsdp_managed: bool,
         ep_buffer_backend: EPBufferBackend = "auto",
+        expert_placement: bool = True,
     ):
         """``ep_size`` distributes the experts; ``ep_size * expert_tp_size`` ranks form the full EP process group. Layout
         math runs in stage-local ranks: ``stage_world_size`` is a pipeline stage's width (the
@@ -61,6 +62,7 @@ class EPConfig:
         self.expert_lora = expert_lora
         self.experts_fsdp_managed = experts_fsdp_managed
         self.ep_buffer_backend = ep_buffer_backend
+        self.expert_placement = expert_placement
         if stage_base_rank % stage_world_size != 0:
             raise ValueError(
                 f"stage_base_rank ({stage_base_rank}) must be a multiple of stage_world_size "

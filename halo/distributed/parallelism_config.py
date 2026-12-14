@@ -64,6 +64,8 @@ class ParallelismConfig:
     ep_lazy_loading: bool = True  # every EP path; TP-only MoE ignores it, PP always loads stage-lazily
     frozen_quantized_experts: bool = False  # the release's NVFP4/MXFP8 experts as a frozen base under LoRA
     ep_buffer_backend: EPBufferBackend = "auto"  # "auto" == "elastic" (DeepEP V2); "legacy" = V1 CUDA-IPC
+    # Seat experts on ranks by their counted load (ExpertPlacement), where the family and layout allow it.
+    ep_expert_placement: bool = True
 
     # The rows one MoE forward carries per device and the max_length the dispatch-ceiling gate checks;
     # 0 rows = no budget, 0 length = context window.
@@ -439,6 +441,7 @@ class ParallelismConfig:
                 expert_lora=self.expert_lora,
                 experts_fsdp_managed=self.experts_fsdp_managed,
                 ep_buffer_backend=self.ep_buffer_backend,
+                expert_placement=self.ep_expert_placement,
             )
         return self._ep_config
 
