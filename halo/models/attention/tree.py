@@ -766,10 +766,10 @@ def install_tree_attention(model, full_form: FullAttentionForm, *, prefix: bool 
         return
     module.ALL_ATTENTION_FUNCTIONS = TreeAttentionRegistry(module.ALL_ATTENTION_FUNCTIONS)
     if family.stateful is not None:
-        recurrence_wrap = _RECURRENCE_WRAPS.get(family.stateful.recurrence, _tree_recurrence)
-        for name, wrap in ((family.stateful.conv, _tree_conv), (family.stateful.recurrence, recurrence_wrap)):
-            if name is not None:
-                setattr(module, name, wrap(getattr(module, name)))
+        setattr(module, family.stateful.conv, _tree_conv(getattr(module, family.stateful.conv)))
+        if (recurrence := family.stateful.recurrence) is not None:
+            wrap = _RECURRENCE_WRAPS.get(recurrence, _tree_recurrence)
+            setattr(module, recurrence, wrap(getattr(module, recurrence)))
     if family.sparse is not None:
         patch_layer_forward(family.sparse, tree_sparse_forward(family.sparse.forward))
     if family.projection_conv is not None:
