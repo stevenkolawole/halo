@@ -108,6 +108,7 @@ def _rank(rank: int, tmp_path: str, per_rank: int, lr: float) -> None:
 @pytest.mark.parametrize("lr", sorted(LIMITS))
 @pytest.mark.parametrize("ranks", [2, 4])
 def test_moved_pairs_and_placed_experts_train_as_at_home(tmp_path, ranks, lr):
+    pytest.importorskip("flash_attn.cute")
     run_gloo_ranks(_rank, ranks, str(tmp_path), 8 // ranks, lr)
 
 
