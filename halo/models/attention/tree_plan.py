@@ -106,12 +106,53 @@ def _behind_tail(
     )
 
 
+def _conv_part(ancestors: list[list[tuple[int, int]]], runs: list[tuple[int, int]], conv_kernel: int) -> dict:
+    """Each node's last ``conv_kernel - 1`` path tokens and its own, one conv document each, and where its own sit."""
+    behind = _behind_tail(ancestors, runs, conv_kernel - 1)
+    bounds = behind["cu_seqlens_k"].long()
+    return {
+        "index": behind["k_index"],
+        "seq_idx": torch.arange(len(runs), dtype=torch.int32).repeat_interleave(bounds.diff())[None],
+        "own": torch.from_numpy(
+            _expand([(end - length, length) for end, (_, length) in zip(bounds[1:].tolist(), runs, strict=True)])
+        ),
+    }
+
+
+def _padded_runs(runs: list[tuple[int, int]]) -> tuple[torch.Tensor, torch.Tensor]:
+    """Row positions of each run, one run per line padded with its first position, and which entries are real."""
+    width = max(length for _, length in runs)
+    steps = torch.arange(width)
+    lengths = torch.tensor([length for _, length in runs])
+    starts = torch.tensor([start for start, _ in runs])
+    real = steps[None] < lengths[:, None]
+    return torch.where(real, starts[:, None] + steps[None], starts[:, None]), real
+
+
+def _prefix_state_part(lengths: list[int], prefixes: list[tuple[int, int]]) -> dict:
+    """For a Mamba-2 scan: each sequence its own document (``seq_idx``), and for those that continue a prefix the
+    prefix's positions and their own (padded, with masks), so a scan state can be carried from one into the other."""
+    runs = [(sum(lengths[:i]), length) for i, length in enumerate(lengths)]
+    continued = [i for i, (_, length) in enumerate(prefixes) if length > 0]
+    part: dict = {
+        "seq_idx": torch.arange(len(lengths), dtype=torch.int32).repeat_interleave(torch.tensor(lengths))[None]
+    }
+    if continued:
+        part["prefix"], part["prefix_real"] = _padded_runs([prefixes[i] for i in continued])
+        part["own"], part["own_real"] = _padded_runs([runs[i] for i in continued])
+    return part
+
+
 def build_prefix_attention_plan(
-    lengths: list[int], prefixes: list[tuple[int, int]], *, sliding_window: int | None
+    lengths: list[int],
+    prefixes: list[tuple[int, int]],
+    *,
+    sliding_window: int | None,
+    conv_kernel: int | None = None,
 ) -> dict:
     """For a row of sequences ``lengths`` long, where sequence ``i`` continues the earlier tokens ``prefixes[i]`` names
     as ``(start, length)``. One attention call per layer, as on a row of separate sequences. ``leaf_count`` as in
-    :func:`build_tree_attention_plan`."""
+    :func:`build_tree_attention_plan`. With ``conv_kernel``, a Mamba-2 family's ``conv`` and ``prefix_state`` parts."""
     runs = [(sum(lengths[:i]), length) for i, length in enumerate(lengths)]
     ancestors = [[prefix] for prefix in prefixes]
     leaf_count = torch.ones(sum(lengths), dtype=torch.int64)
@@ -125,6 +166,9 @@ def build_prefix_attention_plan(
     }
     if sliding_window is not None:
         plan["sliding"] = _behind_tail(ancestors, runs, sliding_window - 1)
+    if conv_kernel is not None:
+        plan["conv"] = _conv_part(ancestors, runs, conv_kernel)
+        plan["prefix_state"] = _prefix_state_part(lengths, prefixes)
     return plan
 
 
@@ -245,14 +289,6 @@ def build_tree_attention_plan(
                 **_varlen([[*ancestors[parent], runs[parent]] for parent in children]),
             }
     if conv_kernel is not None:
-        behind = _behind_tail(ancestors, runs, conv_kernel - 1)
-        bounds = behind["cu_seqlens_k"].long()
-        plan["conv"] = {
-            "index": behind["k_index"],
-            "seq_idx": torch.arange(len(runs), dtype=torch.int32).repeat_interleave(bounds.diff())[None],
-            "own": torch.from_numpy(
-                _expand([(end - length, length) for end, (_, length) in zip(bounds[1:].tolist(), runs, strict=True)])
-            ),
-        }
+        plan["conv"] = _conv_part(ancestors, runs, conv_kernel)
         plan["levels"], plan["depth_order"], plan["restore"] = _levels(runs, parents)
     return plan

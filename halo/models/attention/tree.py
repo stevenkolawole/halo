@@ -9,6 +9,7 @@ from types import ModuleType, SimpleNamespace
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.integrations.flash_attention import get_target_dtype
 from transformers.models.cohere2 import modeling_cohere2
@@ -27,6 +28,7 @@ from transformers.models.muse_spark import modeling_muse_spark
 from transformers.models.olmo3 import modeling_olmo3
 from transformers.models.qwen2 import modeling_qwen2
 from transformers.models.qwen3 import modeling_qwen3
+from transformers.models.nemotron_h import modeling_nemotron_h
 from transformers.models.qwen3_5 import modeling_qwen3_5
 from transformers.models.qwen3_5_moe import modeling_qwen3_5_moe
 from transformers.models.qwen3_moe import modeling_qwen3_moe
@@ -92,6 +94,7 @@ class TreeFamily:
     module: ModuleType
     stateful: _StatefulMixer | None = None
     sparse: type | None = None
+    attention_attr: str = "self_attn"
 
 
 _GATED_DELTA_NET = _StatefulMixer(
@@ -132,6 +135,22 @@ TREE_FAMILIES = {
     "qwen3_moe": TreeFamily(modeling_qwen3_moe),
     "qwen3_5_text": TreeFamily(modeling_qwen3_5, _GATED_DELTA_NET),
     "qwen3_5_moe_text": TreeFamily(modeling_qwen3_5_moe, _GATED_DELTA_NET),
+}
+
+# Admitted for pair prompts only (a prefix plan: a sequence continues a run of another one's tokens), checked against
+# the prompt forwarded with each answer; a tree row's depth levels are not carried into the Mamba-2 scan.
+PREFIX_FAMILIES = {
+    "nemotron_h": TreeFamily(
+        modeling_nemotron_h,
+        _StatefulMixer(
+            conv="causal_conv1d_fn",
+            recurrence="mamba2_chunk_scan",
+            layer_attr="mixer",
+            conv_kernel_field="conv_kernel",
+            mixer_class=modeling_nemotron_h.NemotronHMamba2Mixer,
+        ),
+        attention_attr="mixer",
+    ),
 }
 
 
@@ -384,9 +403,69 @@ def _tree_recurrence(recurrence):
     return with_tree_plan
 
 
-def _require_tree_family(model_config) -> TreeFamily:
+def _prefix_state_scan(part, x, dt, A, B, C, dt_bias, dt_softplus, dt_limit) -> torch.Tensor:
+    """What a sequence's scan output lacks for having started from a zero state in place of its prefix's final one:
+    ``C_t . exp(A * sum of dt to t) h0`` per head, with ``h0 = sum_s exp(A * sum of dt after s) dt_s B_s x_s`` over the
+    prefix, as the scan's own discretization. Exact algebra of the scan, in fp32; added into the scan's output."""
+    groups, heads, head_dim = B.shape[2], x.shape[2], x.shape[3]
+    dt = dt + dt_bias.to(dt.dtype)
+    if dt_softplus:
+        dt = F.softplus(dt)
+    dt, A = torch.clamp(dt, min=dt_limit[0], max=dt_limit[1]).float()[0], A.float()
+    x, B, C = x[0].float(), B[0].float(), C[0].float()
+    prefix, own = part["prefix"], part["own"]
+    dt_prefix = dt[prefix] * part["prefix_real"][..., None]  # [s, l, h], pads add no time and no input
+    after = dt_prefix.flip(1).cumsum(1).flip(1) - dt_prefix
+    weight = (torch.exp(A * after) * dt_prefix).view(*prefix.shape, groups, heads // groups)
+    x_prefix = x[prefix].view(*prefix.shape, groups, heads // groups, head_dim)
+    state = torch.einsum("slgq,slgqp,slgn->sgqpn", weight, x_prefix, B[prefix])
+    decay = torch.exp(A * (dt[own] * part["own_real"][..., None]).cumsum(1)).view(*own.shape, groups, heads // groups)
+    term = torch.einsum("stgn,sgqpn->stgqp", C[own], state) * decay[..., None]
+    real = part["own_real"].flatten().nonzero().squeeze(1)
+    term = term.reshape(-1, heads, head_dim).index_select(0, real)
+    return torch.zeros_like(x).index_add(0, own.flatten().index_select(0, real), term)[None]
+
+
+def _tree_mamba_scan(scan):
+    """A Mamba-2 chunk scan over a prefix plan: each sequence scanned as its own document, then the state its prefix
+    leaves carried into it (:func:`_prefix_state_scan`); gradients reach the prefix from every sequence reading it."""
+
+    @functools.wraps(scan)
+    def with_tree_plan(hidden_states, dt, A, B, C, *args, **kwargs):
+        plan = kwargs.pop(TREE_ATTENTION_KEY, None)
+        if plan is None:
+            return scan(hidden_states, dt, A, B, C, *args, **kwargs)
+        if "prefix_state" not in plan:
+            raise ValueError("a Mamba-2 scan reads prefix plans only; this tree plan has no prefix_state part")
+        part = plan["prefix_state"]
+        out = scan(hidden_states, dt, A, B, C, *args, **{**kwargs, "seq_idx": part["seq_idx"]})
+        if "prefix" not in part:
+            return out
+        with torch.autocast(hidden_states.device.type, enabled=False):
+            term = _prefix_state_scan(
+                part,
+                hidden_states,
+                dt,
+                A,
+                B,
+                C,
+                kwargs["dt_bias"],
+                kwargs["dt_softplus"],
+                kwargs["dt_limit"],
+            )
+        return out + term.to(out.dtype)
+
+    return with_tree_plan
+
+
+# The recurrence wrapper of each stateful family, by the function it wraps.
+_RECURRENCE_WRAPS = {"mamba2_chunk_scan": _tree_mamba_scan}
+
+
+def _require_tree_family(model_config, *, prefix: bool = False) -> TreeFamily:
+    """``prefix`` admits the families verified for prefix plans only."""
     model_type = getattr(text_config(model_config), "model_type", None)
-    family = TREE_FAMILIES.get(model_type)
+    family = TREE_FAMILIES.get(model_type) or (PREFIX_FAMILIES.get(model_type) if prefix else None)
     if family is None:
         raise ValueError(
             f"tree packing is not available for model_type={model_type!r}: only {sorted(TREE_FAMILIES)} "
@@ -395,9 +474,9 @@ def _require_tree_family(model_config) -> TreeFamily:
     return family
 
 
-def resolve_tree_plan_options(model_config) -> dict[str, int | bool | None]:
+def resolve_tree_plan_options(model_config, *, prefix: bool = False) -> dict[str, int | bool | None]:
     """The model-dependent arguments of :func:`~halo.models.attention.tree_plan.build_tree_attention_plan`."""
-    family, config = _require_tree_family(model_config), text_config(model_config)
+    family, config = _require_tree_family(model_config, prefix=prefix), text_config(model_config)
     return {
         "sliding_window": getattr(config, "sliding_window", None),
         "conv_kernel": getattr(config, family.stateful.conv_kernel_field) if family.stateful else None,
@@ -437,11 +516,13 @@ def reject_unsupported_tree_attention(
     full_form: FullAttentionForm,
     lora_target_modules: str | list[str] | None = None,
     quantization_config=None,
+    *,
+    prefix: bool = False,
 ) -> None:
     """Refuse what tree attention cannot run, from the config alone, so a run checks before the load. A family with
     key-selecting softmax layers attends in its own forward on any backend, so what is refused there is what that
     forward would skip or misread: training-time dropout, an adapter on the folded projection, a quantized one."""
-    family = _require_tree_family(model_config)
+    family = _require_tree_family(model_config, prefix=prefix)
     if family.sparse is None:
         if attn_implementation not in TREE_ATTN_IMPLEMENTATIONS:
             raise ValueError(
@@ -466,13 +547,17 @@ def reject_unsupported_tree_attention(
         reject_unfoldable_tree_options(model_config, lora_target_modules, quantization_config)
 
 
-def install_tree_attention(model, full_form: FullAttentionForm) -> None:
+def install_tree_attention(model, full_form: FullAttentionForm, *, prefix: bool = False) -> None:
     """Idempotent. A plan reaching a stock interface is dropped without a word and the row runs as one causal sequence,
     so anything leaving the plan unread is refused, such as a remote-code class of the same model type."""
-    reject_unsupported_tree_attention(model.config, effective_attn_implementation(model.config), full_form)
-    family = _require_tree_family(model.config)
+    reject_unsupported_tree_attention(
+        model.config, effective_attn_implementation(model.config), full_form, prefix=prefix
+    )
+    family = _require_tree_family(model.config, prefix=prefix)
     module = family.module
-    attentions = _decoder_layer_modules(model, "self_attn")
+    attentions = _decoder_layer_modules(model, family.attention_attr)
+    if family.attention_attr != "self_attn":  # a block's one mixer slot, which holds the other mixers too
+        attentions = [layer for layer in attentions if type(layer).__name__.endswith("Attention")]
     foreign = sorted({type(layer).__module__ for layer in attentions} - {module.__name__})
     if foreign or not attentions:
         raise ValueError(
@@ -484,7 +569,8 @@ def install_tree_attention(model, full_form: FullAttentionForm) -> None:
         return
     module.ALL_ATTENTION_FUNCTIONS = TreeAttentionRegistry(module.ALL_ATTENTION_FUNCTIONS)
     if family.stateful is not None:
-        for name, wrap in ((family.stateful.conv, _tree_conv), (family.stateful.recurrence, _tree_recurrence)):
+        recurrence_wrap = _RECURRENCE_WRAPS.get(family.stateful.recurrence, _tree_recurrence)
+        for name, wrap in ((family.stateful.conv, _tree_conv), (family.stateful.recurrence, recurrence_wrap)):
             setattr(module, name, wrap(getattr(module, name)))
     if family.sparse is not None:
         patch_layer_forward(family.sparse, tree_sparse_forward(family.sparse.forward))

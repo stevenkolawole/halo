@@ -189,7 +189,7 @@ def concatenate_pairs(batch: dict[str, torch.Tensor], pad_token_id: int, cp_size
 
 
 def share_pair_prompts(
-    lengths: list[list[int]], width: int, *, sliding_window: int | None
+    lengths: list[list[int]], width: int, *, sliding_window: int | None, conv_kernel: int | None = None
 ) -> tuple[torch.Tensor, dict]:
     """Which tokens of the ``concatenate_pairs`` rows, ``width`` wide, to forward so each prompt runs once, as indices
     into the flattened rows, and the attention plan of that row, from each pair's prompt, chosen row and rejected row
@@ -205,4 +205,6 @@ def share_pair_prompts(
             torch.arange(chosen_start, chosen_start + chosen),
             torch.arange(rejected_start + shared, rejected_start + rejected),
         ]
-    return torch.cat(tokens), build_prefix_attention_plan(sequence_lengths, prefixes, sliding_window=sliding_window)
+    return torch.cat(tokens), build_prefix_attention_plan(
+        sequence_lengths, prefixes, sliding_window=sliding_window, conv_kernel=conv_kernel
+    )

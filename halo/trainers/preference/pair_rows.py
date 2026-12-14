@@ -26,7 +26,7 @@ from halo.models.attention.selection import (
     has_head_dim_beyond_flash,
     is_flash_attn_implementation,
 )
-from halo.models.attention.tree import install_tree_attention, resolve_tree_plan_options
+from halo.models.attention.tree import PREFIX_FAMILIES, install_tree_attention, resolve_tree_plan_options
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.segment_markers import SegmentMarkers, segment_marker_kwargs, segment_markers_for
@@ -79,10 +79,13 @@ def log_varlen(method: str) -> None:
 
 
 def _has_stateful_mixers(model: nn.Module) -> bool:
+    """Stateful mixers the pair-prompt plan cannot carry a state into: all but a Mamba-2 scan's."""
+    config = base_transformers_model(model).config
     try:
-        return resolve_tree_plan_options(base_transformers_model(model).config)["conv_kernel"] is not None
+        options = resolve_tree_plan_options(config, prefix=True)
     except ValueError:  # no tree family: install_tree_attention gives the refusal
         return False
+    return options["conv_kernel"] is not None and config.get_text_config().model_type not in PREFIX_FAMILIES
 
 
 def resolve_prompt_sharing(method: str, model: nn.Module, args) -> bool:
@@ -95,7 +98,7 @@ def resolve_prompt_sharing(method: str, model: nn.Module, args) -> bool:
         refusal = "the pair-prompt plan carries no conv or recurrence parts for linear-attention layers."
     else:
         try:
-            install_tree_attention(model, "gather")
+            install_tree_attention(model, "gather", prefix=True)
         except ValueError as exc:
             refusal = exc
         else:
@@ -156,8 +159,13 @@ def flatten_pairs(
         position_ids = (attention_mask.cumsum(dim=1) - 1).flatten()[tokens].unsqueeze(0)
         forward_kwargs = segment_marker_kwargs(position_ids, markers)
     else:
-        window = resolve_tree_plan_options(config)["sliding_window"]
-        tokens, plan = send_to_device(share_pair_prompts(lengths, width, sliding_window=window), input_ids.device)
+        options = resolve_tree_plan_options(config, prefix=True)
+        tokens, plan = send_to_device(
+            share_pair_prompts(
+                lengths, width, sliding_window=options["sliding_window"], conv_kernel=options["conv_kernel"]
+            ),
+            input_ids.device,
+        )
         # Shared rows are flushed left, so a token's column is its position. The mask may describe other rows than the
         # forwarded ones, as when SMPO moves pairs.
         position_ids = (tokens % width).unsqueeze(0)
