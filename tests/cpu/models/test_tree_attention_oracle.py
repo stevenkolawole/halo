@@ -12,6 +12,7 @@ from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.models import segment_markers
 from halo.models.attention import tree as tree_attention
 from halo.models.attention import tree_plan
+from halo.models.attention.selection import uses_fa4_dedicated_head_dim
 from halo.models.attention.tree import (
     TREE_FAMILIES,
     TreeAttentionRegistry,
@@ -196,6 +197,10 @@ def _install(model, monkeypatch, form: str) -> TreeFamily:
     # The segment-aware kernels are CUDA builds; on CPU the toolkit's own routes stand in for them.
     monkeypatch.setattr(segment_markers, "GDN_SEGMENT_AWARE_BACKENDS", ())
     monkeypatch.setattr(model.config, "_attn_implementation", "flash_attention_4")
+    if form == "split" and uses_fa4_dedicated_head_dim(model.config):
+        with pytest.raises(ValueError, match="head_dim-256 kernel"):
+            install_tree_attention(model, form)
+        pytest.skip("the split form is refused on FA4's head_dim-256 kernel; the gather cell covers this family")
     install_tree_attention(model, form)
     assert isinstance(family.module.ALL_ATTENTION_FUNCTIONS, TreeAttentionRegistry)
     return family
