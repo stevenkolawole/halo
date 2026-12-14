@@ -4,6 +4,7 @@ sequence mixers read their part of the collator's plan, on backends pinned again
 import copy
 import functools
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from types import ModuleType, SimpleNamespace
 
@@ -14,12 +15,17 @@ from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.integrations.flash_attention import get_target_dtype
 from transformers.models.cohere2 import modeling_cohere2
 from transformers.models.cohere2_moe import modeling_cohere2_moe
+from transformers.models.gemma import modeling_gemma
+from transformers.models.gemma2 import modeling_gemma2
+from transformers.models.gemma3 import modeling_gemma3
 from transformers.models.gemma4 import modeling_gemma4
 from transformers.models.glm4_moe_lite import modeling_glm4_moe_lite
 from transformers.models.glm5_next import modeling_glm5_next
 from transformers.models.gpt_oss import modeling_gpt_oss
 from transformers.models.laguna import modeling_laguna
+from transformers.models.lfm2_moe import modeling_lfm2_moe
 from transformers.models.llama import modeling_llama
+from transformers.models.llama4 import modeling_llama4
 from transformers.models.ministral3 import modeling_ministral3
 from transformers.models.mistral import modeling_mistral
 from transformers.models.mistral4 import modeling_mistral4
@@ -33,6 +39,9 @@ from transformers.models.qwen3 import modeling_qwen3
 from transformers.models.qwen3_5 import modeling_qwen3_5
 from transformers.models.qwen3_5_moe import modeling_qwen3_5_moe
 from transformers.models.qwen3_moe import modeling_qwen3_moe
+from transformers.models.qwen3_next import modeling_qwen3_next
+from transformers.models.qwen3_vl import modeling_qwen3_vl
+from transformers.models.step3p7 import modeling_step3p7
 
 from halo.kernels.token_gather import (
     select_token_pair,
@@ -80,20 +89,34 @@ _RECURRENCE_L2NORM_EPS = 1e-6
 
 # The split form needs a parent and a child; the recurrence a state going out, one coming in and going out, and one
 # coming in, each a separate kernel compile.
+# Where an attention layer leaves the plan for its projection, for the length of the layer's forward.
+_PROJECTION_PLAN_ATTR = "_halo_tree_plan"
 _SPLIT_WARMUP_DEPTH = 2
 _RECURRENCE_WARMUP_DEPTH = 3
 
 
 @dataclass(frozen=True)
 class _StatefulMixer:
-    """``conv`` and ``recurrence`` are module-level functions of the modeling module; ``mixer_class`` is the mixer's
-    class where ``layer_attr`` also holds the family's softmax layers."""
+    """``conv`` and ``recurrence`` are module-level functions of the modeling module, ``recurrence`` ``None`` for a
+    mixer that is a convolution alone; ``mixer_class`` is the mixer's class where ``layer_attr`` also holds the family's
+    softmax layers."""
 
     conv: str
-    recurrence: str
+    recurrence: str | None
     layer_attr: str
     conv_kernel_field: str
     mixer_class: type | None = None
+
+
+@dataclass(frozen=True)
+class ProjectionConv:
+    """A causal conv inside a projection the attention calls without the plan. ``projection_attr`` names the projection
+    on each attention layer; ``forward(projection, hidden_states, seq_idx)`` runs it with no tap crossing a document of
+    ``seq_idx``; ``kernel(config)`` is the tokens a tap window spans, its own included."""
+
+    projection_attr: str
+    forward: Callable
+    kernel: Callable
 
 
 @dataclass(frozen=True)
@@ -110,6 +133,7 @@ class TreeFamily:
     # Keys and values gathered in one Triton launch each way on CUDA, a token's copies summed in fp32 per segment
     # (halo.kernels.token_gather); measured on Small 4's offline GRPO row. Elsewhere GatherTokens' index_add.
     fused_key_value_gather: bool = False
+    projection_conv: ProjectionConv | None = None
 
 
 _GATED_DELTA_NET = _StatefulMixer(
@@ -127,19 +151,29 @@ _KIMI_DELTA_ATTENTION = _StatefulMixer(
     mixer_class=modeling_glm5_next.Glm5NextTextLinearAttention,
 )
 
-# Verified against every example run alone; the CPU tree-attention oracle and the sparse-attention test sweep it.
+_SHORT_CONV = _StatefulMixer(
+    conv="causal_conv1d_fn", recurrence=None, layer_attr="conv", conv_kernel_field="conv_L_cache"
+)
+
+# Verified against every example run alone; the CPU tree-attention oracle and the sparse-attention test sweep it. A
+# family whose module Halo owns registers its own row (register_tree_family).
 TREE_FAMILIES = {
     "cohere2": TreeFamily(modeling_cohere2),
     "cohere2_moe": TreeFamily(modeling_cohere2_moe),
     # Its 512-wide global heads run no flash kernel.
     "gemma4_text": TreeFamily(modeling_gemma4, attn_implementations=(SDPA_FLEX_SLIDING,)),
+    "gemma": TreeFamily(modeling_gemma),
+    "gemma2": TreeFamily(modeling_gemma2),
+    "gemma3_text": TreeFamily(modeling_gemma3),
     "glm4_moe_lite": TreeFamily(modeling_glm4_moe_lite),
     "glm5_next_text": TreeFamily(
         modeling_glm5_next, _KIMI_DELTA_ATTENTION, sparse=modeling_glm5_next.Glm5NextTextAttention
     ),
     "gpt_oss": TreeFamily(modeling_gpt_oss),
     "laguna": TreeFamily(modeling_laguna),
+    "lfm2_moe": TreeFamily(modeling_lfm2_moe, _SHORT_CONV),
     "llama": TreeFamily(modeling_llama),
+    "llama4_text": TreeFamily(modeling_llama4),
     "ministral3": TreeFamily(modeling_ministral3),
     "mistral": TreeFamily(modeling_mistral),
     "mistral4": TreeFamily(modeling_mistral4, fused_key_value_gather=True),
@@ -149,9 +183,12 @@ TREE_FAMILIES = {
     "olmo3": TreeFamily(modeling_olmo3),
     "qwen2": TreeFamily(modeling_qwen2),
     "qwen3": TreeFamily(modeling_qwen3),
-    "qwen3_moe": TreeFamily(modeling_qwen3_moe),
-    "qwen3_5_text": TreeFamily(modeling_qwen3_5, _GATED_DELTA_NET),
     "qwen3_5_moe_text": TreeFamily(modeling_qwen3_5_moe, _GATED_DELTA_NET),
+    "qwen3_5_text": TreeFamily(modeling_qwen3_5, _GATED_DELTA_NET),
+    "qwen3_moe": TreeFamily(modeling_qwen3_moe),
+    "qwen3_next": TreeFamily(modeling_qwen3_next, _GATED_DELTA_NET),
+    "qwen3_vl_text": TreeFamily(modeling_qwen3_vl),
+    "step3p5": TreeFamily(modeling_step3p7),
 }
 
 # Admitted for pair prompts only (a prefix plan: a sequence continues a run of another one's tokens), checked against
@@ -418,6 +455,42 @@ def _tree_conv(conv):
     return with_tree_plan
 
 
+def _install_projection_conv(attention_class: type, projection_class: type, conv: ProjectionConv) -> None:
+    """Each node's projection reads the last tokens of its path through its taps, as :func:`_tree_conv` gives a conv."""
+    attention_forward, projection_forward = attention_class.forward, projection_class.forward
+
+    @functools.wraps(attention_forward)
+    def attention_with_plan(self, *args, **kwargs):
+        projection = getattr(self, conv.projection_attr)
+        setattr(projection, _PROJECTION_PLAN_ATTR, kwargs.get(TREE_ATTENTION_KEY))
+        try:
+            return attention_forward(self, *args, **kwargs)
+        finally:
+            setattr(projection, _PROJECTION_PLAN_ATTR, None)
+
+    @functools.wraps(projection_forward)
+    def projection_with_plan(self, hidden_states, *args, **kwargs):
+        plan = getattr(self, _PROJECTION_PLAN_ATTR, None)
+        if plan is None:
+            return projection_forward(self, hidden_states, *args, **kwargs)
+        if PROMPT_STATES_KEY in plan or "conv" not in plan:
+            raise ValueError(
+                f"{projection_class.__name__} convolves along the sequence, and this plan carries no path conv part "
+                f"for it (prompt-state and pair-prompt plans do not). Turn the prompt sharing off for this model."
+            )
+        if any(arg is not None for arg in (*args, *kwargs.values())):
+            raise ValueError(
+                f"tree attention runs {projection_class.__name__} without a cache or a padding mask, as a tree row "
+                f"has neither. Pass use_cache=False and no 2D attention_mask."
+            )
+        part = plan["conv"]
+        behind = GatherTokens.apply(hidden_states, part["index"], 1)
+        return tuple(out.index_select(1, part["own"]) for out in conv.forward(self, behind, part["seq_idx"]))
+
+    patch_layer_forward(attention_class, attention_with_plan)
+    patch_layer_forward(projection_class, projection_with_plan)
+
+
 @functools.lru_cache(maxsize=1)
 def _host_bounds(bounds: tuple[int, ...]) -> torch.Tensor:
     """Cached, so a one-level plan hands every layer the same objects, which fla's chunk-index cache keys on."""
@@ -557,6 +630,12 @@ def _tree_mamba_scan(scan):
 _RECURRENCE_WRAPS = {"mamba2_chunk_scan": _tree_mamba_scan}
 
 
+def register_tree_family(model_type: str, family: TreeFamily) -> None:
+    """Idempotent. For a family whose module Halo owns, called from that module, so this module names no family."""
+    if TREE_FAMILIES.setdefault(model_type, family) is not family:
+        raise ValueError(f"model_type={model_type!r} already has a different tree family registered")
+
+
 def _require_tree_family(model_config, *, prefix: bool = False) -> TreeFamily:
     """``prefix`` admits the families verified for prefix plans only."""
     model_type = getattr(text_config(model_config), "model_type", None)
@@ -571,12 +650,28 @@ def _require_tree_family(model_config, *, prefix: bool = False) -> TreeFamily:
     return family
 
 
+def reject_prompt_state_plans(model_config) -> None:
+    """Refuse a family whose projection convolves along the sequence: a prompt-state plan carries no conv part for it."""
+    family = _require_tree_family(model_config)
+    if family.projection_conv is not None:
+        raise ValueError(
+            f"model_type={getattr(text_config(model_config), 'model_type', None)!r} convolves inside "
+            f"{family.projection_conv.projection_attr}, and a prompt-state plan carries no conv part for it."
+        )
+
+
+def _conv_kernel(family: TreeFamily, config) -> int | None:
+    if family.stateful is not None:
+        return getattr(config, family.stateful.conv_kernel_field)
+    return family.projection_conv.kernel(config) if family.projection_conv is not None else None
+
+
 def resolve_tree_plan_options(model_config, *, prefix: bool = False) -> dict[str, int | bool | None]:
     """The model-dependent arguments of :func:`~halo.models.attention.tree_plan.build_tree_attention_plan`."""
     family, config = _require_tree_family(model_config, prefix=prefix), text_config(model_config)
     return {
         "sliding_window": getattr(config, "sliding_window", None),
-        "conv_kernel": getattr(config, family.stateful.conv_kernel_field) if family.stateful else None,
+        "conv_kernel": _conv_kernel(family, config),
         "sparse_attention": family.sparse is not None,
     }
 
@@ -640,7 +735,11 @@ def reject_unsupported_tree_attention(
                 f"heads run, takes no gradient for it. Set tree_full_attention: gather."
             )
     if family.stateful is not None:
-        require_linear_attention_kernels(getattr(text_config(model_config), "model_type", None), "tree_packing")
+        require_linear_attention_kernels(
+            getattr(text_config(model_config), "model_type", None),
+            "tree_packing",
+            conv_only=family.stateful.recurrence is None,
+        )
     if family.sparse is not None:
         reject_unfoldable_tree_options(model_config, lora_target_modules, quantization_config)
 
@@ -667,11 +766,16 @@ def install_tree_attention(model, full_form: FullAttentionForm, *, prefix: bool 
         return
     module.ALL_ATTENTION_FUNCTIONS = TreeAttentionRegistry(module.ALL_ATTENTION_FUNCTIONS)
     if family.stateful is not None:
-        recurrence_wrap = _RECURRENCE_WRAPS.get(family.stateful.recurrence, _tree_recurrence)
-        for name, wrap in ((family.stateful.conv, _tree_conv), (family.stateful.recurrence, recurrence_wrap)):
-            setattr(module, name, wrap(getattr(module, name)))
+        setattr(module, family.stateful.conv, _tree_conv(getattr(module, family.stateful.conv)))
+        if (recurrence := family.stateful.recurrence) is not None:
+            wrap = _RECURRENCE_WRAPS.get(recurrence, _tree_recurrence)
+            setattr(module, recurrence, wrap(getattr(module, recurrence)))
     if family.sparse is not None:
         patch_layer_forward(family.sparse, tree_sparse_forward(family.sparse.forward))
+    if family.projection_conv is not None:
+        attr = family.projection_conv.projection_attr
+        for attention_class, projection_class in {(type(layer), type(getattr(layer, attr))) for layer in attentions}:
+            _install_projection_conv(attention_class, projection_class, family.projection_conv)
     if is_global_main_process():
         full_layers = f"{family.sparse.__name__} selects on each path" if family.sparse else full_form
         logger.info(f"Installed tree attention on {module.__name__} (full layers: {full_layers})")
@@ -718,7 +822,7 @@ def warm_split_form_kernels(model_config, *, dtype: torch.dtype) -> None:
 def warm_recurrent_mixer_kernels(model, *, dtype: torch.dtype) -> None:
     """Compiles the recurrence kernels that take and return a state. A no-op for a family without one."""
     stateful = _require_tree_family(model.config).stateful
-    if stateful is None:
+    if stateful is None or stateful.recurrence is None:
         return
     config = text_config(model.config)
     mixer = copy.deepcopy(_decoder_layer_modules(model, stateful.layer_attr, stateful.mixer_class)[0]).to(dtype)

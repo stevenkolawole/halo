@@ -2,6 +2,8 @@
 """A tree forward equals the per-example forward, through the oracle and through the flash seam, on every family tree
 attention admits. ``tests/gpu/kernels/test_fa4_tree_attention.py`` pins the CUDA kernels."""
 
+from dataclasses import replace
+
 import pytest
 import torch
 from peft import LoraConfig, get_peft_model
@@ -11,6 +13,7 @@ from halo.data.tree_layout import DEPTH_COLUMN, POSITION_COLUMN
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.models import segment_markers
 from halo.models.attention import tree_plan
+from halo.models.attention.selection import uses_fa4_dedicated_head_dim
 from halo.models.attention.tree import (
     TREE_FAMILIES,
     TreeAttentionRegistry,
@@ -29,13 +32,18 @@ from halo.models.attention.tree_plan import (
     build_node_table,
     build_tree_attention_plan,
 )
+from halo.models.capabilities import supports_prompt_state_carry
+from halo.models.families.zaya import patch_zaya_packed_document_isolation
 from halo.models.introspection.config_access import text_config
 from tests.common.tiny_models import (
     TINY_DENSE_ATTENTION_FAMILIES,
     TINY_DENSE_FAMILY,
+    TINY_GEMMA_FAMILY,
+    TINY_LLAMA4_FAMILY,
     TINY_MINISTRAL3_VLM_FAMILY,
     TINY_MOE_FAMILIES,
     TINY_MUSE_GLIMMER_FAMILY,
+    TINY_QWEN3_VL_FAMILY,
     TINY_QWEN35_DENSE_FAMILY,
     TINY_SLIDING_DENSE_FAMILIES,
     TINY_UNWRAPPED_MOE_FAMILY,
@@ -44,6 +52,7 @@ from tests.common.tiny_models import (
 from tests.common.trees import (
     additive_mask,
     checkpointing_gaps,
+    concat_columns,
     example_rows,
     randomize_sinks,
     reference_varlen,
@@ -53,6 +62,14 @@ from tests.common.trees import (
 
 WINDOW = 6
 VOCAB = 1024
+
+
+def _zaya_as_loaded(overrides: dict):
+    """The loader's patch hands Zaya's flash interface the ``position_ids`` its model forward drops."""
+    patch_zaya_packed_document_isolation()
+    return TINY_MOE_FAMILIES["zaya"].build(overrides)
+
+
 # GPT-OSS gets a window that crosses node boundaries; the Qwen3.5 pair one period of its layer pattern (three
 # GatedDeltaNet layers, one attention layer).
 FAMILIES = {
@@ -60,6 +77,7 @@ FAMILIES = {
     "cohere2_moe": (TINY_MOE_FAMILIES["cohere2_moe"], {"sliding_window": WINDOW}),
     "glm4_moe_lite": (TINY_MOE_FAMILIES["glm4_moe_lite"], {}),
     "laguna": (TINY_MOE_FAMILIES["laguna"], {"sliding_window": WINDOW}),
+    "lfm2_moe": (TINY_MOE_FAMILIES["lfm2_moe"], {}),
     "llama": (TINY_DENSE_ATTENTION_FAMILIES["llama"], {}),
     "mistral": (TINY_DENSE_ATTENTION_FAMILIES["mistral"], {"sliding_window": WINDOW}),
     "mistral4": (TINY_MOE_FAMILIES["mistral4"], {"vocab_size": VOCAB}),
@@ -74,6 +92,18 @@ FAMILIES = {
     "qwen3_moe": (TINY_MOE_FAMILIES["qwen3_moe"], {"num_hidden_layers": 3}),
     "qwen3_5_text": (TINY_QWEN35_DENSE_FAMILY, {"num_hidden_layers": 4}),
     "qwen3_5_moe_text": (TINY_MOE_FAMILIES["qwen3_5_moe_text"], {"num_hidden_layers": 4}),
+    "gemma": (TINY_GEMMA_FAMILY, {}),
+    "gemma2": (TINY_DENSE_ATTENTION_FAMILIES["gemma2"], {"sliding_window": WINDOW}),
+    "gemma3_text": (TINY_DENSE_ATTENTION_FAMILIES["gemma3_text"], {"sliding_window": WINDOW}),
+    "llama4_text": (TINY_LLAMA4_FAMILY, {"vocab_size": VOCAB, "no_rope_layers": [1, 0]}),
+    "qwen3_next": (TINY_MOE_FAMILIES["qwen3_next"], {"num_hidden_layers": 4}),
+    "qwen3_vl_text": (TINY_QWEN3_VL_FAMILY, {}),
+    "step3p5": (TINY_MOE_FAMILIES["step3p7"], {"sliding_window": WINDOW}),
+    # Taps reaching 5 tokens back, past the 4-token middle node into the trunk.
+    "zaya": (
+        replace(TINY_MOE_FAMILIES["zaya"], build=_zaya_as_loaded),
+        {"vocab_size": VOCAB, "cca_time0": 3, "cca_time1": 4},
+    ),
 }
 # Every family under the split form with a reentrant checkpoint and the gather form with a non-reentrant one, and the
 # gather form's no-grad first pass of a reentrant checkpoint once.
@@ -179,19 +209,56 @@ def _install_reference_flash_kernel(monkeypatch, calls: list[dict]) -> None:
     pytest.importorskip("flash_attn.cute")
     flash_utils.lazy_import_flash_attention("flash_attention_4")
     monkeypatch.setattr(flash_utils, "_flash_varlen_fn", reference_varlen(calls))
-    monkeypatch.setattr(flash_utils, "_flash_fn", None)
+    varlen = reference_varlen([])
+
+    def dense(query, key, value, *, softmax_scale, causal, **kwargs):
+        """A family whose attention drops ``position_ids`` (Llama 4) reaches the stock path as one dense sequence."""
+        batch, length = query.shape[:2]
+        assert batch == 1
+        cu = torch.tensor([0, length], dtype=torch.int32)
+        out = varlen(
+            query[0],
+            key[0],
+            value[0],
+            cu_seqlens_q=cu,
+            cu_seqlens_k=cu,
+            max_seqlen_q=length,
+            max_seqlen_k=length,
+            causal=causal,
+            softmax_scale=softmax_scale,
+            window_size=kwargs.get("window_size", (None, None)),
+        )
+        return out[0][None]
+
+    monkeypatch.setattr(flash_utils, "_flash_fn", dense)
+
+
+def _attention_layers(model) -> list[torch.nn.Module]:
+    return [module for name, module in model.named_modules() if name.endswith("self_attn")]
+
+
+def _reads_plan_outside_attention(family: TreeFamily) -> bool:
+    return family.stateful is not None or family.projection_conv is not None
 
 
 def _install(model, monkeypatch, form: str) -> TreeFamily:
     family = TREE_FAMILIES[text_config(model.config).model_type]
     replaced = ["ALL_ATTENTION_FUNCTIONS"]
     if family.stateful is not None:
-        replaced += [family.stateful.conv, family.stateful.recurrence]
+        replaced += [name for name in (family.stateful.conv, family.stateful.recurrence) if name is not None]
     for name in replaced:
         monkeypatch.setattr(family.module, name, getattr(family.module, name))
+    if family.projection_conv is not None:
+        for layer in _attention_layers(model):
+            for owner in (type(layer), type(getattr(layer, family.projection_conv.projection_attr))):
+                monkeypatch.setattr(owner, "forward", owner.forward)
     # The segment-aware kernels are CUDA builds; on CPU the toolkit's own routes stand in for them.
     monkeypatch.setattr(segment_markers, "GDN_SEGMENT_AWARE_BACKENDS", ())
     monkeypatch.setattr(model.config, "_attn_implementation", "flash_attention_4")
+    if form == "split" and uses_fa4_dedicated_head_dim(model.config):
+        with pytest.raises(ValueError, match="head_dim-256 kernel"):
+            install_tree_attention(model, form)
+        pytest.skip("the split form is refused on FA4's head_dim-256 kernel; the gather cell covers this family")
     install_tree_attention(model, form)
     assert isinstance(family.module.ALL_ATTENTION_FUNCTIONS, TreeAttentionRegistry)
     return family
@@ -217,8 +284,8 @@ def test_the_dense_tree_masks_reproduce_every_example_alone(model, tree, alone, 
     backend = model.config._attn_implementation
     family = _install(model, monkeypatch, "gather")
     monkeypatch.setattr(model.config, "_attn_implementation", backend)
-    # Attention takes the dense masks; only a stateful family's linear-attention layers read the plan.
-    mixers = _plan(model, columns, "gather") if family.stateful else {}
+    # Attention takes the dense masks; only a family's linear-attention layers or projection convs read the plan.
+    mixers = _plan(model, columns, "gather") if _reads_plan_outside_attention(family) else {}
 
     model.zero_grad()
     tree_logits = _tree_forward(model, columns, attention_mask=_oracle_masks(model, columns), **mixers)
@@ -241,7 +308,7 @@ def test_the_dense_tree_masks_reproduce_every_example_alone(model, tree, alone, 
     # Without the masks the row is one causal sequence; with the masks alone a stateful family's convolution and
     # recurrence still run across it; with the window in row order a branch loses its trunk. Each must move the logits.
     assert (_tree_forward(model, columns, **mixers) - tree_logits).abs().max() > 1e-2
-    if family.stateful:
+    if _reads_plan_outside_attention(family):
         masked_only = _tree_forward(model, columns, attention_mask=_oracle_masks(model, columns))
         assert (masked_only - tree_logits).abs().max() > 1e-2
     if _window(model) is None:
@@ -368,6 +435,39 @@ def test_a_lora_wrapped_model_reads_the_tree_under_the_adapter(tree, monkeypatch
         _install(model, monkeypatch, "split")
         assert _worst_gap(_tree_forward(model, columns, **_plan(model, columns, "split")), alone) < 5e-5
         assert _worst_gap(_tree_forward(model, columns), alone) > 1e-2
+
+
+def test_a_projection_conv_keeps_the_trees_of_one_row_apart(tree, monkeypatch):
+    """The second tree's root has no path behind it, so its first taps would otherwise read the gathered tokens of
+    the tree before it."""
+    paths, _, columns = tree
+    document = paths[0][::-1][:9]
+    row = concat_columns([columns, tree_columns([document], [[True] * len(document)])])
+    tiny_family, overrides = FAMILIES["zaya"]
+    model = tiny_family_model(tiny_family, overrides=overrides).eval()
+    table = build_node_table(row[POSITION_COLUMN], row[DEPTH_COLUMN])
+    with torch.no_grad():
+        alone = [
+            (rows, model(input_ids=row["input_ids"][rows][None], use_cache=False).logits[0])
+            for rows in example_rows(table)
+        ]
+        _install_reference_flash_kernel(monkeypatch, [])
+        _install(model, monkeypatch, "gather")
+        assert len(alone) == 5
+        assert _worst_gap(_tree_forward(model, row, **_plan(model, row, "gather")), alone) < 5e-5
+
+
+def test_a_projection_conv_refuses_a_plan_without_its_path_conv_part(tree, monkeypatch):
+    """A pair-prompt plan carries attention parts only; read as one sequence, the conv would cross the branches."""
+    _, _, columns = tree
+    tiny_family, overrides = FAMILIES["zaya"]
+    model = tiny_family_model(tiny_family, overrides=overrides).eval()
+    _install_reference_flash_kernel(monkeypatch, [])
+    _install(model, monkeypatch, "gather")
+    table = build_node_table(columns[POSITION_COLUMN], columns[DEPTH_COLUMN])
+    plan = build_tree_attention_plan(table, sliding_window=None, full_form="gather")
+    with pytest.raises(ValueError, match="no path conv part"), torch.no_grad():
+        _tree_forward(model, columns, **{TREE_ATTENTION_KEY: plan})
 
 
 def test_the_ancestor_merge_matches_finite_differences():
@@ -557,7 +657,7 @@ def test_the_key_gather_sums_a_shared_tokens_gradient_in_fp32():
     ("tiny_family", "attn", "form", "match"),
     [
         pytest.param(
-            TINY_MOE_FAMILIES["lfm2_moe"], "flash_attention_4", "split", "not available for model_type", id="family"
+            TINY_MOE_FAMILIES["deepseek_v4"], "flash_attention_4", "split", "not available for model_type", id="family"
         ),
         pytest.param(TINY_MOE_FAMILIES["gpt_oss"], "eager", "split", "is verified on", id="backend"),
         pytest.param(TINY_MOE_FAMILIES["gpt_oss"], "flash_attention_3", "gather", "is verified on", id="fa3"),
@@ -617,6 +717,26 @@ def test_attention_layers_from_another_module_are_refused(monkeypatch):
     with pytest.raises(ValueError, match="attention layers come from .*transformers_modules.remote"):
         install_tree_attention(model, "split")
     assert module.ALL_ATTENTION_FUNCTIONS is registry
+
+
+def test_pair_prompts_are_refused_where_a_projection_convolves():
+    """Prompt sharing reads a conv kernel off the family as a stateful mixer and refuses it before the load; a pair-prompt
+    plan carries no conv part for Zaya's CCA taps."""
+    zaya = tiny_family_model(TINY_MOE_FAMILIES["zaya"]).config
+    assert resolve_tree_plan_options(zaya, prefix=True)["conv_kernel"] is not None
+    assert not supports_prompt_state_carry(zaya)
+    assert resolve_tree_plan_options(tiny_family_model(TINY_DENSE_FAMILY).config, prefix=True)["conv_kernel"] is None
+
+
+def test_a_llama4_row_longer_than_its_attention_chunk_fails_loudly(tree, monkeypatch):
+    """The tree plan has no chunked layout, so a chunk shorter than the row must stop the forward, not run unchunked."""
+    _, _, columns = tree
+    family, overrides = FAMILIES["llama4_text"]
+    model = tiny_family_model(family, overrides={**overrides, "attention_chunk_size": WINDOW}).eval()
+    _install_reference_flash_kernel(monkeypatch, [])
+    _install(model, monkeypatch, "gather")
+    with pytest.raises(ValueError, match="chunked attention"):
+        _tree_forward(model, columns, **_plan(model, columns, "gather"))
 
 
 if __name__ == "__main__":

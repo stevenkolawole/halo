@@ -12,6 +12,7 @@ from torch import nn
 
 from halo.kernels.histogram import accumulate_bincount
 from halo.models.attention.packed_position_ids import get_stashed_position_ids, install_packed_position_ids_injection
+from halo.models.attention.tree import ProjectionConv, TreeFamily, register_tree_family
 from halo.models.gradient_checkpointing import counts_toward_expert_load, patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.segment_markers import document_ids, document_starts
@@ -226,3 +227,12 @@ def patch_zaya_packed_document_isolation() -> None:
     _install_document_isolated_cca(zaya_modeling.ZayaCCAProjection)
     if is_global_main_process():
         logger.info("Patched Zaya attention and CCA projections for packed-document isolation")
+
+
+# Tree rows fork the CCA conv's taps per node through the same document-isolated forward packed rows run.
+register_tree_family(
+    "zaya",
+    TreeFamily(
+        zaya_modeling, projection_conv=ProjectionConv("qkv_proj", project_documents_apart, cca_tree_conv_kernel)
+    ),
+)
