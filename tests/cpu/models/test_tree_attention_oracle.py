@@ -38,7 +38,6 @@ from tests.common.tiny_models import (
     TINY_QWEN3_VL_FAMILY,
     TINY_QWEN35_DENSE_FAMILY,
     TINY_SLIDING_DENSE_FAMILIES,
-    TINY_UNWRAPPED_COMPOSITE_FAMILIES,
     TINY_UNWRAPPED_MOE_FAMILY,
     tiny_family_model,
 )
@@ -80,7 +79,6 @@ FAMILIES = {
     "gemma2": (TINY_DENSE_ATTENTION_FAMILIES["gemma2"], {"sliding_window": WINDOW}),
     "gemma3_text": (TINY_DENSE_ATTENTION_FAMILIES["gemma3_text"], {"sliding_window": WINDOW}),
     "llama4_text": (TINY_LLAMA4_FAMILY, {}),
-    "minimax_m3_vl_text": (TINY_UNWRAPPED_COMPOSITE_FAMILIES["minimax_m3_vl"], {}),
     "qwen3_next": (TINY_MOE_FAMILIES["qwen3_next"], {"num_hidden_layers": 4}),
     "qwen3_vl_text": (TINY_QWEN3_VL_FAMILY, {}),
     "step3p5": (TINY_MOE_FAMILIES["step3p7"], {"sliding_window": WINDOW}),

@@ -23,7 +23,6 @@ from transformers.models.laguna import modeling_laguna
 from transformers.models.lfm2_moe import modeling_lfm2_moe
 from transformers.models.llama import modeling_llama
 from transformers.models.llama4 import modeling_llama4
-from transformers.models.minimax_m3_vl import modeling_minimax_m3_vl
 from transformers.models.ministral3 import modeling_ministral3
 from transformers.models.mistral import modeling_mistral
 from transformers.models.mistral4 import modeling_mistral4
@@ -140,7 +139,6 @@ TREE_FAMILIES = {
     "lfm2_moe": TreeFamily(modeling_lfm2_moe, _SHORT_CONV),
     "llama": TreeFamily(modeling_llama),
     "llama4_text": TreeFamily(modeling_llama4),
-    "minimax_m3_vl_text": TreeFamily(modeling_minimax_m3_vl),
     "ministral3": TreeFamily(modeling_ministral3),
     "mistral": TreeFamily(modeling_mistral),
     "mistral4": TreeFamily(modeling_mistral4),
