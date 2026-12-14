@@ -16,14 +16,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
 )
-from halo.distributed.expert_parallel.moe_layer.expert_seats import EXPERT_PLACEMENT
 from halo.distributed.grad_reduce import GRAD_BUCKET_MB
-from halo.distributed.transfer_savings import (
-    EARLY_OUTPUT_LAYER_ENV,
-    EMBEDDING_ROWS_ENV,
-    early_output_layer_enabled,
-    embedding_rows_enabled,
-)
 from halo.env import fs_probe_timeout, nccl_timeout, store_timeout, weight_sync_gather_ahead
 from halo.model_loading.dtype import resolved_float32_matmul_precision
 from halo.models.attention.sdpa_flex_sliding import flex_sliding_enabled
@@ -42,7 +35,6 @@ def rank_uniform_settings() -> dict[str, object]:
     derives it from topology identically on every rank of a group."""
     return {
         "HALO_EP_CAPACITY_DEDUP": EP_CAPACITY_DEDUP,
-        "HALO_EP_EXPERT_PLACEMENT": EXPERT_PLACEMENT,
         "HALO_DEEPEP_GPU_TIMEOUT_SECONDS": DEEPEP_GPU_TIMEOUT_S,
         "HALO_DEEPEP_NUM_SMS": DEEPEP_NUM_SMS,
         "HALO_DEEPEP_NUM_QPS": DEEPEP_NUM_QPS,
@@ -57,8 +49,6 @@ def rank_uniform_settings() -> dict[str, object]:
         "EP_DISABLE_GIN": os.environ.get("EP_DISABLE_GIN", "").strip() or None,
         FLASH_ATTENTION_DETERMINISTIC_ENV: flash_attention_deterministic(),
         "HALO_FLEX_SLIDING": flex_sliding_enabled(),
-        EMBEDDING_ROWS_ENV: embedding_rows_enabled(),
-        EARLY_OUTPUT_LAYER_ENV: early_output_layer_enabled(),
         "HALO_FP32_MATMUL_PRECISION": resolved_float32_matmul_precision(),
         "HALO_WEIGHT_SYNC_GATHER_AHEAD": weight_sync_gather_ahead(),
         "HALO_WEIGHT_SYNC_PARITY_PROBE": resolve_parity_probe_mode(),
