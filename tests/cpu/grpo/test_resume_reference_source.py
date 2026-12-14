@@ -73,7 +73,13 @@ def _resumed_policy(tmp_path, monkeypatch):
         runtime,
         training,
         model_config,
-        SimpleNamespace(reset_sinks=True, train_sinks=False, text_only_model=False, init_from_scratch=False),
+        SimpleNamespace(
+            reset_sinks=True,
+            train_sinks=False,
+            text_only_model=False,
+            init_from_scratch=False,
+            fla_gated_norm_fixed_nb=True,
+        ),
     )
     return policy, model_config, parallelism_config, checkpoint, base, trained
 

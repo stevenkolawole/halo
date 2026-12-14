@@ -886,6 +886,9 @@ class _LoadHost(CheckpointingMixin):
     def _restore_trainer_sidecars(self, checkpoint):
         self.restored.append(checkpoint)
 
+    def _send_experts_home(self):
+        """No expert placement on this host."""
+
 
 def test_a_resume_restores_the_trainer_sidecars_and_a_best_model_load_does_not(monkeypatch):
     monkeypatch.setattr(checkpointing_mod, "load_resume_weights", lambda *args, **kwargs: True)
