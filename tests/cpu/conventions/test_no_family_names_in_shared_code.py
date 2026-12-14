@@ -41,12 +41,10 @@ def _shared_modules() -> list:
     )
 
 
-@pytest.mark.cpu
 def test_registries_declare_model_types():
     assert {"gpt_oss", "gemma4_text", "nemotron_h"} <= _registered_model_types()
 
 
-@pytest.mark.cpu
 @pytest.mark.parametrize("path", _shared_modules(), ids=lambda path: str(path.relative_to(REPO_ROOT)))
 def test_no_family_names_in_shared_code(path):
     module = str(path.relative_to(REPO_ROOT))
@@ -59,3 +57,7 @@ def test_no_family_names_in_shared_code(path):
         f"{module} names model families {found}: read the fact from halo.models.capabilities or "
         f"the family's registry, not a model_type string."
     )
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

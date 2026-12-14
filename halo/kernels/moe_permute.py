@@ -18,17 +18,17 @@ _SMALL_INDEX_ROWS = 16
 # is, without the pad copy and its fill (deepep/backends.py, ``_ElasticBackend._pad``).
 WIRE_ROWS_ATTR = "_halo_wire_rows"
 # hidden width -> wire width, set by the elastic backend of a layer that pads. Empty without EP or without padding.
-_WIRE_WIDTH: dict[int, int] = {}
+_wire_width: dict[int, int] = {}
 
 
 def set_wire_width(hidden: int, width: int) -> None:
-    _WIRE_WIDTH[hidden] = width
+    _wire_width[hidden] = width
 
 
 def wire_rows(n_rows: int, hidden: int, device: torch.device, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
     """``(full, out)``: ``out`` is ``[n_rows, hidden]``, a view of ``full``'s first ``hidden`` columns when this width is
     sent padded, else ``full`` itself. A kernel writing ``full``'s row stride and width must zero the extra columns."""
-    width = _WIRE_WIDTH.get(hidden, hidden)
+    width = _wire_width.get(hidden, hidden)
     full = torch.empty((n_rows, width), device=device, dtype=dtype)
     if width == hidden:
         return full, full

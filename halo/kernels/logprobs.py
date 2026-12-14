@@ -73,7 +73,7 @@ def _logprob_chunk(chunk_logits: torch.Tensor, chunk_labels: torch.Tensor) -> to
     return logps.gather(-1, chunk_labels.unsqueeze(-1)).squeeze(-1)
 
 
-_QUACK_OFF: list[bool] = []  # set once quack's kernel failed to build on an sm_120 card
+_quack_off: list[bool] = []  # set once quack's kernel failed to build on an sm_120 card
 
 
 @functools.cache
@@ -96,7 +96,7 @@ def _quack_logprobs(logits: torch.Tensor, index: torch.Tensor) -> torch.Tensor |
     saves only their log-sum-exp, and backward writes the logits' gradient in one pass, so no fp32 plane is built or
     recomputed. None when the logits are off a Hopper or Blackwell GPU, not 16-bit floats (a float32 reference keeps torch's
     path), or not unit-stride."""
-    cross_entropy = _quack_cross_entropy() if logits.is_cuda and not _QUACK_OFF else None
+    cross_entropy = _quack_cross_entropy() if logits.is_cuda and not _quack_off else None
     if (
         cross_entropy is None
         or logits.dtype not in (torch.bfloat16, torch.float16)
@@ -115,7 +115,7 @@ def _quack_logprobs(logits: torch.Tensor, index: torch.Tensor) -> torch.Tensor |
         if torch.cuda.get_device_capability()[0] != 12:
             raise
         _quack_cross_entropy.cache_clear()
-        _QUACK_OFF.append(True)
+        _quack_off.append(True)
         return None
     return logps[0] if logits.dim() == 2 else torch.stack(logps)
 

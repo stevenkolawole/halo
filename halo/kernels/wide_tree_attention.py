@@ -1,7 +1,7 @@
 """Tree attention on wide heads (Gemma 4's 512-wide global layers): the query heads of each KV head folded into the rows
 of one fp32-accumulating cuBLAS product, the online softmax and the backward's dS in one Triton pass per tile, each query
 masked to its key interval ``[first, last]`` over the gathered keys, key tiles outside a query tile's span skipped.
-Builds on mevlanayalcin/halo opt-gemma, ``halo/kernels/gemma4_wide_attention.py`` at 337de50e (causal documents)."""
+Builds on mevlanayalcin/halo opt-gemma at 337de50e, its Gemma 4 wide attention kernel (causal documents)."""
 
 import torch
 import triton

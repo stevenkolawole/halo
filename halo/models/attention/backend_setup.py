@@ -332,9 +332,9 @@ def warm_fa4_kernels(
 
 # Tree-row kernel warm-ups of attention backends that read the tree plan in their own forward, by backend name. A
 # backend module registers its own at import, so the tree path never imports it.
-TREE_KERNEL_WARMUPS: dict[str, Callable[..., None]] = {}
+tree_kernel_warmups: dict[str, Callable[..., None]] = {}
 
 
 def register_tree_kernel_warmup(attn_implementation: str, warm: Callable[..., None]) -> None:
     """``warm(model, dtype=...)`` replaces the flash warm-up of tree rows for models resolved to ``attn_implementation``."""
-    TREE_KERNEL_WARMUPS[attn_implementation] = warm
+    tree_kernel_warmups[attn_implementation] = warm

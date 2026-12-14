@@ -34,7 +34,7 @@ from transformers.models.qwen3_5 import modeling_qwen3_5
 from transformers.models.qwen3_5_moe import modeling_qwen3_5_moe
 from transformers.models.qwen3_moe import modeling_qwen3_moe
 
-from halo.models.attention.backend_setup import TREE_KERNEL_WARMUPS, WARMUP_MIN_SEQ_LEN, warm_fa4_kernels
+from halo.models.attention.backend_setup import WARMUP_MIN_SEQ_LEN, tree_kernel_warmups, warm_fa4_kernels
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
 from halo.models.attention.layout import resolve_head_dim, resolve_num_key_value_heads
 from halo.models.attention.packed_position_ids import FlashInterfaceViewBase
@@ -638,7 +638,7 @@ def warm_tree_kernels(model, *, dtype: torch.dtype, full_form: FullAttentionForm
     """Rank-local, best-effort. Left to the first batch that holds a branch, each compile stalls that rank alone, so
     the caller runs this on every rank behind one fence."""
     try:
-        if (warm := TREE_KERNEL_WARMUPS.get(effective_attn_implementation(model.config))) is not None:
+        if (warm := tree_kernel_warmups.get(effective_attn_implementation(model.config))) is not None:
             warm(model, dtype=dtype)
         elif _require_tree_family(model.config).sparse is None:
             if full_form == "split":
