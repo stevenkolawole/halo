@@ -260,7 +260,12 @@ def test_every_input_reaches_its_documents_through_one_split():
     row; a split's backward joins them at once."""
     lengths = (4,) * 16
     inputs = _scan_inputs(1, sum(lengths), requires_grad=True)
-    out = nemotron_h._document_chunk_scan(**inputs, **_scan_arguments(), seq_idx=_seq_idx(lengths))
+    arguments = _scan_arguments()
+    A, _ = arguments.pop("A"), arguments.pop("return_final_states")
+    layout = nemotron_h._row_layout(_seq_idx(lengths))
+    out = nemotron_h._scan_documents(
+        layout, inputs["hidden_states"], inputs["dt"], A, inputs["B"], inputs["C"], **arguments
+    )
     seen, stack, names = set(), [out.grad_fn], []
     while stack:
         node = stack.pop()
@@ -280,14 +285,47 @@ def test_a_cached_row_of_documents_is_refused():
         )
 
 
-def test_every_mamba_layer_reads_one_host_copy_of_the_boundaries(patched, monkeypatch):
+@pytest.mark.parametrize(
+    "rows",
+    [(_LENGTHS,), ((8, 8, 16),), ((9, 15), (24,), (3, 3, 18)), ((1,) * 13,)],
+    ids=["inside_chunks", "on_chunk_edges", "several_rows", "single_tokens"],
+)
+def test_the_masked_scan_equals_each_document_alone_and_reads_no_host_copy(monkeypatch, rows):
+    """The masked scan: the row at its own shapes, its states masked at each boundary, gives each document's
+    output and every input's gradient as the document scanned alone, with no layout read on the host."""
+    monkeypatch.setattr(nemotron_h, "_row_layout", lambda *_a: pytest.fail("read the row's layout on the host"))
+    inputs = _scan_inputs(len(rows), sum(rows[0]), requires_grad=True)
+    seq_idx = torch.cat([_seq_idx(row) for row in rows])
+    masked = nemotron_h._document_chunk_scan(**inputs, **_scan_arguments(), seq_idx=seq_idx)
+    alone = torch.cat(
+        [
+            torch.cat(_alone(UPSTREAM_MAMBA2_CHUNK_SCAN, inputs, _spans_of(row, index)), dim=1)
+            for index, row in enumerate(rows)
+        ]
+    )
+    assert _rel(masked, alone) < _EXACT
+    weights = torch.randn_like(alone)
+    tensors = list(inputs.values())
+    expected = torch.autograd.grad((alone * weights).sum(), tensors)
+    for grad, reference in zip(torch.autograd.grad((masked * weights).sum(), tensors), expected, strict=True):
+        assert _rel(grad, reference) < _EXACT
+
+
+def test_the_masked_scan_leaves_a_cached_call_to_the_document_layout():
+    with pytest.raises(ValueError, match="no one state"):
+        nemotron_h._document_chunk_scan(
+            **_scan_inputs(1, sum(_LENGTHS)), **_scan_arguments(return_final_states=True), seq_idx=_seq_idx(_LENGTHS)
+        )
+
+
+def test_a_packed_row_reads_no_host_copy_of_the_boundaries(patched, monkeypatch):
     calls = []
     derive = nemotron_h.row_documents
     monkeypatch.setattr(nemotron_h, "row_documents", lambda *args: calls.append(args) or derive(*args))
     row = _packed_row(_LENGTHS)
     with torch.no_grad():
         _crossing_model()(**row, use_cache=False)
-    assert len(calls) == 1, "the tiny model holds two Mamba layers"
+    assert not calls, "the masked scan reads the boundaries on the device"
 
 
 @pytest.mark.parametrize("attn_implementation", ["eager", "sdpa"])
@@ -295,6 +333,11 @@ def test_every_mamba_layer_reads_one_host_copy_of_the_boundaries(patched, monkey
 def test_a_packed_row_equals_its_documents_alone_through_the_whole_model(patched, attn_implementation, build):
     model = build(attn_implementation)
     assert _row_vs_alone(model, _packed_row(_LENGTHS), _LENGTHS) < _EXACT * 10
+
+
+def test_a_packed_row_under_the_masked_scan_equals_its_documents_alone_through_the_whole_model(patched, monkeypatch):
+    monkeypatch.setattr(nemotron_h, "_row_layout", lambda *_a: pytest.fail("read the row's layout on the host"))
+    assert _row_vs_alone(_crossing_model(), _packed_row(_LENGTHS), _LENGTHS) < _EXACT * 10
 
 
 def test_without_its_markers_the_row_crosses(patched):

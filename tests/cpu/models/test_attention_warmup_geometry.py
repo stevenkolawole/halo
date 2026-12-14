@@ -32,10 +32,11 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.models.step3p7.configuration_step3p7 import Step3p7TextConfig
 from transformers.models.step3p7.modeling_step3p7 import Step3p7TextModel
 
+from halo.data.collators.smpo import share_pair_prompts
 from halo.distributed.context_parallel import ulysses_attention
 from halo.distributed.context_parallel.ulysses_attention import UlyssesAttention
 from halo.distributed.context_parallel.ulysses_model import apply_ulysses_attention
-from halo.models.attention import sdpa_flex_sliding
+from halo.models.attention import sdpa_flex_sliding, tree
 from halo.models.attention.backend_setup import FA4_BWD_PACK_GQA_ENV, WARMUP_MIN_SEQ_LEN, warm_fa4_kernels
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, apply_sinks_policy
 from halo.models.attention.layout import AttentionCall, attention_calls, non_causal_attention_calls
@@ -43,7 +44,10 @@ from halo.models.attention.sdpa_flex_sliding import (
     flex_attention_calls,
     register_flex_sliding_attention,
     warm_flex_sliding_kernels,
+    warm_flex_tree_kernels,
 )
+from halo.models.attention.tree import install_tree_attention, resolve_tree_plan_options, warm_tree_kernels
+from halo.models.attention.tree_plan import TREE_ATTENTION_KEY, build_prefix_attention_plan
 from tests.common.attention_stubs import PACKED_ROWS, CompileCountingCute, install_compile_counting_cute
 from tests.common.flex_sliding import FLEX_ROWS, flex_layers, flex_sliding_on_cpu, no_device_check, train_row
 from tests.common.models import (
@@ -57,6 +61,7 @@ from tests.common.models import (
 from tests.common.tiny_models import (
     TINY_DENSE_FAMILIES,
     TINY_DENSE_FAMILY,
+    TINY_GEMMA4_TEXT_FLEX_FAMILY,
     TINY_MOE_FAMILIES,
     TINY_MOE_VLM_FAMILIES,
     TINY_UNWRAPPED_COMPOSITE_FAMILIES,
@@ -248,6 +253,43 @@ def test_a_flex_warmed_model_compiles_nothing_on_its_first_rows(build):
                 assert len(calls) == flex_layers(model, lengths), f"{lengths}: {len(calls)} FlexAttention calls"
 
 
+@pytest.mark.usefixtures("fresh_dynamo")
+def test_a_flex_tree_warmed_gemma4_compiles_nothing_on_shared_prompt_rows(monkeypatch):
+    """SMPO's shared rows gather more keys than they hold queries, which Dynamo's duck sizing tells apart from the
+    warm-up of rows of documents once their tile counts differ (the first row); the tree warm-up compiles that graph.
+    Every layer of each row runs FlexAttention."""
+    flex = register_flex_sliding_attention()
+    torch.manual_seed(0)
+    model = tiny_family_model(TINY_GEMMA4_TEXT_FLEX_FAMILY).to(torch.bfloat16).train()
+    model.config._attn_implementation = flex
+    module = tree.TREE_FAMILIES["gemma4_text"].module
+    monkeypatch.setattr(module, "ALL_ATTENTION_FUNCTIONS", module.ALL_ATTENTION_FUNCTIONS)
+    install_tree_attention(model, "gather")
+    window, vocab = model.config.sliding_window, model.config.vocab_size
+    calls: list = []
+    with (
+        mock.patch.object(flex_attention_module, "_validate_device", no_device_check),
+        mock.patch.object(sdpa_flex_sliding, "_compiled_flex", _traced_flex(calls)),
+    ):
+        warm_flex_sliding_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+        warm_flex_tree_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+        assert len(calls) == 4 * len(flex_attention_calls(model))  # each call and row shape, training and forward-only
+        with (
+            mock.patch.object(torch._dynamo.config, "error_on_recompile", True),
+            mock.patch.dict(ALL_ATTENTION_FUNCTIONS._global_mapping, {flex: flex_sliding_on_cpu}),
+        ):
+            for rows in ([[300, 330, 320]], [[40, 170, 129], [1, 60, 70]]):
+                width = max(max(row) for row in rows)
+                tokens, plan = share_pair_prompts(rows, width, sliding_window=window)
+                ids = torch.randint(3, vocab, (1, len(tokens)))
+                calls.clear()
+                out = model(
+                    input_ids=ids, position_ids=(tokens % width)[None], use_cache=False, **{TREE_ATTENTION_KEY: plan}
+                )
+                out.logits.float().pow(2).mean().backward()
+                assert len(calls) == model.config.num_hidden_layers, f"{rows}: {len(calls)} FlexAttention calls"
+
+
 def test_the_flex_warmup_skips_softcapped_calls():
     """A softcapped call keeps SDPA."""
     model = Gemma2ForCausalLM(Gemma2Config(**TINY_GEMMA2_CONFIG))
@@ -313,6 +355,29 @@ def test_every_flash_model_compiles_nothing_on_rows_of_one_tile(cute, name):
     warmed, dispatched = _warm_then_run_rows(cute, name, rows=([100], [60, 40]))
     assert any(key.single_block for key in dispatched), "no single-block backward reached the flash kernel"
     assert dispatched <= warmed, f"compiled mid-run: {sorted(dispatched - warmed, key=str)}"
+
+
+@pytest.mark.parametrize("name", ["gpt_oss", "qwen3"])
+def test_short_sequences_behind_a_prefix_compile_nothing(cute, name):
+    """A batch of sequences that each fit one tile, where one reads a gathered prefix longer than that."""
+    torch.manual_seed(0)
+    model = tiny_family_model({**TINY_DENSE_FAMILIES, **TINY_MOE_FAMILIES}[name])
+    if name == "gpt_oss":
+        apply_sinks_policy(model, model.config, policy=SinksPolicy.NEUTRALIZED, attn_implementation=FA4)
+    model = _on_fa4(model)
+    install_tree_attention(model, "gather")
+    warm_fa4_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+    with mock.patch.object(tree, "warm_fa4_kernels", partial(warm_fa4_kernels, device=torch.device("cpu"))):
+        warm_tree_kernels(model, dtype=torch.bfloat16, full_form="gather")
+    warmed = set(cute.compiled)
+    cute.calls.clear()
+    window = resolve_tree_plan_options(model.config)["sliding_window"]
+    plan = build_prefix_attention_plan([100, 90], [(0, 0), (0, 60)], sliding_window=window)
+    positions = torch.cat([torch.arange(100), torch.arange(60, 150)]).unsqueeze(0)
+    ids = torch.randint(3, 64, (1, 190))
+    model(input_ids=ids, position_ids=positions, use_cache=False, **{TREE_ATTENTION_KEY: plan})[0].sum().backward()
+    assert any(key.single_block and not key.single_key_block for key in cute.calls), "no call had the new shape"
+    assert set(cute.calls) <= warmed, sorted(set(cute.calls) - warmed, key=str)
 
 
 def test_a_reentrant_checkpoint_compiles_nothing_on_its_first_step(cute):

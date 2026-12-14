@@ -6,8 +6,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from torch.nn.attention import flex_attention as flex_attention_module
-from torch.nn.attention.flex_attention import BlockMask, flex_attention
+from torch.nn.attention.flex_attention import flex_attention
 from transformers import (
     AutoModelForCausalLM,
     Gemma2Config,
@@ -30,7 +29,7 @@ from halo.models.attention.sdpa_flex_sliding import (
     resolve_flex_sliding_attn_implementation,
 )
 from tests.common.attention_stubs import causal_attention
-from tests.common.flex_sliding import flex_sliding_on_cpu, no_device_check
+from tests.common.flex_sliding import dense_blocks, flex_sliding_kernels_on_cpu
 from tests.common.models import TINY_GLM4_MOE_LITE_CONFIG
 from tests.common.numerics import fro_rel_err
 from tests.common.tiny_models import (
@@ -222,13 +221,6 @@ def _documents(lengths: list[int], pad: int = 0) -> torch.Tensor:
     return (document[:, None] == document[None]) & (positions[None] <= positions[:, None]) & real[:, None] & real
 
 
-def _dense_blocks(counts: torch.Tensor, indices: torch.Tensor, kv_blocks: int) -> torch.Tensor:
-    dense = torch.zeros(counts.shape[-1], kv_blocks, dtype=torch.bool)
-    for row, (count, order) in enumerate(zip(counts[0, 0], indices[0, 0], strict=True)):
-        dense[row, order[:count]] = True
-    return dense
-
-
 @pytest.mark.parametrize("lengths, pad", [([300, 7, 150], 0), ([200, 250], 60), ([129], 0)])
 def test_a_packed_full_mask_reduces_to_exactly_its_tiles(lengths, pad):
     mask = _documents(lengths, pad)
@@ -237,8 +229,8 @@ def test_a_packed_full_mask_reduces_to_exactly_its_tiles(lengths, pad):
     padded = torch.nn.functional.pad(mask, (0, -seq % TILE, 0, -seq % TILE))
     tiles = padded.view(padded.shape[0] // TILE, TILE, -1, TILE)
     kv_blocks = tiles.shape[2]
-    partial = _dense_blocks(block_mask.kv_num_blocks, block_mask.kv_indices, kv_blocks)
-    full = _dense_blocks(block_mask.full_kv_num_blocks, block_mask.full_kv_indices, kv_blocks)
+    partial = dense_blocks(block_mask.kv_num_blocks, block_mask.kv_indices, kv_blocks)
+    full = dense_blocks(block_mask.full_kv_num_blocks, block_mask.full_kv_indices, kv_blocks)
     assert torch.equal(full, tiles.all(dim=(1, 3)))
     assert torch.equal(partial | full, tiles.any(dim=(1, 3)))
     assert not (partial & full).any()
@@ -327,40 +319,6 @@ def test_full_layer_flex_matches_per_document_attention():
     assert torch.equal(out[:, real:], torch.zeros_like(out[:, real:]))  # a padded query attends nothing
 
 
-def _as_the_kernel_reads(block_mask: BlockMask) -> BlockMask:
-    """As the compiled kernel reads: a full tile whole, a partial tile through the function, any other tile not at all.
-    Uncompiled FlexAttention evaluates the function alone, which would hide a wrong tile list."""
-    kv_blocks = block_mask.kv_indices.shape[-1]
-    partial = _dense_blocks(block_mask.kv_num_blocks, block_mask.kv_indices, kv_blocks)
-    full = _dense_blocks(block_mask.full_kv_num_blocks, block_mask.full_kv_indices, kv_blocks)
-    mask_mod = block_mask.mask_mod
-
-    def read(b, h, q_idx, kv_idx):
-        q_tile, kv_tile = q_idx // TILE, kv_idx // TILE
-        return full[q_tile, kv_tile] | (partial[q_tile, kv_tile] & mask_mod(b, h, q_idx, kv_idx))
-
-    return BlockMask.from_kv_blocks(
-        block_mask.kv_num_blocks,
-        block_mask.kv_indices,
-        block_mask.full_kv_num_blocks,
-        block_mask.full_kv_indices,
-        BLOCK_SIZE=TILE,
-        mask_mod=read,
-        seq_lengths=block_mask.seq_lengths,
-    )
-
-
-def _uncompiled_kernel(calls: list):
-    """Appends to ``calls`` as proof the path ran, since a fallback to SDPA would reproduce the SDPA model exactly."""
-
-    def kernel(query, key, value, *, block_mask, **kwargs):
-        calls.append(1)
-        query, key, value = (t.as_subclass(torch.Tensor) for t in (query, key, value))
-        return flex_attention(query, key, value, block_mask=_as_the_kernel_reads(block_mask), **kwargs)
-
-    return kernel
-
-
 def _loss_and_grads(model, batch: dict) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     model.zero_grad(set_to_none=True)
     out = model(**batch, use_cache=False)
@@ -382,12 +340,7 @@ def test_the_flex_model_matches_the_sdpa_model(family, batch, lengths):
     text_config._attn_implementation = SDPA_FLEX_SLIDING
     assert max(lengths) > text_config.sliding_window  # the window masks keys
     inputs = batch(lengths, text_config.vocab_size)
-    calls = []
-    with (
-        patch.object(flex_attention_module, "_validate_device", no_device_check),
-        patch.object(sdpa_flex_sliding, "_compiled_flex", _uncompiled_kernel(calls)),
-        patch.dict(ALL_ATTENTION_FUNCTIONS._global_mapping, {SDPA_FLEX_SLIDING: flex_sliding_on_cpu}),
-    ):
+    with flex_sliding_kernels_on_cpu() as calls:
         loss, grads = _loss_and_grads(candidate, inputs)
     ref_loss, ref_grads = _loss_and_grads(reference, inputs)
     assert len(calls) == text_config.num_hidden_layers * inputs["input_ids"].shape[0]
@@ -409,12 +362,7 @@ def test_heads_narrower_than_flex_takes_keep_sdpa(head_dim):
     text_config = candidate.config.get_text_config()
     text_config._attn_implementation = SDPA_FLEX_SLIDING
     inputs = _packed([150, 30, 90], text_config.vocab_size)
-    calls = []
-    with (
-        patch.object(flex_attention_module, "_validate_device", no_device_check),
-        patch.object(sdpa_flex_sliding, "_compiled_flex", _uncompiled_kernel(calls)),
-        patch.dict(ALL_ATTENTION_FUNCTIONS._global_mapping, {SDPA_FLEX_SLIDING: flex_sliding_on_cpu}),
-    ):
+    with flex_sliding_kernels_on_cpu() as calls:
         loss, _ = _loss_and_grads(candidate, inputs)
     ref_loss, _ = _loss_and_grads(reference, inputs)
     runs = head_dim >= sdpa_flex_sliding.FLEX_MIN_HEAD_DIM
