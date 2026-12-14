@@ -186,10 +186,9 @@ def require_segment_aware_kernels(model_config, mode: str) -> None:
     require_linear_attention_kernels(getattr(model_config, "model_type", None), mode)
 
 
-def require_linear_attention_kernels(model_type: str | None, mode: str, *, conv_only: bool = False) -> None:
-    """Tree packing segments GLM-5 Next's KDA through the same two kernels, and LFM2's ShortConv through the conv's."""
-    backends = [backend for backend in GDN_SEGMENT_AWARE_BACKENDS if not conv_only or backend is SEQ_IDX_CONV_BACKEND]
-    missing = ", ".join(name for name, is_available in backends if not is_available())
+def require_linear_attention_kernels(model_type: str | None, mode: str) -> None:
+    """Tree packing segments GLM-5 Next's KDA through the same two kernels."""
+    missing = ", ".join(name for name, is_available in GDN_SEGMENT_AWARE_BACKENDS if not is_available())
     if missing:
         raise ValueError(
             f"{mode}=True is refused for the linear-attention family "

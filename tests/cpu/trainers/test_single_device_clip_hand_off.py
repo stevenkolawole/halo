@@ -157,5 +157,20 @@ def test_every_family_steps_alike_under_the_deferred_clip(family):
     assert moved, "no moment moved: the comparison is blind"
 
 
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+def test_non_finite_norm_gives_torchs_coefficient(bad):
+    """A NaN or inf norm scales the gradients exactly as ``clip_grad_norm_`` does (NaN stays NaN, inf gives a zero
+    coefficient), so the hand-off never turns a bad step into a clean one."""
+    total_norm = torch.tensor(bad)
+    params = [torch.nn.Parameter(torch.ones(3))]
+    params[0].grad = torch.tensor([bad, 1.0, 1.0])
+    reference = torch.nn.utils.clip_grad_norm_(params, MAX_GRAD_NORM)
+    assert torch.equal(reference, total_norm) or (reference.isnan() and total_norm.isnan())
+    coefficient = torch_clip_coefficient(MAX_GRAD_NORM, total_norm)
+    deferred = torch.tensor([bad, 1.0, 1.0]) * coefficient
+    assert torch.equal(deferred.isnan(), params[0].grad.isnan())
+    assert torch.equal(deferred.nan_to_num(), params[0].grad.nan_to_num())
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
