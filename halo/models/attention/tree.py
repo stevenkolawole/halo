@@ -4,6 +4,7 @@ sequence mixers read their part of the collator's plan, on backends pinned again
 import copy
 import functools
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from types import ModuleType, SimpleNamespace
 
@@ -38,6 +39,7 @@ from transformers.models.qwen3_moe import modeling_qwen3_moe
 from transformers.models.qwen3_next import modeling_qwen3_next
 from transformers.models.qwen3_vl import modeling_qwen3_vl
 from transformers.models.step3p7 import modeling_step3p7
+from transformers.models.zaya import modeling_zaya
 
 from halo.models.attention.backend_setup import WARMUP_MIN_SEQ_LEN, warm_fa4_kernels
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
@@ -57,6 +59,7 @@ from halo.models.attention.tree_plan import (
     build_tree_attention_plan,
 )
 from halo.models.attention.tree_sparse import reject_unfoldable_tree_options, tree_sparse_forward
+from halo.models.families.zaya import cca_tree_conv_kernel, project_documents_apart
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.config_access import text_config
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
@@ -95,12 +98,24 @@ class _StatefulMixer:
 
 
 @dataclass(frozen=True)
+class _ProjectionConv:
+    """A causal conv inside a projection the attention calls without the plan. ``projection_attr`` names the projection
+    on each attention layer; ``forward(projection, hidden_states, seq_idx)`` runs it with no tap crossing a document of
+    ``seq_idx``; ``kernel(config)`` is the tokens a tap window spans, its own included."""
+
+    projection_attr: str
+    forward: Callable
+    kernel: Callable
+
+
+@dataclass(frozen=True)
 class TreeFamily:
     """``sparse`` is the class of key-selecting softmax layers, which read the plan in their own forward."""
 
     module: ModuleType
     stateful: _StatefulMixer | None = None
     sparse: type | None = None
+    projection_conv: _ProjectionConv | None = None
 
 
 _GATED_DELTA_NET = _StatefulMixer(
@@ -149,7 +164,13 @@ TREE_FAMILIES = {
     "qwen3_next": TreeFamily(modeling_qwen3_next, _GATED_DELTA_NET),
     "qwen3_vl_text": TreeFamily(modeling_qwen3_vl),
     "step3p5": TreeFamily(modeling_step3p7),
+    "zaya": TreeFamily(
+        modeling_zaya, projection_conv=_ProjectionConv("qkv_proj", project_documents_apart, cca_tree_conv_kernel)
+    ),
 }
+
+# Where an attention layer leaves the plan for its projection, for the length of the layer's forward.
+_PROJECTION_PLAN_ATTR = "_halo_tree_plan"
 
 
 class _GatherTokens(torch.autograd.Function):
@@ -376,6 +397,42 @@ def _tree_conv(conv):
     return with_tree_plan
 
 
+def _install_projection_conv(attention_class: type, projection_class: type, conv: _ProjectionConv) -> None:
+    """Each node's projection reads the last tokens of its path through its taps, as :func:`_tree_conv` gives a conv."""
+    attention_forward, projection_forward = attention_class.forward, projection_class.forward
+
+    @functools.wraps(attention_forward)
+    def attention_with_plan(self, *args, **kwargs):
+        projection = getattr(self, conv.projection_attr)
+        setattr(projection, _PROJECTION_PLAN_ATTR, kwargs.get(TREE_ATTENTION_KEY))
+        try:
+            return attention_forward(self, *args, **kwargs)
+        finally:
+            setattr(projection, _PROJECTION_PLAN_ATTR, None)
+
+    @functools.wraps(projection_forward)
+    def projection_with_plan(self, hidden_states, *args, **kwargs):
+        plan = getattr(self, _PROJECTION_PLAN_ATTR, None)
+        if plan is None:
+            return projection_forward(self, hidden_states, *args, **kwargs)
+        if PROMPT_STATES_KEY in plan or "conv" not in plan:
+            raise ValueError(
+                f"{projection_class.__name__} convolves along the sequence, and this plan carries no path conv part "
+                f"for it (prompt-state and pair-prompt plans do not). Turn the prompt sharing off for this model."
+            )
+        if any(arg is not None for arg in (*args, *kwargs.values())):
+            raise ValueError(
+                f"tree attention runs {projection_class.__name__} without a cache or a padding mask, as a tree row "
+                f"has neither. Pass use_cache=False and no 2D attention_mask."
+            )
+        part = plan["conv"]
+        behind = _GatherTokens.apply(hidden_states, part["index"], 1)
+        return tuple(out.index_select(1, part["own"]) for out in conv.forward(self, behind, part["seq_idx"]))
+
+    patch_layer_forward(attention_class, attention_with_plan)
+    patch_layer_forward(projection_class, projection_with_plan)
+
+
 @functools.lru_cache(maxsize=1)
 def _host_bounds(bounds: tuple[int, ...]) -> torch.Tensor:
     """Cached, so a one-level plan hands every layer the same objects, which fla's chunk-index cache keys on."""
@@ -462,12 +519,18 @@ def _require_tree_family(model_config) -> TreeFamily:
     return family
 
 
+def _conv_kernel(family: TreeFamily, config) -> int | None:
+    if family.stateful is not None:
+        return getattr(config, family.stateful.conv_kernel_field)
+    return family.projection_conv.kernel(config) if family.projection_conv is not None else None
+
+
 def resolve_tree_plan_options(model_config) -> dict[str, int | bool | None]:
     """The model-dependent arguments of :func:`~halo.models.attention.tree_plan.build_tree_attention_plan`."""
     family, config = _require_tree_family(model_config), text_config(model_config)
     return {
         "sliding_window": getattr(config, "sliding_window", None),
-        "conv_kernel": getattr(config, family.stateful.conv_kernel_field) if family.stateful else None,
+        "conv_kernel": _conv_kernel(family, config),
         "sparse_attention": family.sparse is not None,
     }
 
@@ -555,6 +618,10 @@ def install_tree_attention(model, full_form: FullAttentionForm) -> None:
             setattr(module, name, wrap(getattr(module, name)))
     if family.sparse is not None:
         patch_layer_forward(family.sparse, tree_sparse_forward(family.sparse.forward))
+    if family.projection_conv is not None:
+        attr = family.projection_conv.projection_attr
+        for attention_class, projection_class in {(type(layer), type(getattr(layer, attr))) for layer in attentions}:
+            _install_projection_conv(attention_class, projection_class, family.projection_conv)
     if is_global_main_process():
         full_layers = f"{family.sparse.__name__} selects on each path" if family.sparse else full_form
         logger.info(f"Installed tree attention on {module.__name__} (full layers: {full_layers})")

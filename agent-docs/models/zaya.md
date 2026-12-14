@@ -57,6 +57,8 @@ Every mixer is isolated, on every backend. `ZayaModel.forward` declares `positio
 
     On a single-document row the patch computes upstream's arithmetic, equal in fp64 for values and gradients. In bf16 it replaces the upstream conv with three small GEMMs at the same error against fp64 as the upstream conv: 6.8e-3 relative on a ZAYA1-8B projection, both measured on CPU. It keeps the two shifted q/k copies for backward, about 3 KiB more activation per token per layer than the upstream conv pair (7.9 against 5 KiB).
 
+[Tree packing](../optimization/tree-packing.md#attention) runs the same patched projection over each node behind the last tokens of its path.
+
 Cached decoding keeps upstream's path; a cached prefill takes the patched one and writes the same conv and recurrent state. An adapter on `conv_qk_depthwise` / `conv_qk_grouped` would be bypassed, so the patched forward raises on one.
 
 ## Router balancing
