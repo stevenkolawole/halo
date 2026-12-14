@@ -7,6 +7,7 @@ import functools
 import inspect
 import logging
 import os
+from collections.abc import Callable
 
 import torch
 from transformers import PreTrainedModel, masking_utils
@@ -232,10 +233,13 @@ def _fa4_bwd_pack_gqa_choices() -> tuple[str, ...]:
     return (pinned,) if pinned in ("0", "1") else ("0", "1")
 
 
-def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torch.device | None = None) -> None:
+def warm_fa4_kernels(
+    model: PreTrainedModel, *, dtype: torch.dtype, device: torch.device | None = None, behind_prefix: bool = False
+) -> None:
     """Rank-local and best-effort. A first-use JIT compile on one rank lets its peers race into the next collective, so
     the caller fences every rank around it and nothing here may gate a collective. A softcapped layer warms its dense
-    call only, as a softcap stays off FA4's varlen kernels."""
+    call only, as a softcap stays off FA4's varlen kernels. ``behind_prefix`` warms instead what sequences reading a
+    gathered prefix add: the backward of queries that fit one tile over keys that do not."""
     try:
         config = getattr(model, "config", None)
         if config is None:
@@ -275,17 +279,23 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
 
         dense_fn, varlen_fn = flash_kernel("flash_attention_4", varlen=False), flash_kernel("flash_attention_4")
 
+        tile = _FA4_QUERY_TILE_ROWS
+        row_lengths = [(tile, seq_len)] if behind_prefix else [(seq_len, seq_len), (tile, tile)]
+
         def _warm_rows(heads, kv_heads, head_dim, *, varlen=True, **kw) -> int:
             """A dense row and two varlen documents (a real ``cu_seqlens``) at each warm-up length; returns how many."""
             calls = 0
-            for length in (seq_len, _FA4_QUERY_TILE_ROWS):
-                _warm(dense_fn, (1, length, heads, head_dim), (1, length, kv_heads, head_dim), **kw)
-                calls += 1
+            for queries, keys in row_lengths:
+                if not behind_prefix:
+                    _warm(dense_fn, (1, queries, heads, head_dim), (1, keys, kv_heads, head_dim), **kw)
+                    calls += 1
                 if varlen:
-                    cu_seqlens = torch.arange(0, 3 * length, length, device=device, dtype=torch.int32)
-                    bounds = {"cu_seqlens_q": cu_seqlens, "cu_seqlens_k": cu_seqlens}
-                    bounds |= {"max_seqlen_q": length, "max_seqlen_k": length}
-                    _warm(varlen_fn, (2 * length, heads, head_dim), (2 * length, kv_heads, head_dim), **bounds, **kw)
+                    bounds = {"max_seqlen_q": queries, "max_seqlen_k": keys}
+                    for side, length in (("q", queries), ("k", keys)):
+                        bounds[f"cu_seqlens_{side}"] = torch.arange(
+                            0, 3 * length, length, device=device, dtype=torch.int32
+                        )
+                    _warm(varlen_fn, (2 * queries, heads, head_dim), (2 * keys, kv_heads, head_dim), **bounds, **kw)
                     calls += 1
             return calls
 
@@ -305,7 +315,8 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
                     kwargs = {**layer_kwargs, **({"window_size": (window - 1, window - 1)} if window else {})}
                     variants += _warm_rows(heads, kv_heads, head_dim, varlen=not softcap, **kwargs)
         # One image reaches the dense call and several the varlen one, each image alone.
-        for heads, head_dim in sorted(non_causal_attention_calls(model, "flash_attention_4")):
+        images = () if behind_prefix else non_causal_attention_calls(model, "flash_attention_4")
+        for heads, head_dim in sorted(images):
             variants += _warm_rows(heads, heads, head_dim, causal=False)
         torch.cuda.synchronize()
         if is_global_main_process():
@@ -317,3 +328,13 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
     except Exception as e:
         # On every rank, as the skip is rank-local and a rank without the warm-up desyncs later.
         logger.warning(f"FA4 kernel warmup skipped (non-fatal): {type(e).__name__}: {e}")
+
+
+# Tree-row kernel warm-ups of attention backends that read the tree plan in their own forward, by backend name. A
+# backend module registers its own at import, so the tree path never imports it.
+tree_kernel_warmups: dict[str, Callable[..., None]] = {}
+
+
+def register_tree_kernel_warmup(attn_implementation: str, warm: Callable[..., None]) -> None:
+    """``warm(model, dtype=...)`` replaces the flash warm-up of tree rows for models resolved to ``attn_implementation``."""
+    tree_kernel_warmups[attn_implementation] = warm
