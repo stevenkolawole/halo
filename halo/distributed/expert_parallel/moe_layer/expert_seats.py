@@ -62,6 +62,7 @@ class ExpertSeats:
     def __init__(self, num_experts: int, device: torch.device):
         self.home = list(range(num_experts))
         self.device = device
+        self.counting = True
         self.assign(self.home)
 
     def assign(self, seating: Sequence[int]) -> None:
@@ -78,8 +79,15 @@ class ExpertSeats:
         """The seats of the router's picks, which is what the dispatch takes for expert ids."""
         return experts if self.at_home else self._seat_of[experts.long()].to(experts.dtype)
 
-    def record(self, recv_counts: Sequence[int]) -> None:
-        """Add one dispatch's receive counts, which DeepEP already has on the host."""
+    def record(self, recv_counts: Sequence[int] | torch.Tensor) -> None:
+        """Add one dispatch's receive counts: host ints from DeepEP, or a device tensor under ep_receive_counts_on_device,
+        summed on the device and read once, between optimizer steps. Nothing is kept once no plan is left to read it."""
+        if not self.counting:
+            return
+        if isinstance(recv_counts, torch.Tensor):
+            received = self.received
+            self.received = recv_counts.clone() if received is None else received + recv_counts  # pyright: ignore[reportAttributeAccessIssue, reportOperatorIssue]
+            return
         self.received = [a + b for a, b in zip(self.received or [0] * len(recv_counts), recv_counts, strict=True)]
 
 
@@ -103,6 +111,9 @@ class ExpertPlacement:
             layer.expert_seats = ExpertSeats(layer.num_experts, layer.expert_named_params()[0][1].device)
         self._plan = [_seats_of(layer).home for layer in self.layers]
         self._steps = 0
+        # One plan keeps the first seating: each later plan reads every layer's counts and moves expert rows and their
+        # optimizer state, about 20 ms of Small 4's mean step on 8 B300s.
+        self.plans = type(layers[0]).EXPERT_PLACEMENT_PLANS if config.placement_plans is None else config.placement_plans
 
     def before_step(self) -> None:
         """Give a moved layer's unused experts the zero gradient they have beside a used one. Without it a rank whose
@@ -116,9 +127,16 @@ class ExpertPlacement:
     def after_step(self) -> None:
         """COLLECTIVE, after every optimizer step: plan after steps 1, 2, 4, ..., and reseat what a save sent home."""
         self._steps += 1
-        if self._steps.bit_count() == 1:
+        if self._steps.bit_count() == 1 and self._plans_left():
             self._replan()
+            if self.plans and self._steps.bit_length() >= self.plans:
+                for layer in self.layers:
+                    layer.expert_seats.counting = False  # pyright: ignore[reportOptionalMemberAccess]
         self._seat(self._plan)
+
+    def _plans_left(self) -> bool:
+        """Whether this step's plan is among the first ``plans``."""
+        return not self.plans or self._steps.bit_length() <= self.plans
 
     def go_home(self) -> None:
         """COLLECTIVE. Every expert back on the rank a checkpoint expects it on, until the next optimizer step."""
@@ -129,7 +147,9 @@ class ExpertPlacement:
         for row, layer in zip(mine, self.layers, strict=True):
             seats, first = _seats_of(layer), self.rank * layer.experts_per_rank
             if seats.received is not None:
-                row[seats.seating[first : first + layer.experts_per_rank]] = torch.tensor(seats.received)
+                row[seats.seating[first : first + layer.experts_per_rank]] = torch.as_tensor(seats.received).to(
+                    row.device, row.dtype
+                )
                 seats.received = None
             # Rows can change ranks only where these agree: the optimizer keeps one count for all of a rank's experts.
             row[-1] = int(self.optimizer.state.get(layer.expert_named_params()[0][1], {}).get("step", 0))
@@ -154,6 +174,8 @@ class ExpertPlacement:
         for layer, seating in zip(self.layers, plan, strict=True):
             if _seats_of(layer).seating == seating:
                 continue
+            # An update deferred to the next forward (ep_defer_expert_updates) must land on the rows it was computed for.
+            getattr(self.optimizer, "flush_deferred_updates", lambda: None)()
             for _, param in layer.expert_named_params():
                 state = self.optimizer.state.get(param, {})
                 per_row = [value for value in state.values() if torch.is_tensor(value) and value.shape == param.shape]

@@ -2,6 +2,7 @@
 """Offline GRPO's KL term under PP must equal the non-PP objective. A wrong seam gives a wrong number with no crash, so
 the PP loss is pinned against the real ``_compute_loss_inner`` on identical logits with both clamps binding."""
 
+import contextlib
 import types
 
 import pytest
@@ -94,6 +95,7 @@ def _stub(*, beta, loss_type, pg, min_log_prob, policy, reference) -> types.Simp
         _pp_ref_sweep=None,
         _live_min_log_prob=min_log_prob,
         _joined_rows=OfflineGRPOTrainer._joined_rows,
+        _keeping_layers=lambda *_: contextlib.nullcontext(),  # every layer checkpointed as configured
     )
     for name in (
         "_get_per_token_logps",

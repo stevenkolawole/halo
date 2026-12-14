@@ -86,12 +86,33 @@ class OfflineGRPOConfig(
             "See KeptLayers."
         },
     )
+    kept_layers_reserved_gib: float | None = field(
+        default=None,
+        metadata={
+            "help": "With kept_layers_per_step or attention-only checkpoints on MoE towers: the GiB of the card the memory "
+            "forecast leaves free for memory outside torch and fragmentation. Unset: the family's ModelCapabilities "
+            "row (8 GiB for Mistral Small 4), else 10% of the card. "
+            "See halo.models.kept_layers."
+        },
+    )
     checkpoint_saves_matmuls: bool | None = field(
         default=None,
         metadata={
             "help": "Unset: on for Muse Glimmer where gradient_checkpointing is on and rows pack. With gradient_checkpointing (non-reentrant) on packed rows: every checkpointed decoder layer keeps "
             "the outputs of its matrix products and recomputes only what lies between them. Losses and gradients are "
             "those of full checkpointing. Not with kept_layers_per_step. See KeptLayers."
+        },
+    )
+    checkpoint_attention_only: bool | None = field(
+        default=None,
+        metadata={
+            "help": "Unset: on for MoE towers with a llama-4 query scale (Mistral 4) whose rows pack under "
+            "gradient_checkpointing without checkpoint_saves_matmuls, off otherwise. "
+            "With gradient_checkpointing: every decoder layer drops its whole-layer checkpoint and checkpoints "
+            "only its attention, so the MLP or MoE block, with its expert exchange, runs once per step and keeps its "
+            "activations. Losses and gradients are those of full checkpointing. With kept_layers_per_step, the last "
+            "layers the memory forecast allows also keep their attention's activations. Not with "
+            "checkpoint_saves_matmuls. See halo.models.kept_layers."
         },
     )
     min_log_prob: float | None = field(

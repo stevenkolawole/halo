@@ -50,12 +50,18 @@ def _train(rank: int, joined: bool) -> tuple[list[torch.Tensor], int]:
         _ep_config=config,
         _ep_layers=lambda: layers,
         _classify_deferred_params=lambda _: ([], [], []),
+        _top_level_model=lambda: torch.nn.ModuleList(layers),
         optimizer=optimizer,
         state=SimpleNamespace(global_step=0),
         args=SimpleNamespace(max_grad_norm=1.0),
         parallelism_config=SimpleNamespace(is_tp_mode=False),
     )
-    for name in ("_register_grad_sync_step_hooks", "_run_deferred_grad_sweep", "_sync_qlora_grads"):
+    for name in (
+        "_register_grad_sync_step_hooks",
+        "_run_deferred_grad_sweep",
+        "_sync_qlora_grads",
+        "_grad_divide_deferring_optimizer",
+    ):
         setattr(host, name, MethodType(getattr(DistributedTrainerMixin, name), host))
     if joined:
         host._register_grad_sync_step_hooks()

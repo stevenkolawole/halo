@@ -4,7 +4,7 @@ positions restart per row, the document markers the family's mixers read, and th
 from typing import NamedTuple
 
 import torch
-from accelerate.utils import send_to_device
+from accelerate.utils import recursively_apply
 
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY, build_prefix_attention_plan
 from halo.models.segment_markers import SegmentMarkers, packed_row_segment_kwargs
@@ -19,6 +19,21 @@ class PackedRows(NamedTuple):
     position_ids: torch.Tensor
     kwargs: dict
     hidden_index: torch.Tensor
+
+
+def to_device_without_sync(data, device: torch.device):
+    """``data``'s host tensors, nested in dicts, lists and tuples, on ``device``, each tensor copied once however often it
+    appears. To a GPU they go through pinned memory without blocking: a blocking copy, or one from pageable memory, waits
+    for every kernel queued before it."""
+    moved: dict[int, torch.Tensor] = {}
+
+    def move(tensor: torch.Tensor) -> torch.Tensor:
+        if id(tensor) not in moved:
+            pinned = device.type == "cuda" and tensor.device.type == "cpu"
+            moved[id(tensor)] = (tensor.pin_memory() if pinned else tensor).to(device, non_blocking=pinned)
+        return moved[id(tensor)]
+
+    return recursively_apply(move, data)
 
 
 def build_packed_rows(
@@ -36,15 +51,11 @@ def build_packed_rows(
     source = torch.cat([torch.arange(i * row_width + lo, i * row_width + hi) for i, (lo, hi) in enumerate(spans)])
     positions = torch.cat([torch.arange(length) for length in lengths]).unsqueeze(0)
     hidden_index = torch.cat([torch.arange(end - 1 - width, end - 1) for end, width in zip(ends, widths, strict=True)])
-    device = input_ids.device
     kwargs = packed_row_segment_kwargs(positions, markers)
-    moved = {id(value): value.to(device, non_blocking=True) for value in kwargs.values() if torch.is_tensor(value)}
-    return PackedRows(
-        input_ids.reshape(-1)[source.to(device, non_blocking=True)].unsqueeze(0),
-        positions.to(device, non_blocking=True),
-        {key: moved.get(id(value), value) for key, value in kwargs.items()},
-        hidden_index.to(device, non_blocking=True),
+    source, positions, kwargs, hidden_index = to_device_without_sync(
+        (source, positions, kwargs, hidden_index), input_ids.device
     )
+    return PackedRows(input_ids.reshape(-1)[source].unsqueeze(0), positions, kwargs, hidden_index)
 
 
 class SharedPromptRows(NamedTuple):
@@ -94,14 +105,14 @@ def build_shared_prompt_rows(
             prefixes.append((first, shared))
             hidden[row] = torch.arange(start + piece.numel() - 1 - widths[row], start + piece.numel() - 1)
             start += piece.numel()
-    device = tokens[0].device
-    plan = send_to_device(build_prefix_attention_plan(lengths, prefixes, sliding_window=sliding_window), device)
-    return SharedPromptRows(
-        PackedRows(
-            torch.cat(pieces).unsqueeze(0),
-            torch.cat(positions).unsqueeze(0).to(device, non_blocking=True),
-            {TREE_ATTENTION_KEY: plan},
-            torch.cat(hidden).to(device, non_blocking=True),
+    plan, positions, hidden = to_device_without_sync(
+        (
+            build_prefix_attention_plan(lengths, prefixes, sliding_window=sliding_window),
+            torch.cat(positions).unsqueeze(0),
+            torch.cat(hidden),
         ),
-        plan["leaf_count"],
+        tokens[0].device,
+    )
+    return SharedPromptRows(
+        PackedRows(torch.cat(pieces).unsqueeze(0), positions, {TREE_ATTENTION_KEY: plan}, hidden), plan["leaf_count"]
     )

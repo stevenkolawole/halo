@@ -190,6 +190,39 @@ class ParallelismArguments(ValidatedConfig):
             "without expert TP, expert LoRA, low-precision or FSDP-sharded experts."
         },
     )
+    ep_placement_plans: int | None = field(
+        default=ParallelismConfig.ep_placement_plans,
+        metadata={
+            "help": "With ep_expert_placement: how many of the plans after steps 1, 2, 4, ... are made; 0 makes all of "
+            "them. One keeps the first seating and saves each later plan's read of every layer's counts and its moves. "
+            "Unset: the family's EXPERT_PLACEMENT_PLANS (1 for Mistral 4, all elsewhere)."
+        },
+    )
+    ep_receive_counts_on_device: bool | None = field(
+        default=ParallelismConfig.ep_receive_counts_on_device,
+        metadata={
+            "help": "The DeepEP V2 dispatch keeps its receive counts on the device (do_cpu_sync=False), and the expert "
+            "compute sorts DeepEP's -1 slots into a trailing group no product reads, so a step makes no host read per "
+            "MoE layer. Unset: the family's default (on for Mistral 4); refused for GPT-OSS, whose expert biases need "
+            "the host counts."
+        },
+    )
+    ep_receive_slot_factor: float = field(
+        default=ParallelismConfig.ep_receive_slot_factor,
+        metadata={
+            "help": "With the receive counts on the device: the expert slots kept after the sort, as a multiple of a "
+            "balanced rank's (received rows x top_k / EP size); more valid slots trip a device assert. 0 keeps every slot."
+        },
+    )
+    ep_defer_expert_updates: bool = field(
+        default=ParallelismConfig.ep_defer_expert_updates,
+        metadata={
+            "help": "With fp32_experts under AdamWBF16's fused fp32 step: each MoE layer's expert update runs on a side "
+            "stream, submitted just before the forward of the layer ahead of it, with the same kernel and inputs, so the "
+            "weights match the undeferred step bit for bit. Pending updates are flushed before the next step, saves, "
+            "loads, the step-skip settle, expert moves and the end of training. False runs them inside the step."
+        },
+    )
     context_parallel_size: int = field(
         default=ParallelismConfig.cp_size,
         metadata={
@@ -312,6 +345,14 @@ class ParallelismArguments(ValidatedConfig):
             "help": "Shard an untied nn.Linear output layer apart from the root, gathered when the forward begins and "
             "reduced when the backward leaves it; left in the root group where the model's output layer is tied or "
             "adapted. False turns it off. See agent-docs/parallelism/data-parallelism.md#shard-groups."
+        },
+    )
+    fsdp_early_first_gathers: bool | None = field(
+        default=ParallelismConfig.fsdp_early_first_gathers,
+        metadata={
+            "help": "Start the FSDP2 gathers a step's forward waits on first (root, backbone, first decoder unit, output "
+            "layer) at the top of training_step, so they run while the host prepares the batch; the forward is bitwise "
+            "unchanged. Unset: where the family's capability row declares it measured (Mistral 4)."
         },
     )
     use_hsdp: bool = field(

@@ -158,8 +158,13 @@ class DeepEPDispatcher:
     """One MoE layer's token dispatcher. At ``ep_size <= 1`` every expert is local (and DeepEP cannot run), so dispatch
     and combine are the identity and no backend is built."""
 
-    def __init__(self, ep_config: EPConfig, num_experts: int, hidden_dim: int):
+    def __init__(
+        self, ep_config: EPConfig, num_experts: int, hidden_dim: int, *, receive_counts_on_device: bool = False
+    ):
         self.ep_config = ep_config
+        # The V2 dispatch skips its host read of the receive counts (do_cpu_sync=False) and returns them as a device
+        # tensor; the expert compute then sorts DeepEP's -1 slots into a trailing group.
+        self.receive_counts_on_device = receive_counts_on_device
         self.num_experts = num_experts
         self.hidden_dim = hidden_dim
         # Under expert TP each ETP group dispatches within its own sub-EP group; without it this is the EP group.

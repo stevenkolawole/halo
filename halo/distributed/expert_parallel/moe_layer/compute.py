@@ -19,6 +19,7 @@ from halo.kernels.lowp.spec import LowpSpec
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
 from halo.models.moe.expert_layout import ExpertLayoutKind
+from halo.optimizers.bf16_shadow import BF16Shadow, cast_through_shadow
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -51,6 +52,8 @@ class EPExpertComputeMixin:
 
     # Fused GLU-combine kernel, derived from the resolved activation by ``_resolve_activation``; None = eager.
     _fused_glu_mul: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None
+    # bf16 copies of the fp32 expert banks the fused optimizer step writes, by attribute; None = cast each forward.
+    _expert_bf16_shadows: dict[str, BF16Shadow] | None = None
 
     def set_lowp_compute(self, lowp: LowpSpec, *, weight_cacheable: bool) -> bool:
         """Set this layer's expert-compute precision from ``lowp``; return whether it applies, False on the
@@ -285,10 +288,45 @@ class EPExpertComputeMixin:
         """``(sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map)`` over the valid local
         assignments; DeepEP's -1 padding is dropped (it would misalign the groups). At ``ep_size > 1`` the host-side
         counts size the sort, so it reads nothing back from the device."""
-        counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
-        sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
-            experts, weights, self.experts_per_rank, counts
-        )
+        if isinstance(recv_counts, torch.Tensor):
+            # Counts on the device (no host read): DeepEP's -1 slots become a trailing group of their own with
+            # weight 0, sorted after every expert and left out of the products' offsets.
+            E = self.experts_per_rank
+            pad = (experts < 0) | (experts >= E)
+            experts = torch.where(pad, torch.full_like(experts, E), experts)
+            weights = torch.where(pad, torch.zeros_like(weights), weights)
+            sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
+                experts, weights, E + 1, None
+            )
+            offs = offs[:E]
+            # The valid slots sort first, so a fixed prefix holds them all; inv_map's entries past it are skipped as
+            # padding. Shapes stay a function of the receive's size, with no host read.
+            slots, factor = experts.numel(), self.ep_config.receive_slot_factor
+            if factor > 0:
+                bound = min(slots, -(-int(factor * slots / self.ep_size) // 128) * 128)
+                torch._assert_async(
+                    offs[-1] <= bound,
+                    "More valid expert slots than ep_receive_slot_factor keeps; raise it.",
+                )
+                sorted_token_idx, sorted_weights, sorted_expert_ids = (
+                    sorted_token_idx[:bound],
+                    sorted_weights[:bound],
+                    sorted_expert_ids[:bound],
+                )
+            # Rows past offs[-1] (the padding group, outside every product's offsets) hold undefined values in the
+            # products' output and input gradient. inv_map sends their slots to the sentinel past the kept rows, which
+            # the unpermute and the gather backward skip, so no row of them is read and no mask pass is needed.
+            kept = sorted_token_idx.shape[0]
+            inv_map = inv_map.masked_fill(inv_map >= offs[-1], kept)
+            # Padding slots may point at receive rows DeepEP never wrote (no CPU sync: a worst-case buffer), whose bits can
+            # be NaN; a weight-0 product of NaN is still NaN in the products' weight gradients, so they read token 0.
+            past = torch.arange(kept, device=sorted_token_idx.device) >= offs[-1]
+            sorted_token_idx = sorted_token_idx.masked_fill(past, 0)
+        else:
+            counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
+            sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
+                experts, weights, self.experts_per_rank, counts
+            )
         # Atomic-free in both directions: the bf16 ``index_add_`` of the default gather backward and the
         # scatter-back is a CAS-loop atomic, ~1.5 ms per call on the gpt-oss-20b ep8 shape.
         sorted_tokens = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map)
@@ -312,10 +350,15 @@ class EPExpertComputeMixin:
     ) -> torch.Tensor:
         """``x @ W[weight_attr]`` over the base weight alone; a layer whose base is no parameter overrides it. fp32
         master weights (``fp32_experts``) on the bf16 path take one node whose weight gradient comes back in fp32
-        from the GEMM, with no separate cast."""
+        from the GEMM, with no separate cast; where the fused step wrote the bank's bf16 copy, that node reads it in
+        place of casting the bank (the same round-to-nearest bits)."""
         weight = getattr(self, weight_attr)
+        shadow = None if self._expert_bf16_shadows is None else self._expert_bf16_shadows.get(weight_attr)
         if weight.dtype != out_dtype and weight.is_cuda and (self._lowp is None or not self._lowp.enabled):
-            return grouped_mm_upcast_weight(x, weight, offs=offs, dtype=out_dtype)
+            compute_weight = None if shadow is None or out_dtype != torch.bfloat16 else shadow.current(weight)
+            return grouped_mm_upcast_weight(x, weight, offs=offs, dtype=out_dtype, compute_weight=compute_weight)
+        if shadow is not None and out_dtype == torch.bfloat16 and self._lowp is None:
+            return self._grouped_mm(x, cast_through_shadow(weight, shadow), offs=offs)
         return self._grouped_mm(x, weight.to(out_dtype), offs=offs)
 
     def _grouped_mm(

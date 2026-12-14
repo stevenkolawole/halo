@@ -32,6 +32,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
 )
+from halo.kernels.histogram import sync_free_bincount
 from halo.kernels.moe_permute import WIRE_ROWS_ATTR, set_wire_width
 from halo.log import warn_once
 from halo.runtime.consensus import rank_consensus
@@ -375,7 +376,21 @@ class _ElasticBackend(DeepEPBackend):
             num_max_tokens_per_rank=self._arena.capacity,
             num_sms=self._resolved_num_sms,
             num_qps=DEEPEP_NUM_QPS,
+            **({"do_cpu_sync": False} if self._d.receive_counts_on_device else {}),
         )
+        if self._d.receive_counts_on_device:
+            # The worst-case receive's rows past the received total are never written, ids included, so they are
+            # marked -1 here from the handle's on-device total; then the counts are the valid local ids.
+            received = handle.psum_num_recv_tokens_per_scaleup_rank[-1]
+            unwritten = torch.arange(recv_topk_idx.shape[0], device=recv_topk_idx.device) >= received
+            recv_topk_idx = recv_topk_idx.masked_fill(unwritten.unsqueeze(-1), -1)
+            return (
+                self._slice(recv_x),
+                recv_topk_idx,
+                recv_topk_weights,
+                handle,
+                device_recv_counts(recv_topk_idx, self._d.num_experts // self._d.ep_size),
+            )
         recv_counts = tuple(handle.num_recv_tokens_per_expert_list)
         return self._slice(recv_x), recv_topk_idx, recv_topk_weights, handle, recv_counts
 
@@ -507,6 +522,16 @@ class _LegacyBackend(DeepEPBackend):
     def combine_backward(self, grad_combined_x, handle):
         grad_x, _, _, _, _, _ = self.buffer.dispatch(grad_combined_x, handle=handle)
         return grad_x
+
+
+def device_recv_counts(recv_topk_idx: torch.Tensor, num_local_experts: int) -> torch.Tensor:
+    """Received slots per local expert as an int64 device tensor, with no host read; ids outside the range (DeepEP's
+    -1 padding) are not counted."""
+    ids = recv_topk_idx.reshape(-1)
+    valid = (ids >= 0) & (ids < num_local_experts)
+    return sync_free_bincount(
+        ids.clamp(0, num_local_experts - 1), num_local_experts, dtype=torch.long, weights=valid.long()
+    )
 
 
 def build_ep_backend(dispatcher: DeepEPDispatcher, backend: str) -> DeepEPBackend:

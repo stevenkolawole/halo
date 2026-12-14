@@ -498,7 +498,7 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
     def _packed_hidden_state(self, unwrapped_model, rows):
         """Hidden states at the rows' scored positions, from one backbone call under one EP capacity scope."""
         bump_forward_generation()
-        backbone = hidden_state_backbone(unwrapped_model)
+        backbone = self._kept_per_model(hidden_state_backbone, unwrapped_model)
         hidden = backbone(
             input_ids=rows.input_ids,
             attention_mask=None,
@@ -583,6 +583,17 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         logps, _ = head.logprobs(head.head_inputs(shifted_hidden), shifted_labels, self.temperature)
         return logps, shifted_labels
 
+    def _kept_per_model(self, resolve: Callable[[nn.Module], nn.Module], model: nn.Module) -> nn.Module:
+        """``resolve(model)`` for an unwrapping ``resolve``, kept per model: the unwrapping walks every module
+        (about 15 ms a call on an 18-layer MoE), and the packed scorers reach it in every forward."""
+        kept = getattr(self, "_unwrapped_per_model", None)
+        if kept is None:
+            kept = self._unwrapped_per_model = weakref.WeakKeyDictionary()
+        parts = kept.setdefault(model, {})
+        if resolve not in parts:
+            parts[resolve] = resolve(model)
+        return parts[resolve]
+
     def _head_projector(self, unwrapped_model) -> HeadProjector:
         """COLLECTIVE where the head's tensors are DTensors (one gather each). Called inside the redirected forward."""
         return self._resolve_output_embedding(unwrapped_model).projector()
@@ -591,7 +602,7 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         """Resolved once per model, as the resolution walks its module tree. Raises on a PEFT layer on the head that
         ``HeadProjector`` does not reproduce (a LoRA variant such as DoRA). Held weakly, so a reference model the run
         drops takes its head with it."""
-        base = base_transformers_model(unwrapped_model)
+        base = self._kept_per_model(base_transformers_model, unwrapped_model)
         embeddings = getattr(self, "_output_embeddings", None)
         if embeddings is None:
             embeddings = self._output_embeddings = weakref.WeakKeyDictionary()

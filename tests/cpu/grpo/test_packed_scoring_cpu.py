@@ -4,10 +4,13 @@ restart per row, a neighbour's tokens move nothing, and routing capture and repl
 
 import pytest
 import torch
+from peft import LoraConfig, get_peft_model
 
+from halo.models.introspection.module_tree import hidden_state_backbone
+from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.segment_markers import SegmentMarkers
 from halo.trainers.grpo.environmental.routing_replay import RoutingReplayInjector
-from halo.trainers.grpo.packed_forward import build_packed_rows
+from halo.trainers.grpo.packed_forward import build_packed_rows, to_device_without_sync
 from halo.trainers.grpo.rounds.microbatch_plan import MicrobatchPlan
 from tests.common.length_deal import ragged_round, scoring_host, single_process_accelerator, stacked, tiny_llama
 from tests.common.routing import BareEPLayer, dense_rows, distinct_expert_picks, ragged_routing
@@ -171,6 +174,38 @@ def test_replay_across_packed_bins_consumes_exactly_the_armed_routing():
         host._recompute_logps_and_routing(ids, mask, keep, engine, "train", order, _PLAN)
     assert not host._routing_injector._armed, "the recompute must disarm the mask it armed"
     assert all(layer._forced_topk_indices is None for layer in host._routing_injector._layers)
+
+
+def test_the_kept_unwrapping_is_the_walks_answer_walked_once_per_model():
+    host = _host(True)
+    peft = get_peft_model(tiny_llama(_VOCAB, 1), LoraConfig(r=2, target_modules=["q_proj"]))
+    walks = []
+
+    def counted(resolve):
+        return lambda model: walks.append(resolve) or resolve(model)
+
+    for model in (host.model, peft):
+        base, backbone = counted(base_transformers_model), counted(hidden_state_backbone)
+        for _ in range(3):
+            assert host._kept_per_model(base, model) is base_transformers_model(model)
+            assert host._kept_per_model(backbone, model) is hidden_state_backbone(model)
+    assert len(walks) == 4, "each model and unwrapping walks once"
+    assert host._kept_per_model(base_transformers_model, peft) is not peft
+
+
+def test_a_moved_tree_keeps_its_structure_values_and_aliases():
+    shared = torch.arange(5)
+    tree = (
+        {"q": shared, "k": shared, "max": 4, "chunks": [{"span": (0, 3), "bounds": torch.tensor([0, 3])}]},
+        shared,
+        torch.ones(2, 3),
+    )
+    moved = to_device_without_sync(tree, torch.device("cpu"))
+    plan, alias, ones = moved
+    assert plan["q"] is plan["k"] is alias, "one tensor named twice stays one tensor"
+    assert plan["max"] == 4 and plan["chunks"][0]["span"] == (0, 3)
+    assert torch.equal(plan["chunks"][0]["bounds"], torch.tensor([0, 3])) and torch.equal(ones, torch.ones(2, 3))
+    assert torch.equal(alias, shared)
 
 
 if __name__ == "__main__":

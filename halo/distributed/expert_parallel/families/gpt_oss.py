@@ -26,6 +26,9 @@ class EPGptOssMoELayer(EPMoELayerBase):
 
     SUPPORTS_BIAS_BALANCING = True
     SUPPORTS_EXPERT_PLACEMENT = True
+    # Receive counts on the device sort DeepEP's -1 slots into a trailing group, which the expert biases would index
+    # past their last expert.
+    SUPPORTS_RECEIVE_COUNTS_ON_DEVICE = False
 
     _ROUTER_ATTR = "router"
 

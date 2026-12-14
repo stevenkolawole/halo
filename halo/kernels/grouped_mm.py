@@ -1,6 +1,7 @@
 """``torch.nn.functional.grouped_mm`` with a backward that materializes the broadcast (zero-stride) grads SM100+
 rejects (``"Invalid strides/sizes, got [0, 0, 0]"``) and offsets cast to the int32 the kernel requires."""
 
+import logging
 import warnings
 
 import torch
@@ -55,16 +56,31 @@ def grouped_mm(mat_a, mat_b, *, offs=None):
     return _GroupedMMFunction.apply(mat_a, mat_b, offs)
 
 
+logger = logging.getLogger(__name__)
+
 _fp32_out_ok: dict[int, bool] = {}
 _quack_fp32_ok: dict[int, bool] = {}
 # Which GEMM writes fp32 masters' expert weight gradients: "quack" (QuACK's varlen-K grouped GEMM into an fp32 output,
 # then torch's out_dtype, then the bf16 product and cast), "torch" (skip QuACK) or "off" (the bf16 product and cast).
 WGRAD_FP32_ENV = "HALO_EXPERT_WGRAD_FP32"
+_logged_wgrad_modes: set[str] = set()
 
 
-def _wgrad_fp32_mode() -> str:
-    mode = (env_str(WGRAD_FP32_ENV) or "quack").strip().lower()
-    return mode if mode in ("quack", "torch", "off") else "quack"
+def _wgrad_fp32_mode(device: torch.device | None = None) -> str:
+    """An explicit value wins. Unset: "quack", except "off" on a CUDA device of compute capability 10 or above (B200,
+    B300). The 8x B300 kit launch of this path hit an illegal memory access in its first step, where the same row without
+    it ran on B300 (10 December), so Blackwell keeps the bf16 product and cast until a Blackwell run clears it."""
+    raw = (env_str(WGRAD_FP32_ENV) or "").strip().lower()
+    if raw in ("quack", "torch", "off"):
+        return raw
+    if device is not None and device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 10:
+        mode = "off"
+    else:
+        mode = "quack"
+    if mode not in _logged_wgrad_modes:
+        _logged_wgrad_modes.add(mode)
+        logger.info("Expert fp32 weight gradients: %s (%s unset)", mode, WGRAD_FP32_ENV)
+    return mode
 
 
 def _quack_wgrad_into(mat_a, grad_output, offs, out):
@@ -121,10 +137,11 @@ class _GroupedMMUpcastWeight(Function):
     device refuses fp32 output, the old path runs and the result is bitwise the old one."""
 
     @staticmethod
-    def forward(ctx, mat_a, weight, offs, dtype):
+    def forward(ctx, mat_a, weight, offs, dtype, compute_weight=None):
         if offs is not None:
             offs = offs.to(torch.int32)
-        compute_weight = weight.to(dtype)
+        # A ready copy (the fused optimizer step's bf16 write of this weight) holds the bits the cast would make.
+        compute_weight = weight.to(dtype) if compute_weight is None else compute_weight
         ctx.save_for_backward(mat_a, compute_weight, offs)
         ctx.weight_dtype = weight.dtype
         return F.grouped_mm(mat_a, compute_weight, offs=offs)
@@ -136,7 +153,11 @@ class _GroupedMMUpcastWeight(Function):
         grad_a, _ = grouped_mm_grads(mat_a, compute_weight, grad_output, offs, needs_a, False)
         grad_w = None
         if needs_w:
-            mode = _wgrad_fp32_mode() if ctx.weight_dtype == torch.float32 and grad_output.is_cuda else "off"
+            mode = (
+                _wgrad_fp32_mode(grad_output.device)
+                if ctx.weight_dtype == torch.float32 and grad_output.is_cuda
+                else "off"
+            )
             if mode != "off" and grad_output.numel() and any(s == 0 for s in grad_output.stride()):
                 grad_output = grad_output.contiguous()
             if (
@@ -161,9 +182,10 @@ class _GroupedMMUpcastWeight(Function):
             elif grad_w is None:
                 _, bf16_grad_w = grouped_mm_grads(mat_a, compute_weight, grad_output, offs, False, True)
                 grad_w = None if bf16_grad_w is None else bf16_grad_w.to(ctx.weight_dtype)
-        return grad_a, grad_w, None, None
+        return grad_a, grad_w, None, None, None
 
 
-def grouped_mm_upcast_weight(mat_a, weight, *, offs=None, dtype=torch.bfloat16):
-    """``grouped_mm(mat_a, weight.to(dtype), offs=offs)`` whose weight gradient comes back in ``weight``'s dtype."""
-    return _GroupedMMUpcastWeight.apply(mat_a, weight, offs, dtype)
+def grouped_mm_upcast_weight(mat_a, weight, *, offs=None, dtype=torch.bfloat16, compute_weight=None):
+    """``grouped_mm(mat_a, weight.to(dtype), offs=offs)`` whose weight gradient comes back in ``weight``'s dtype.
+    ``compute_weight``, if given, is ``weight.to(dtype)`` already made (no cast is launched)."""
+    return _GroupedMMUpcastWeight.apply(mat_a, weight, offs, dtype, compute_weight)

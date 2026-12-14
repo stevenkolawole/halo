@@ -12,6 +12,7 @@ import torch.distributed.nn.functional as dist_nn
 import torch.nn.functional as F
 
 from halo.runtime.collectives import all_gather_cat
+from halo.trainers.grpo.packed_forward import to_device_without_sync
 from halo.trainers.preference.moved_pairs import MIN_SHARE_SAVED, plan_pairs
 
 _PROMPT_PREFIX = "prompt_"
@@ -33,6 +34,13 @@ def plan_units(costs: list[int], homes: list[int], ranks: int) -> list[list[int]
     return None if max(load) > (1 - MIN_SHARE_SAVED) * max(home_load) else plan
 
 
+def slot_index(order: list[int], widths: list[int], width: int) -> torch.Tensor:
+    """Host int64: the flat ``[rows, width]`` slot of each scored position of the rows ``order`` names, row after row,
+    row ``order[i]`` holding ``widths[i]`` positions from its first column."""
+    columns = torch.cat([torch.arange(row_width) for row_width in widths])
+    return torch.repeat_interleave(torch.tensor(order), torch.tensor(widths)) * width + columns
+
+
 class MovedRowForwards:
     """The rows this rank forwards under one step's plan, and the way back for their log-probs. ``tokens``,
     ``widths``, ``prompts`` and ``targets`` follow the forwarded rows' order; ``groups`` index into it."""
@@ -42,7 +50,6 @@ class MovedRowForwards:
         self.width = rows.size(-1)
         mine = [units[index] for index in plan[self.rank]]
         order = [row for unit in mine for row in unit]
-        self._rows = torch.tensor(order, device=rows.device)
         self.tokens = [rows[row, 0, : table[row][0]] for row in order]
         self.widths = [table[row][1] for row in order]
         self.prompts = [table[row][2] for row in order]
@@ -50,15 +57,14 @@ class MovedRowForwards:
         place = {row: index for index, row in enumerate(order)}
         self.groups = [[place[row] for row in unit] for unit in mine]
         self._home_widths = [table[row][1] for row in range(self.rank * batch, (self.rank + 1) * batch)]
+        self._slots = to_device_without_sync(slot_index(order, self.widths, self.width), rows.device)
 
     def return_home(self, logps: torch.Tensor) -> list[torch.Tensor]:
         """COLLECTIVE, in the backward too. Log-probs of the forwarded rows in, row after row; this rank's own rows'
         out, one tensor per row. Every rank joins with a graph, as the plan gives each one a unit."""
-        columns = torch.cat([torch.arange(width) for width in self.widths]).to(logps.device)
-        slots_of = torch.repeat_interleave(self._rows, torch.tensor(self.widths, device=logps.device))
         slots = logps.new_zeros(self.ranks * self.batch * self.width, dtype=torch.float32)
         # Every slot has one writer, so the sum is a copy; its backward hands the writer the owner's gradient.
-        slots = dist_nn.all_reduce(slots.index_copy(0, slots_of * self.width + columns, logps.float()))
+        slots = dist_nn.all_reduce(slots.index_copy(0, self._slots, logps.float()))
         home = slots.view(self.ranks, self.batch, self.width)[self.rank]
         return [home[row, :width].to(logps.dtype) for row, width in enumerate(self._home_widths) if width]
 
@@ -85,7 +91,7 @@ def move_row_forwards(
                 for row, ((lo, hi), width, prompt) in enumerate(zip(spans, widths, prompts, strict=True))
             ]
         )
-    everyone = all_gather_cat(table.to(input_ids.device), 0, None, ranks).tolist()
+    everyone = all_gather_cat(to_device_without_sync(table, input_ids.device), 0, None, ranks).tolist()
     by_first: dict[int, list[int]] = {}
     for row, (span, _, _, first) in enumerate(everyone):
         if span:

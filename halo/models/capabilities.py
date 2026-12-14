@@ -33,12 +33,15 @@ class ModelCapabilities:
     checkpointing (a dense family takes kept layers without a row). ``saved_matmuls_below_gib``: on packed rows under
     checkpointing, keep the matrix products' outputs in place of kept layers on a card with less memory than this.
     ``answer_logprob_kernel``: the fused kernel the preference trainers read answer log-probs with, the one measured on
-    the family's row."""
+    the family's row. ``kept_layers_reserved_gib``: the GiB the kept-layers forecast leaves free in place of 10% of the
+    card. ``early_first_gathers``: a step's first FSDP2 gathers start before its host preparation."""
 
     model_types: tuple[str, ...]
     kept_layers_with_experts: bool = False
     saved_matmuls_below_gib: float | None = None
     answer_logprob_kernel: LogprobKernel = LogprobKernel.CHUNKED
+    kept_layers_reserved_gib: float | None = None
+    early_first_gathers: bool = False
 
 
 MODEL_CAPABILITIES = (
@@ -48,6 +51,10 @@ MODEL_CAPABILITIES = (
         answer_logprob_kernel=LogprobKernel.QUACK,
     ),
     ModelCapabilities(model_types=("gpt_oss",), answer_logprob_kernel=LogprobKernel.TRITON),
+    # Small 4's offline GRPO row on 8 B300s. The reserve covers what lies outside torch (CUDA context, NCCL, DeepEP
+    # buffers: 5.2 GiB at 18 layers on H200) and fragmentation: 10% of a B300 (26.9 GiB) kept the MoE activations of 0
+    # or 1 of 36 layers, 8 GiB keeps about 34 (runs/why/mistral4_reserve18.md).
+    ModelCapabilities(model_types=("mistral4",), kept_layers_reserved_gib=8.0, early_first_gathers=True),
     ModelCapabilities(model_types=("muse_glimmer", "muse_glimmer_text"), saved_matmuls_below_gib=160.0),
     ModelCapabilities(model_types=("qwen3_5", "qwen3_5_text"), answer_logprob_kernel=LogprobKernel.QUACK),
 )
@@ -94,6 +101,10 @@ def has_stateful_mixers(config) -> bool:
 def supports_kept_layers(config) -> bool:
     """Dense families take kept layers; a routed-expert family only where its row declares them measured."""
     return not has_routed_experts(config) or get_model_capabilities(config).kept_layers_with_experts
+
+
+def get_kept_layers_reserved_gib(config) -> float | None:
+    return get_model_capabilities(config).kept_layers_reserved_gib
 
 
 def get_answer_logprob_kernel(config) -> LogprobKernel:

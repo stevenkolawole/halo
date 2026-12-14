@@ -34,6 +34,12 @@ from transformers.models.qwen3_5 import modeling_qwen3_5
 from transformers.models.qwen3_5_moe import modeling_qwen3_5_moe
 from transformers.models.qwen3_moe import modeling_qwen3_moe
 
+from halo.kernels.token_gather import (
+    select_token_pair,
+    sum_gathered_token_pair,
+    token_segments,
+    warm_token_gather_kernels,
+)
 from halo.models.attention.backend_setup import WARMUP_MIN_SEQ_LEN, tree_kernel_warmups, warm_fa4_kernels
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
 from halo.models.attention.layout import resolve_head_dim, resolve_num_key_value_heads
@@ -100,6 +106,9 @@ class TreeFamily:
     sparse: type | None = None
     attention_attr: str = "self_attn"
     attn_implementations: tuple[str, ...] = TREE_ATTN_IMPLEMENTATIONS
+    # Keys and values gathered in one Triton launch each way on CUDA, a token's copies summed in fp32 per segment
+    # (halo.kernels.token_gather); measured on Small 4's offline GRPO row. Elsewhere GatherTokens' index_add.
+    fused_key_value_gather: bool = False
 
 
 _GATED_DELTA_NET = _StatefulMixer(
@@ -132,7 +141,7 @@ TREE_FAMILIES = {
     "llama": TreeFamily(modeling_llama),
     "ministral3": TreeFamily(modeling_ministral3),
     "mistral": TreeFamily(modeling_mistral),
-    "mistral4": TreeFamily(modeling_mistral4),
+    "mistral4": TreeFamily(modeling_mistral4, fused_key_value_gather=True),
     "mixtral": TreeFamily(modeling_mixtral),
     "muse_glimmer_text": TreeFamily(modeling_muse_glimmer),
     "muse_spark_text": TreeFamily(modeling_muse_spark),
@@ -159,6 +168,40 @@ PREFIX_FAMILIES = {
         attention_attr="mixer",
     ),
 }
+
+
+class _GatherTokenPair(torch.autograd.Function):
+    """:class:`GatherTokens` of a key and value by one index, one launch each way on CUDA; ``segments`` are the
+    index's :func:`token_segments`, built once per plan part."""
+
+    @staticmethod
+    def forward(ctx, key, value, index, segments, dim):
+        ctx.save_for_backward(*segments)
+        ctx.dim, ctx.shapes, ctx.dtypes = dim, (key.shape, value.shape), (key.dtype, value.dtype)
+        return select_token_pair(key, value, index, dim)
+
+    @staticmethod
+    def backward(ctx, k_grad, v_grad):
+        k_sum, v_sum = sum_gathered_token_pair(k_grad, v_grad, ctx.saved_tensors, *ctx.shapes, ctx.dim)  # pyright: ignore[reportCallIssue]
+        return k_sum.to(ctx.dtypes[0]), v_sum.to(ctx.dtypes[1]), None, None, None
+
+
+def _fuses_key_value_gather(config) -> bool:
+    family = TREE_FAMILIES.get(getattr(text_config(config), "model_type", ""))
+    return family is not None and family.fused_key_value_gather
+
+
+def _select_key_value(module, key, value, part, dim):
+    """Keys and values gathered by ``part["k_index"]``, a token's copies summed in fp32 in the backward. On CUDA, for a
+    family that declares ``fused_key_value_gather``, the pair shares one launch each way and the index's segments are
+    built at the part's first layer."""
+    index = part["k_index"]
+    if not (key.is_cuda and _fuses_key_value_gather(module.config)):
+        return tuple(GatherTokens.apply(states, index, dim) for states in (key, value))
+    segments = part.get("k_segments")
+    if segments is None:
+        segments = part["k_segments"] = token_segments(index, key.shape[dim])
+    return _GatherTokenPair.apply(key, value, index, segments, dim)
 
 
 class _PermuteTokens(torch.autograd.Function):
@@ -224,7 +267,7 @@ class _MergeAncestors(torch.autograd.Function):
 def _gather_form(interface, module, query, key, value, plan, part, **kwargs):
     """Keys are gathered once, so a token shared across calls still sums its gradient in fp32; a part with ``chunks``
     then attends one run of whole nodes per call."""
-    key, value = (GatherTokens.apply(states, part["k_index"], 2) for states in (key, value))
+    key, value = _select_key_value(module, key, value, part, 2)
     if "chunks" not in part:
         return interface(
             module,
@@ -282,10 +325,11 @@ def _split_form(module, query, key, value, plan, *, dropout=0.0, scaling=None, s
         ),
     )
     index = part["q_index"]
+    k_anc, v_anc = _select_key_value(module, k, v, part, 0)
     out_anc, lse_anc = varlen(
         q.index_select(0, index),
-        GatherTokens.apply(k, part["k_index"], 0),
-        GatherTokens.apply(v, part["k_index"], 0),
+        k_anc,
+        v_anc,
         cu_seqlens_q=part["cu_seqlens_q"],
         cu_seqlens_k=part["cu_seqlens_k"],
         return_lse=True,
@@ -649,6 +693,8 @@ def warm_tree_kernels(model, *, dtype: torch.dtype, full_form: FullAttentionForm
             else:
                 warm_fa4_kernels(model, dtype=dtype, behind_prefix=True)
         warm_recurrent_mixer_kernels(model, dtype=dtype)
+        if _fuses_key_value_gather(model.config):
+            warm_token_gather_kernels(torch.device("cuda", torch.cuda.current_device()), dtype)
         if is_global_main_process():
             logger.info(f"Tree attention kernel warmup done (full layers: {full_form}, dtype={dtype})")
     except Exception as e:

@@ -257,8 +257,8 @@ class _ElasticHandle:
 
 
 def test_the_elastic_backend_hands_on_the_handles_counts():
-    """V2 reports the counts on its ``EPHandle``."""
-    backend = _ElasticBackend(SimpleNamespace(hidden_dim=256, num_experts=8))
+    """V2 reports the counts on its ``EPHandle`` when the dispatch reads them to the host."""
+    backend = _ElasticBackend(SimpleNamespace(hidden_dim=256, num_experts=8, receive_counts_on_device=False))
     handle = _ElasticHandle([3, 0, 2, 5])
     recv = (torch.zeros(4, 256), torch.zeros(4, 2, dtype=torch.long), torch.zeros(4, 2))
     buffer = SimpleNamespace(dispatch=lambda x, **kwargs: (*recv, handle, None))
@@ -280,6 +280,34 @@ def test_the_legacy_backend_hands_on_its_fourth_dispatch_output():
     *_, handle, counts = backend.dispatch_forward(torch.zeros(4, 64), recv[1], recv[2])
     assert handle == "v1-handle"
     assert counts == (1, 4, 0, 2) and isinstance(counts, tuple)
+
+
+@pytest.mark.parametrize("slot_factor", [0.0, 2.0], ids=["keep_all", "factor2"])
+def test_device_receive_counts_compute_bit_identically_for_mistral4(slot_factor, monkeypatch):
+    """ep_receive_counts_on_device (Mistral 4's default): the counts stay a device tensor and DeepEP's -1 slots sort
+    into a trailing group no product reads. Output, token and weight gradients and every expert gradient match the
+    host-count path bit for bit, with ep_receive_slot_factor keeping every slot (0) or its default bound (2)."""
+    layer = _ep_layer("mistral4", grouped=True)
+    monkeypatch.setattr(layer.ep_config, "receive_slot_factor", slot_factor)
+    tokens, experts, weights, grad_out, _ = _family_inputs(layer)
+    # Two DeepEP padding slots, as a worst-case receive buffer leaves them; the host path never sees them.
+    padded = experts.clone()
+    padded[0, -1] = -1
+    padded[5, 0] = -1
+    host = padded.clone()
+    host_weights = weights.clone()
+    host_weights[padded < 0] = 0
+    counts = receive_counts(padded, layer.experts_per_rank)
+
+    def device(x, w):
+        return layer._compute_experts(x, padded, w, tokens.dtype, recv_counts=torch.tensor(counts))
+
+    def on_host(x, w):
+        return layer._compute_experts(x, host, w, tokens.dtype, recv_counts=counts)
+
+    got = _expert_step(layer, device, tokens, host_weights, grad_out)
+    want = _expert_step(layer, on_host, tokens, host_weights, grad_out)
+    _assert_steps_identical("mistral4", got, want)
 
 
 if __name__ == "__main__":
