@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""The key and value gather of tree attention in one launch each way, against the two ``_GatherTokens`` it replaces on
+"""The key and value gather of tree attention in one launch each way, against the two ``GatherTokens`` it replaces on
 CUDA, under ``TRITON_INTERPRET=1`` in a fresh process: the forward bit for bit, reading a value sliced off a wider
 projection in place; the backward bit for bit against the single segment sum and against the fp32 ``index_add_`` (or
 its truncation in bf16, as the interpreter's downcast truncates), at the split form's dim 0 and the gather form's dim 2
@@ -16,7 +16,8 @@ os.environ["TRITON_INTERPRET"] = "1"
 import pytest
 import torch
 from halo.kernels.token_gather import select_token_pair, sum_gathered_token_pair, sum_gathered_tokens, token_segments
-from halo.models.attention.tree import _GatherTokenPair, _GatherTokens
+from halo.models.attention.tree import _GatherTokenPair
+from halo.models.attention.tree_plan import GatherTokens
 from tests.common.triton_interpreter import interpreter_findings
 
 findings = interpreter_findings()
@@ -55,14 +56,14 @@ for dtype in (() if findings else (torch.float32, torch.bfloat16)):
                 findings.append(f"{{dtype}} dim {{dim}} {{name}}: pair sum differs from the single segment sum")
             if not (torch.equal(got, exact.to(dtype)) or torch.equal(got, truncated)):
                 findings.append(f"{{dtype}} dim {{dim}} {{name}}: max {{(got.float() - exact).abs().max().item()}} off fp32")
-    # The autograd pair against two _GatherTokens on the CPU path (fp32 index_add_), fp32 only: bitwise.
+    # The autograd pair against two GatherTokens on the CPU path (fp32 index_add_), fp32 only: bitwise.
     if dtype == torch.float32:
         for dim in (0, 2):
             index = torch.cat([torch.full((15,), 2), torch.randint(0, 7, (20,))])[torch.randperm(35)]
             base_k, base_v = mla_pair(dtype, dim)
             leaves = [t.detach().clone().requires_grad_() for t in (base_k, base_v, base_k, base_v)]
             pair = _GatherTokenPair.apply(leaves[0], leaves[1], index, token_segments(index, T), dim)
-            single = [_GatherTokens.apply(t, index, dim) for t in leaves[2:]]
+            single = [GatherTokens.apply(t, index, dim) for t in leaves[2:]]
             grads = [torch.randn(t.shape) for t in pair]
             torch.autograd.backward(list(pair) + single, grads + grads)
             for a, b, name in ((leaves[0], leaves[2], "key"), (leaves[1], leaves[3], "value")):

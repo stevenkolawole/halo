@@ -40,6 +40,9 @@ def _attention_peft_model():
 class _StubTrainer:
     _accelerate_manages_fsdp = False
 
+    def _send_experts_home(self):
+        """No expert placement here: the flush is a no-op."""
+
     def __init__(self, model, merge_expert_lora_on_save):
         self.model = model
         self.parallelism_config = SimpleNamespace(

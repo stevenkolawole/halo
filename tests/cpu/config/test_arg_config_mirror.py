@@ -182,6 +182,8 @@ def _non_default_value(arg_field: str):
         return not default
     if int in declared:
         return (default or 0) + 1
+    if float in declared:
+        return default + 1.0
     raise AssertionError(f"no non-default value rule for ParallelismArguments.{arg_field}: {annotation}")
 
 

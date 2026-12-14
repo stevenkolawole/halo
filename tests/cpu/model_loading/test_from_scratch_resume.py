@@ -62,7 +62,7 @@ def _load_kwargs(tmp_path, monkeypatch, *, resume: bool, **layout) -> dict:
         context,
         training,
         model_config,
-        SimpleNamespace(reset_sinks=True, train_sinks=False, text_only_model=False),
+        SimpleNamespace(reset_sinks=True, train_sinks=False, text_only_model=False, fla_gated_norm_fixed_nb=True),
         init_from_scratch=True,
     )
     return {**seen, "checkpoint": checkpoint, "base": str(base_dir)}

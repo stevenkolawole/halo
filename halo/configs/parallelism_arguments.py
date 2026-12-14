@@ -3,7 +3,7 @@
 import math
 from dataclasses import dataclass, field, fields
 
-from halo.config_validation import ValidatedConfig, present, require_int
+from halo.config_validation import ValidatedConfig, present, require_finite, require_int
 from halo.distributed.expert_parallel.config import EPBufferBackend
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.parallelism_rules import AXES, EPScope, PPSchedule, reject_cross_domain_determinism
@@ -393,6 +393,8 @@ class ParallelismArguments(ValidatedConfig):
                 max_concurrent_loading=self.max_concurrent_loading,
             ),
         )
+        require_int(type(self).__name__, ge=0, **present(ep_placement_plans=self.ep_placement_plans))
+        require_finite(type(self).__name__, ge=0, ep_receive_slot_factor=self.ep_receive_slot_factor)
         for layers in self.pipeline_split or ():
             require_int(type(self).__name__, pipeline_split=layers)
 

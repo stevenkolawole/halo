@@ -101,6 +101,9 @@ class _Fsdp2SaveTrainer:
     save_sharded_ep = False
     save_max_shard_size = None
 
+    def _send_experts_home(self):
+        """No expert layers here: the flush is a no-op."""
+
     def _ep_layers(self):
         return []
 
