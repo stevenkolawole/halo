@@ -70,12 +70,16 @@ def _logprob_chunk(chunk_logits: torch.Tensor, chunk_labels: torch.Tensor) -> to
     return logps.gather(-1, chunk_labels.unsqueeze(-1)).squeeze(-1)
 
 
+_QUACK_OFF: list[bool] = []  # set once quack's kernel failed to build on an sm_120 card
+
+
 @functools.cache
 def _quack_cross_entropy() -> Callable[..., torch.Tensor] | None:
     """quack's CuTe DSL cross-entropy (quack-kernels, in both Halo images), or None where it cannot run."""
     # Hopper and Blackwell: on one B200 (sm_100) and one B300 (sm_103) in halo:blackwell-1.3.0 the kernel built and matched
-    # float32 torch at Gemma 4's and Qwen3.5's vocabularies (log-probs within 2e-6, logits' gradient within 0.3%).
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] not in (9, 10):
+    # float32 torch at Gemma 4's and Qwen3.5's vocabularies (log-probs within 2e-6, logits' gradient within 0.3%). On the RTX
+    # PRO 6000 (sm_120) a kernel that does not build falls back to torch's path (_quack_logprobs).
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] not in (9, 10, 12):
         return None
     try:
         from quack.cross_entropy import cross_entropy  # noqa: PLC0415 (optional, CUDA only)
@@ -89,7 +93,7 @@ def _quack_logprobs(logits: torch.Tensor, index: torch.Tensor) -> torch.Tensor |
     saves only their log-sum-exp, and backward writes the logits' gradient in one pass, so no fp32 plane is built or
     recomputed. None when the logits are off a Hopper or Blackwell GPU, not 16-bit floats (a float32 reference keeps torch's
     path), or not unit-stride."""
-    cross_entropy = _quack_cross_entropy() if logits.is_cuda else None
+    cross_entropy = _quack_cross_entropy() if logits.is_cuda and not _QUACK_OFF else None
     if (
         cross_entropy is None
         or logits.dtype not in (torch.bfloat16, torch.float16)
@@ -100,7 +104,16 @@ def _quack_logprobs(logits: torch.Tensor, index: torch.Tensor) -> torch.Tensor |
         return None
     rows = [logits] if logits.dim() == 2 else list(logits)
     targets = [index] if logits.dim() == 2 else list(index)
-    logps = [-cross_entropy(row, target.long(), reduction="none") for row, target in zip(rows, targets, strict=True)]
+    try:
+        logps = [
+            -cross_entropy(row, target.long(), reduction="none") for row, target in zip(rows, targets, strict=True)
+        ]
+    except Exception:  # noqa: BLE001 (a kernel that does not build here: torch's path, from now on)
+        if torch.cuda.get_device_capability()[0] != 12:
+            raise
+        _quack_cross_entropy.cache_clear()
+        _QUACK_OFF.append(True)
+        return None
     return logps[0] if logits.dim() == 2 else torch.stack(logps)
 
 
