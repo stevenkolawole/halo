@@ -25,6 +25,6 @@ row |= {
     "nproc": 1,
     "dp": 1,
 }
-print(build_row(row, out / "build"))
+build_row(row, out / "build")  # prints the sha256 of the rows
 shutil.move(next((out / "build").rglob("canonical.jsonl")).parent, out / "rows")
 shutil.rmtree(out / "build")
