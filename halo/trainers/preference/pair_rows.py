@@ -120,13 +120,11 @@ def mask_layout(attention_mask: torch.Tensor, labelled: torch.Tensor, markers: S
 
 
 class FlatRow(NamedTuple):
-    """``targets``, ``sequence`` and ``column`` describe each position with logits: the token it predicts, and its place
-    in the padded rows."""
+    """``targets`` and ``sequence`` describe each position with logits: the token it predicts, and its padded row."""
 
     forward_kwargs: dict
     targets: torch.Tensor
     sequence: torch.Tensor
-    column: torch.Tensor
 
 
 def flatten_pairs(
@@ -154,4 +152,4 @@ def flatten_pairs(
         scoring = layout.scoring
         targets, tokens = targets[scoring], tokens[scoring]
         forward_kwargs["logits_to_keep"] = scoring
-    return FlatRow(forward_kwargs, targets, tokens // width, tokens % width)
+    return FlatRow(forward_kwargs, targets, tokens // width)

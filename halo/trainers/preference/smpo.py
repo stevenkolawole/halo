@@ -571,7 +571,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         return self._policy_graph_mode != "off" and model.training and torch.is_grad_enabled()
 
     def _graphed_row_plan(self, model: nn.Module) -> GraphedRowPlan:
-        return GraphedRowPlan(self.pad_token_id, self._base_model(model).config, self._row_markers(), True)
+        return GraphedRowPlan(self.pad_token_id, self._base_model(model).config, self._row_markers())
 
     def _forward_flat_row(self, model: nn.Module, row: FlatRow, num_chosen: int) -> dict[str, torch.Tensor]:
         """The flattened row forwarded, its log-probabilities clipped and summed per sequence."""

@@ -27,13 +27,12 @@ PREPARED_ROW_KEY = "smpo_prepared_row"
 
 @dataclass(frozen=True)
 class GraphedRowPlan:
-    """What a graphed row depends on beyond its batch: the model's config, its row markers and whether the model is
-    asked for logits at the scored positions only."""
+    """What a graphed row depends on beyond its batch: the model's config and its row markers. A graphed row asks for
+    logits at the scored positions only."""
 
     pad_token_id: int
     config: Any
     markers: SegmentMarkers
-    scored_only: bool
 
 
 def build_graphed_row(
@@ -49,7 +48,7 @@ def build_graphed_row(
         attention_mask,
         labels,
         markers=plan.markers,
-        scored_only=plan.scored_only,
+        scored_only=True,
         layout=host_layout.to(input_ids.device),
     )
     if int(host_bounds[-1]) > resolve_graphed_tokens():
@@ -64,7 +63,7 @@ def received_row(prepared: dict) -> FlatRow:
     forward_kwargs = dict(prepared["forward_kwargs"])
     if "cu_seq_lens_q" in forward_kwargs:
         forward_kwargs["cu_seq_lens_k"] = forward_kwargs["cu_seq_lens_q"]
-    return FlatRow(forward_kwargs, prepared["targets"], prepared["sequence"], prepared["column"])
+    return FlatRow(forward_kwargs, prepared["targets"], prepared["sequence"])
 
 
 @dataclass
@@ -84,6 +83,5 @@ class PreparedRowCollator:
             "forward_kwargs": forward_kwargs,
             "targets": row.targets,
             "sequence": row.sequence,
-            "column": row.column,
         }
         return batch
