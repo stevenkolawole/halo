@@ -104,13 +104,14 @@ def _document_masks(seq_idx: torch.Tensor, pad_size: int, chunk_size: int) -> _D
 def _masked_diagonal_blocks(A_cumsum, B, C, x, within, groups: int) -> torch.Tensor:
     """The scan's in-chunk part with documents kept apart, its [chunk, head, l, s] tensors laid out for one batched
     matmul, so no pass reads them strided: decay from position s to l as the difference of the chunk's cumulative sums,
-    zero where s follows l or sits in another document. Same letters as :func:`_grouped_chunk_scan`."""
+    and the zeros where s follows l or sits in another document on the per-group product of C and B, a heads-per-group
+    times smaller tensor. Same letters as :func:`_grouped_chunk_scan`."""
     batch, chunks, chunk_size, heads, head_dim = x.shape
     cumsum = A_cumsum.permute(0, 2, 1, 3)  # b c h l
-    causal = torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=x.device).tril()
-    keep = causal & within[:, :, None].bool()
-    decay = torch.exp((cumsum[..., :, None] - cumsum[..., None, :]).masked_fill(~keep, float("-inf")))
-    G = torch.einsum("bclgn,bcsgn->bcgls", C, B)
+    causal = torch.ones(chunk_size, chunk_size, dtype=within.dtype, device=x.device).tril()
+    # A <= 0, so the decay from s to l <= s is at most 1 and the clamp leaves it; it only keeps the zeroed entries finite.
+    decay = torch.exp((cumsum[..., :, None] - cumsum[..., None, :]).clamp(max=0))
+    G = torch.einsum("bclgn,bcsgn->bcgls", C, B) * (within * causal)[:, :, None]
     M = decay.view(batch, chunks, groups, heads // groups, chunk_size, chunk_size) * G[:, :, :, None]
     del decay, G
     x_heads = x.permute(0, 1, 3, 2, 4).reshape(-1, chunk_size, head_dim)
