@@ -5,41 +5,43 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## Track
 
-- Track: <!-- for example opt-gemma or ft-gpt-oss -->
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
-- Team lead: <!-- @github-handle -->
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Track: opt-nemotron
+- Model: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
+- Category (optimization tracks): other
+- Reference row (optimization tracks): nemotron-3.5-lightning-smpo-ep8
+- Best-use tracks: none
+- Team lead: @stevenkolawole
+- Branch of the public fork that holds the final code: opt-nemotron
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+SMPO's preference pairs are forwarded as one row per batch without padding, through FlashAttention 2's varlen kernel, on Nemotron-H, which Halo kept padded. Its Mamba layers keep documents apart through seq_idx: causal_conv1d reads the markers, and the chunked SSD scan runs the whole row at its own shapes with the state masked at each document boundary (inside a chunk, into a chunk's state and between chunks), so it reads no host copy of the layout. The router's bias update counts trained tokens only. The changes sit in halo/trainers/preference (the row layout and the refusal rules), halo/models/families/nemotron_h.py (the masked scan) and halo/models/segment_markers.py; every change is on by default and the row config is unchanged.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+PENDING: compare.py run nemotron-3.5-lightning-smpo-ep8 --base d18283633f241412d888c2d9a3c3858698be38bd --repeats 3 on 8 H200 (final window, 14 December). Before it, our own launcher around recording.py at 60 steps measured 2.70 times (0.931 against 2.517 s per step, 3 launches a side, logps inside the kit margin) with the masked scan behind a switch that this tree turns on by default.
+
+- seq 4k, batch 4: pending (tokens/s/GPU).
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-smpo-ep8 --point 4096x4
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+8 H200 GPUs on one node, the GPU type we measured on. Minutes from an empty cache: not measured yet.
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+- Droptops/halo opt-nemotron, first packing commit 99f1ac37 (6 December 2026): default packing and answer-only log-probs in a preference trainer, an earlier public instance of the idea; no code read or copied
+- Mamba-2's SSD chunked scan (Dao and Gu, arXiv 2405.21060) and mamba_ssm's seq_idx argument: documents kept apart inside one packed row, the same idea; the masked scan extends Halo's torch port of the chunked scan, no code copied
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+Measured at the row's one point only (seq 4k, batch 4). Each pair's prompt is still forwarded twice (no Mamba state fork). Not timed on B200 or B300.
 
 ## Acknowledgment
 
 <!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
 
-- Rules read and accepted by: <!-- @github-handle, YYYY-MM-DD -->
+- Rules read and accepted by: @stevenkolawole, 2026-12-06
