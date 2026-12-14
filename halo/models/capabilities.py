@@ -67,8 +67,8 @@ def _index_by_model_type(rows: tuple[ModelCapabilities, ...]) -> dict[str, Model
 _BY_MODEL_TYPE = _index_by_model_type(MODEL_CAPABILITIES)
 
 
-def _text_model_type(config) -> str | None:
-    return getattr(text_config(config), "model_type", None)
+def _text_model_type(config) -> str:
+    return getattr(text_config(config), "model_type", "")
 
 
 def get_model_capabilities(config) -> ModelCapabilities:
