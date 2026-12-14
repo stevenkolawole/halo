@@ -1,14 +1,12 @@
-"""Passes over a flattened row padded to a fixed bucket, and their replay from one CUDA graph per bucket.
+"""A flattened row padded to a fixed bucket, and the call signatures its CUDA graphs are keyed by.
 The padding is a tail of extra documents, so the real tokens, which come first and are read causally, keep their values;
 the tail is sized so every row of a bucket has the same token count, document count and gated delta chunk count, which
 fix every kernel's grid."""
 
 from __future__ import annotations
 
-import logging
 import math
-from collections.abc import Callable
-from typing import Any, NamedTuple
+from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -20,8 +18,6 @@ from halo.models.segment_markers import (
     segment_marker_kwargs,
     send_marker_kwargs,
 )
-
-logger = logging.getLogger(__name__)
 
 # A bucket's tokens are a multiple of this, itself a multiple of the gated delta chunk.
 BUCKET_TOKENS = 512
@@ -152,77 +148,9 @@ def call_signature(args: tuple, kwargs: dict) -> tuple | None:
     return tuple(key)
 
 
-class _Graph(NamedTuple):
-    graph: torch.cuda.CUDAGraph
-    inputs: list[torch.Tensor]  # one static tensor per distinct tensor argument, in signature order
-    outputs: Any
-
-
 def distinct_tensors(args: tuple, kwargs: dict) -> list[torch.Tensor]:
     seen: dict[int, torch.Tensor] = {}
     for _, value in [*enumerate(args), *sorted(kwargs.items())]:
         if isinstance(value, torch.Tensor):
             seen.setdefault(id(value), value)
     return list(seen.values())
-
-
-class CapturedForwards:
-    """A no-grad forward replayed from one CUDA graph per call signature, every graph in one memory pool. Graphs are
-    captured only while :attr:`capturing` is set: a signature's first call there runs eagerly on the capture stream
-    (loading and tuning its kernels), and is then captured on tensors of its own. Later calls with a captured signature
-    copy their tensors in and replay; any other call runs eagerly. A replay's outputs live in the pool, where the next
-    replay of any graph may overwrite them: read them before the next call."""
-
-    def __init__(self, forward: Callable):
-        self._forward = forward
-        self._graphs: dict[tuple, _Graph] = {}
-        self._missed: set[tuple | None] = set()
-        self._pool = torch.cuda.graph_pool_handle()
-        self._stream = torch.cuda.Stream()
-        self.capturing = False
-
-    def __call__(self, *args, **kwargs):
-        key = None if torch.is_grad_enabled() else call_signature(args, kwargs)
-        entry = self._graphs.get(key) if key is not None else None
-        if entry is not None:
-            for static, given in zip(entry.inputs, distinct_tensors(args, kwargs), strict=True):
-                static.copy_(given)
-            entry.graph.replay()
-            return entry.outputs
-        if key is None or not self.capturing:
-            if key not in self._missed:
-                self._missed.add(key)
-                logger.warning("A reference pass ran eagerly: no CUDA graph was captured for its call signature.")
-            return self._forward(*args, **kwargs)
-        return self._capture(key, args, kwargs)
-
-    @property
-    def graph_count(self) -> int:
-        return len(self._graphs)
-
-    def clear(self) -> None:
-        """Forget every graph, for weights that moved; later calls capture again while :attr:`capturing` is set."""
-        self._graphs.clear()
-
-    def _capture(self, key: tuple, args: tuple, kwargs: dict):
-        current = torch.cuda.current_stream()
-        self._stream.wait_stream(current)
-        with torch.cuda.stream(self._stream):
-            result = self._forward(*args, **kwargs)
-        current.wait_stream(self._stream)
-        given = distinct_tensors(args, kwargs)
-        # Tensors of their own: fla memoizes its chunk offsets by the identity of cu_seqlens, so a capture on the
-        # caller's tensors would bake in the offsets the eager call computed, and record no kernel for them.
-        inputs = [tensor.clone() for tensor in given]
-        static = {id(tensor): copy for tensor, copy in zip(given, inputs, strict=True)}
-        static_args = tuple(static.get(id(value), value) for value in args)
-        static_kwargs = {
-            name: static.get(id(value), value) if isinstance(value, torch.Tensor) else value
-            for name, value in kwargs.items()
-        }
-        graph = torch.cuda.CUDAGraph()
-        # thread_local: the dataloader's pinning thread may call CUDA while this thread captures.
-        with torch.cuda.graph(graph, pool=self._pool, stream=self._stream, capture_error_mode="thread_local"):
-            outputs = self._forward(*static_args, **static_kwargs)
-        self._graphs[key] = _Graph(graph, inputs, outputs)
-        return result

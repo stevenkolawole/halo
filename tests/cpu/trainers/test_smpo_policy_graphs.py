@@ -65,19 +65,6 @@ def test_policy_graphs_refuse_a_model_that_routes_to_experts(tmp_path, monkeypat
     assert "routes tokens to experts" in caplog.text
 
 
-class _NoGradStandIn:
-    """CapturedForwards without a CUDA stream: every no-grad call runs eagerly."""
-
-    def __init__(self, forward):
-        self._forward, self.capturing, self.graph_count = forward, False, 0
-
-    def __call__(self, *args, **kwargs):
-        return self._forward(*args, **kwargs)
-
-    def clear(self):
-        pass
-
-
 class _TrainedRecorder(policy_graphs.CapturedTrainingForwards):
     """Stands in for the captured pairs on CPU: records the warm-up's trained signatures and counts a step's hits."""
 
@@ -101,7 +88,6 @@ def test_captured_graphs_warm_every_bucket_at_the_second_step_and_replay_the_rea
     synthetic rows, and every real row after that finds its bucket's signature."""
     install_segment_kernel_stand_in(monkeypatch)
     _graph_mode(monkeypatch, "captured")
-    monkeypatch.setattr(policy_graphs, "CapturedForwards", _NoGradStandIn)
     monkeypatch.setattr(policy_graphs, "CapturedTrainingForwards", _TrainedRecorder)
     torch.manual_seed(1234)
     trainer = _trainer(tiny_family_model(TINY_DENSE_FAMILIES["qwen3_5"]).double(), tmp_path, "sdpa")
@@ -129,7 +115,6 @@ def test_a_replayed_step_skips_the_kept_layer_forecast(tmp_path, monkeypatch):
     memory every step) is held only around a call that captures or runs eagerly."""
     install_segment_kernel_stand_in(monkeypatch)
     _graph_mode(monkeypatch, "captured")
-    monkeypatch.setattr(policy_graphs, "CapturedForwards", _NoGradStandIn)
     monkeypatch.setattr(policy_graphs, "CapturedTrainingForwards", _TrainedRecorder)
     torch.manual_seed(1234)
     trainer = _trainer(tiny_family_model(TINY_DENSE_FAMILIES["qwen3_5"]).double(), tmp_path, "sdpa")

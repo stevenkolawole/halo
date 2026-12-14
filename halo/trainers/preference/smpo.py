@@ -47,7 +47,6 @@ from halo.model_loading.parallel.whole_model import resolve_trainer_model
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.layout import has_gated_delta_net_layers
 from halo.models.attention.selection import effective_attn_implementation
-from halo.models.gradient_checkpointing_plan import plan_layers
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.kept_layers import CUDA_MEMORY, DeviceMemory, KeptLayers
 from halo.models.segment_markers import SegmentMarkers
@@ -672,7 +671,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         if self._policy_graph_mode != "captured":
             return
         if forwards is None:
-            self._policy_forwards = forwards = install_policy_graphs(decoder, plan_layers(self.model))
+            self._policy_forwards = forwards = install_policy_graphs(decoder)
             forwards.pool_gradients = True
             forwards.ready = False  # the first step runs eagerly, so the gate measures it
             return

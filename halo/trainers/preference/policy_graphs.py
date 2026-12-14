@@ -13,7 +13,7 @@ from typing import Any, Literal
 import torch
 import torch.nn as nn
 
-from halo.trainers.preference.reference_graphs import CapturedForwards, call_signature, distinct_tensors
+from halo.trainers.preference.reference_graphs import call_signature, distinct_tensors
 
 logger = logging.getLogger(__name__)
 
@@ -95,17 +95,15 @@ class _Replay(torch.autograd.Function):
 
 
 class CapturedTrainingForwards:
-    """A decoder's forward replayed from CUDA graphs: under ``no_grad`` through :class:`CapturedForwards` (its own
-    pool), with gradients through one pair of graphs per call signature (another pool), captured while
-    :attr:`capturing` is set. A trained pair replays at its call signature whatever layers the step checkpoints: its
-    activations live in the pool, sized when it was captured. Token ids are embedded eagerly first, so the graphs start
-    at the embeddings and the embedding's sparse backward stays outside them. A replay's outputs live in the pool until the next replay of the same kind."""
+    """A decoder's trained forward replayed from CUDA graphs, one pair of graphs per call signature, captured while
+    :attr:`capturing` is set; a pass without gradients runs eagerly. A trained pair replays at its call signature
+    whatever layers the step checkpoints: its activations live in the pool, sized when it was captured. Token ids are
+    embedded eagerly first, so the graphs start at the embeddings and the embedding's sparse backward stays outside
+    them. A replay's outputs live in the pool until the next replay of the same kind."""
 
-    def __init__(self, decoder: nn.Module, forward: Callable, layers: list[nn.Module]):
+    def __init__(self, decoder: nn.Module, forward: Callable):
         self._decoder = decoder
         self._forward = forward
-        self._layers = layers
-        self.no_grad = CapturedForwards(forward)
         self._pairs: dict[tuple, _Pair] = {}
         self._missed: set[tuple | None] = set()
         self._failed: set[tuple] = set()
@@ -118,8 +116,6 @@ class CapturedTrainingForwards:
         # Set by the trainer each step: the gradient buffers are attached and the gathered weights sit where the graphs
         # were captured. Until then every call runs eagerly.
         self.ready = True
-        # A context held around every capture; the trainer holds FSDP2's reductions there on several ranks.
-        self.capture_context: Callable[[], Any] = nullcontext
         # Set by the trainer around a step's call: held only where that call captures or runs eagerly. A replay keeps the
         # layers its pair was captured with, so the context's per-step work (SMPO's kept-layer forecast) is skipped there.
         self.unreplayed_context: Callable[[], Any] = nullcontext
@@ -131,27 +127,12 @@ class CapturedTrainingForwards:
         self.eager_calls = 0
 
     @property
-    def capturing(self) -> bool:
-        return self._capturing
-
-    @capturing.setter
-    def capturing(self, value: bool) -> None:
-        self._capturing = value
-        self.no_grad.capturing = value
-
-    @property
-    def graph_count(self) -> int:
-        return len(self._pairs) + self.no_grad.graph_count
-
-    @property
     def trained_graph_count(self) -> int:
         return len(self._pairs)
 
     def __call__(self, *args, **kwargs):
-        if not self.ready:
+        if not self.ready or not torch.is_grad_enabled():
             return self._forward(*args, **kwargs)
-        if not torch.is_grad_enabled():
-            return self.no_grad(*args, **kwargs)
         if args or kwargs.get("input_ids") is None and kwargs.get("inputs_embeds") is None:
             return self._eager(None, args, kwargs)
         if kwargs.get("input_ids") is not None:
@@ -167,10 +148,8 @@ class CapturedTrainingForwards:
                 and key not in self._failed
                 and (self.capturing or self.lazy and len(self._pairs) < self.max_pairs)
             ):
-                if not self.capturing:
-                    self._log_new_signature(key)
                 try:
-                    with self.unreplayed_context(), self.capture_context():
+                    with self.unreplayed_context():
                         pair = self._capture(key, kwargs)
                     return self._replay(pair, kwargs)
                 except Exception:  # noqa: BLE001 -- a signature that cannot be captured runs eagerly from then on
@@ -200,17 +179,6 @@ class CapturedTrainingForwards:
             logger.warning("A trained policy pass ran eagerly: no CUDA graph was captured for its call signature.")
         return self._forward(*args, **kwargs)
 
-    def _log_new_signature(self, key: tuple) -> None:
-        """Name the parts of a signature captured after the warm-up that differ from the nearest warmed one."""
-        signature = key[0]
-        nearest = min(
-            (k[0] for k in self._pairs),
-            key=lambda old: sum(a != b for a, b in zip(old, signature, strict=False)) + abs(len(old) - len(signature)),
-            default=(),
-        )
-        differ = [b for a, b in zip(nearest, signature, strict=False) if a != b]
-        logger.info("A trained policy signature the warm-up missed is captured now; it differs in %s.", differ)
-
     def _key(self, kwargs: dict) -> tuple | None:
         signature = call_signature((), kwargs)
         if signature is None:
@@ -229,7 +197,7 @@ class CapturedTrainingForwards:
         current = torch.cuda.current_stream()
         stream.wait_stream(current)
         given = distinct_tensors((), kwargs)
-        # Tensors of their own, as CapturedForwards: fla memoizes its chunk offsets by the identity of cu_seqlens.
+        # Tensors of their own: fla memoizes its chunk offsets by the identity of cu_seqlens.
         inputs = [tensor.detach().clone() for tensor in given]
         static = {id(tensor): copy for tensor, copy in zip(given, inputs, strict=True)}
         embeddings = static[id(kwargs["inputs_embeds"])].requires_grad_()
@@ -279,9 +247,9 @@ class CapturedTrainingForwards:
         return pair
 
 
-def install_policy_graphs(module: nn.Module, layers: list[nn.Module]) -> CapturedTrainingForwards:
-    """Replays ``module``, the policy's decoder, from graphs; ``layers`` are its checkpointable decoder layers."""
-    forwards = CapturedTrainingForwards(module, module.forward, layers)
+def install_policy_graphs(module: nn.Module) -> CapturedTrainingForwards:
+    """Replays ``module``, the policy's decoder, from graphs."""
+    forwards = CapturedTrainingForwards(module, module.forward)
     module.forward = forwards
     return forwards
 

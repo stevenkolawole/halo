@@ -51,7 +51,7 @@ class _EmulatedPairs(policy_graphs.CapturedTrainingForwards):
 
     def __init__(self, decoder):
         self.recorded = None
-        super().__init__(decoder, self._recording_forward, [])
+        super().__init__(decoder, self._recording_forward)
         self._decoder_forward = decoder.forward
 
     def _recording_forward(self, **kwargs):
