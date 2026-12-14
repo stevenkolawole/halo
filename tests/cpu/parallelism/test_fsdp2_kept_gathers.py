@@ -81,7 +81,24 @@ def _train(rank: int, mode: str) -> dict:
     return out
 
 
+def _gloo_coalesces() -> bool:
+    """Whether this build's gloo runs a coalesced all-gather; NCCL, which the real path uses, does."""
+    out = torch.zeros(WORLD)
+    try:
+        with dist._coalescing_manager(group=dist.group.WORLD, device=torch.device("cpu")):
+            dist.all_gather_into_tensor(out, torch.ones(1))
+    except Exception:  # noqa: BLE001 - the backend's error type is not public
+        return False
+    return True
+
+
 def _worker(rank: int, path: str) -> None:
+    if not _gloo_coalesces():
+        if rank == 0:
+            with open(path, "w") as handle:
+                json.dump({"unsupported": True}, handle)
+        dist.barrier()
+        return
     results = {mode: _train(rank, mode) for mode in ("plain", "kept", "held", "stale")}
     if rank == 0:
         with open(path, "w") as handle:
@@ -93,6 +110,8 @@ def test_kept_gathers_train_as_plain_fsdp2_bitwise(tmp_path):
     path = tmp_path / "results.json"
     run_gloo_ranks(_worker, WORLD, str(path))
     results = json.loads(path.read_text())
+    if results.get("unsupported"):
+        pytest.skip("this gloo build cannot coalesce collectives; the kept gathers need NCCL (run on a GPU host)")
     plain, kept, held, stale = (results[mode] for mode in ("plain", "kept", "held", "stale"))
     assert kept["losses"] == plain["losses"] and kept["grads"] == plain["grads"]
     assert held["losses"] == plain["losses"] and held["grads"] == plain["grads"]
