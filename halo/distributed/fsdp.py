@@ -374,7 +374,9 @@ def apply_fsdp2_per_layer(
     root_reserved = _tied_parameters(model) if model is not embed_backbone else IdentityParamSet()
 
     # Its rows travel on their own, so its parameter stays out of every shard group.
-    embedding_rows = keep_embedding_rows_on_their_owners(model, dp_mesh, savings)
+    embedding_rows = keep_embedding_rows_on_their_owners(
+        model, dp_mesh, savings, mp_policy.param_dtype if mp_policy is not None else None
+    )
     row_fetched = IdentityParamSet(() if embedding_rows is None else (embedding_rows,))
 
     def _left_out(modules: tuple[nn.Module, ...], reserved: "IdentityParamSet") -> "IdentityParamSet":

@@ -37,7 +37,7 @@ from halo.distributed.fsdp import IdentityParamSet, apply_fsdp2_per_layer, fsdp2
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from tests.common.checkpoint_io import load_context, safetensors_state_dict, save_context, shard_store_context
 from tests.common.gloo import run_gloo_ranks
-from tests.common.parallelism import make_parallelism_config
+from tests.common.parallelism import NO_TRANSFER_SAVINGS, make_parallelism_config
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, TINY_MOE_FAMILIES, tiny_family_model
 
 WORLD = 2
@@ -217,7 +217,9 @@ def _build(case: Case, tp_mesh) -> tuple[nn.Module, list[nn.Parameter]]:
 def _wrap(case: Case, unit: int | None, mesh, tp_mesh=None) -> tuple[nn.Module, int]:
     model, ignored = _build(case, tp_mesh)
     policy = mixed_precision_policy(torch.bfloat16, fp32_reduce=True, cast_forward_inputs=True)
-    groups = apply_fsdp2_per_layer(model, mesh, policy, case.raf, IdentityParamSet(ignored), layers_per_unit=unit)
+    groups = apply_fsdp2_per_layer(
+        model, mesh, policy, case.raf, IdentityParamSet(ignored), layers_per_unit=unit, savings=NO_TRANSFER_SAVINGS
+    )
     return model, groups
 
 
@@ -561,7 +563,7 @@ def test_each_group_prefetches_the_next_units_in_forward_order(single_rank_mesh,
     """The backbone and each unit name the units after them, two ahead under ZeRO-2 and one under ZeRO-3."""
     model, _ = _build(Case(gc="off"), None)
     policy = mixed_precision_policy(torch.bfloat16, fp32_reduce=True, cast_forward_inputs=True)
-    apply_fsdp2_per_layer(model, single_rank_mesh, policy, raf, IdentityParamSet())
+    apply_fsdp2_per_layer(model, single_rank_mesh, policy, raf, IdentityParamSet(), savings=NO_TRANSFER_SAVINGS)
     states = list(dict.fromkeys(layer._get_fsdp_state() for layer in model.model.layers))
     owners = [model.model._get_fsdp_state(), *states]
     found = [[states.index(target) for target in owner._states_to_forward_prefetch] for owner in owners]
@@ -661,7 +663,9 @@ def test_the_wrap_groups_layers_under_zero2_and_not_under_zero3(single_rank_mesh
     """ZeRO-3's backward would hold the running and the prefetched unit gathered."""
     model, _ = _build(Case(gc="off"), None)
     policy = mixed_precision_policy(torch.bfloat16, fp32_reduce=True, cast_forward_inputs=True)
-    groups = apply_fsdp2_per_layer(model, single_rank_mesh, policy, raf, IdentityParamSet())
+    groups = apply_fsdp2_per_layer(
+        model, single_rank_mesh, policy, raf, IdentityParamSet(), savings=NO_TRANSFER_SAVINGS
+    )
     states = [layer._get_fsdp_state() for layer in model.model.layers]
     units = [[index for index, state in enumerate(states) if state is each] for each in dict.fromkeys(states)]
     assert units == expected and groups == len(expected) + 2, (units, groups)

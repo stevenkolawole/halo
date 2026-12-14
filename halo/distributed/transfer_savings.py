@@ -53,8 +53,8 @@ def _refuse(asked: bool | None, name: str, reason: str) -> None:
 class _EmbeddingRows:
     """One rank's side of an embedding whose rows live on the ranks of ``group`` in dim-0 chunks."""
 
-    def __init__(self, embedding: nn.Embedding, dp_mesh: DeviceMesh):
-        self.embedding, self.mesh = embedding, dp_mesh
+    def __init__(self, embedding: nn.Embedding, dp_mesh: DeviceMesh, compute_dtype: torch.dtype | None):
+        self.embedding, self.mesh, self.compute_dtype = embedding, dp_mesh, compute_dtype
         self.group, self.ranks = dp_mesh.get_group(), dp_mesh.size()
         self.chunk_rows = embedding.weight.shape[0] // self.ranks
         self.first_row = dp_mesh.get_local_rank() * self.chunk_rows
@@ -93,6 +93,9 @@ class _EmbeddingRows:
         table = torch.zeros(every.numel(), weight.shape[1], dtype=weight.dtype, device=weight.device)
         table[positions] = weight.detach()[rows]
         dist.all_reduce(table, group=self.group)
+        # FSDP2 would hand the forward its weight in the policy's param dtype; the rows are fetched outside it.
+        if self.compute_dtype is not None:
+            table = table.to(self.compute_dtype)
         if self.embedding.weight.requires_grad and torch.is_grad_enabled():
             table.requires_grad_(True)
             table.register_hook(lambda grad: self._return_gradients(grad, every, positions, rows))
@@ -114,10 +117,10 @@ class _EmbeddingRows:
 
 
 def keep_embedding_rows_on_their_owners(
-    model: nn.Module, dp_mesh: DeviceMesh, savings: TransferSavings
+    model: nn.Module, dp_mesh: DeviceMesh, savings: TransferSavings, compute_dtype: torch.dtype | None = None
 ) -> nn.Parameter | None:
     """Where ``savings`` asks for it, turn the input embedding into one fetched by rows, and return its parameter for
-    FSDP2 to leave out; ``None`` where the saving does not hold (a tied or adapted embedding, or a mesh that also
+    FSDP2 to leave out, its rows read in ``compute_dtype`` (the policy's param dtype) as FSDP2 would cast them; ``None`` where the saving does not hold (a tied or adapted embedding, or a mesh that also
     replicates), which raises when it was asked for by ``embedding_rows=True``."""
     if savings.embedding_rows is False:
         return None
@@ -125,6 +128,8 @@ def keep_embedding_rows_on_their_owners(
     head = _embeddings(model, "get_output_embeddings")
     if embedding is None or type(embedding) is not nn.Embedding or embedding.max_norm is not None:
         reason = f"needs a plain nn.Embedding as the input embedding, got {embedding}."
+    elif not embedding.weight.requires_grad:
+        reason = "covers a trained embedding; a frozen one takes the frozen-parameter layout."
     elif head is not None and getattr(head, "weight", None) is embedding.weight:
         reason = "does not cover an embedding tied to the output layer."
     elif dp_mesh.ndim != 1:
@@ -140,7 +145,7 @@ def keep_embedding_rows_on_their_owners(
         _refuse(savings.embedding_rows, "fsdp_embedding_rows", reason)
         return None
     assert embedding is not None, "reason is None only past the embedding is None check"
-    rows = _EmbeddingRows(embedding, dp_mesh)
+    rows = _EmbeddingRows(embedding, dp_mesh, compute_dtype)
     module = embedding  # an instance patch: only this embedding fetches by rows
     module.forward = rows.forward
     return embedding.weight
