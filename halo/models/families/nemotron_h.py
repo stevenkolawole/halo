@@ -157,10 +157,10 @@ def _grouped_chunk_scan(
     else:
         y_diag = _masked_diagonal_blocks(A_cumsum, B, C, x, masks.within, groups)
 
-    decay = torch.exp(A_cumsum[:, :, :, -1:] - A_cumsum).permute(0, 2, 3, 1)[..., None]
-    x_decay = x * decay
+    decay = torch.exp(A_cumsum[:, :, :, -1:] - A_cumsum).permute(0, 2, 3, 1)
     if masks is not None:
-        x_decay = x_decay * masks.to_end[..., None, None]
+        decay = decay * masks.to_end[..., None]  # on the [b, c, l, h] factor, not the row-sized product
+    x_decay = x * decay[..., None]
     x_decay = x_decay.reshape(batch, chunks, chunk_size, groups, heads_per_group, head_dim)
     states = torch.einsum("bclgn,bclgqp->bcgqpn", B, x_decay).reshape(batch, chunks, heads, head_dim, state_size)
     del x_decay
@@ -179,12 +179,13 @@ def _grouped_chunk_scan(
     states, final_state = new_states[:, :-1], new_states[:, -1]
 
     grouped_states = states.reshape(batch, chunks, groups, heads_per_group, head_dim, state_size)
+    entry_decay = torch.exp(A_cumsum).permute(0, 2, 3, 1)
+    if masks is not None:
+        entry_decay = entry_decay * masks.from_start[..., None]
     y_off = (
         torch.einsum("bclgn,bcgqpn->bclgqp", C, grouped_states).reshape(batch, chunks, chunk_size, heads, head_dim)
-        * torch.exp(A_cumsum).permute(0, 2, 3, 1)[..., None]
+        * entry_decay[..., None]
     )
-    if masks is not None:
-        y_off = y_off * masks.from_start[..., None, None]
 
     output = (y_diag + y_off).reshape(batch, -1, heads, head_dim) + residual
     return (output[:, :length] if pad_size > 0 else output), final_state
