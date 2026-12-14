@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 
-from halo.models.attention.tree import TREE_FAMILIES
+from halo.models.attention.tree import PREFIX_FAMILIES, TREE_FAMILIES
 from halo.models.introspection.config_access import text_config
 from halo.models.moe.config_fields import has_routed_experts
 from halo.models.moe.family_specs import llama_4_scaling_beta
@@ -68,6 +68,12 @@ def get_model_capabilities(config) -> ModelCapabilities:
 
 def get_tree_attention_path(config) -> TreeAttentionPath:
     return TreeAttentionPath.MASK if _text_model_type(config) in TREE_FAMILIES else TreeAttentionPath.NONE
+
+
+def supports_prompt_state_carry(config) -> bool:
+    """Whether the family's stateful mixers start each answer from its prompt's carried state (a Mamba-2 scan), so a
+    pair's answers can share one prompt copy through them."""
+    return _text_model_type(config) in PREFIX_FAMILIES
 
 
 def has_stateful_mixers(config) -> bool:
