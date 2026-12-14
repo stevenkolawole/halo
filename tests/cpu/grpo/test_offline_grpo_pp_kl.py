@@ -95,6 +95,8 @@ def _stub(*, beta, loss_type, pg, min_log_prob, policy, reference) -> types.Simp
         _pp_ref_sweep=None,
         _live_min_log_prob=min_log_prob,
         _joined_rows=OfflineGRPOTrainer._joined_rows,
+        _packs_rows=False,  # padded rows, as the PP side scores them
+        _moves_rows=False,  # the rows stay where the loader dealt them
         _keeping_layers=lambda *_: contextlib.nullcontext(),  # every layer checkpointed as configured
     )
     for name in (

@@ -61,6 +61,7 @@ def _trainer_and_wrapped(*, scheduled_on_module):
         input_ids.size(0), logits_to_keep
     )
     me._token_objective = _fake_objective
+    me._keeping_layers = lambda *_: contextlib.nullcontext()  # every layer checkpointed as configured
     return me, wrapped, seen
 
 
