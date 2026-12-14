@@ -24,6 +24,7 @@ from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models import segment_markers
 from halo.models.attention.gpt_oss_sinks import neutralized_sink_value
 from halo.models.attention.selection import effective_attn_implementation
+from halo.models.attention.tree import TREE_FAMILIES
 from halo.models.introspection.config_access import text_config
 from halo.trainers.preference import smpo as smpo_module
 from halo.trainers.preference.moved_pairs import plan_pairs
@@ -475,7 +476,8 @@ def test_an_unverified_run_stays_padded(change, reason):
     assert refusal is None if reason is None else reason in refusal
 
 
-def test_a_family_without_tree_attention_flattens_and_repeats_the_prompt(tmp_path, caplog):
+def test_a_family_without_tree_attention_flattens_and_repeats_the_prompt(tmp_path, caplog, monkeypatch):
+    monkeypatch.delitem(TREE_FAMILIES, "gemma4_text")
     model = tiny_family_model(TINY_MOE_FAMILIES["gemma4_text"])
     with caplog.at_level(logging.INFO, logger="halo.trainers.preference.pair_rows"):
         trainer = _trainer(model, tmp_path)

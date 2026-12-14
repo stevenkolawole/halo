@@ -16,6 +16,7 @@ from transformers.models.cohere2_moe import modeling_cohere2_moe
 from transformers.models.gemma import modeling_gemma
 from transformers.models.gemma2 import modeling_gemma2
 from transformers.models.gemma3 import modeling_gemma3
+from transformers.models.gemma4 import modeling_gemma4
 from transformers.models.glm4_moe_lite import modeling_glm4_moe_lite
 from transformers.models.glm5_next import modeling_glm5_next
 from transformers.models.gpt_oss import modeling_gpt_oss
@@ -125,6 +126,7 @@ TREE_FAMILIES = {
     "gemma": TreeFamily(modeling_gemma),
     "gemma2": TreeFamily(modeling_gemma2),
     "gemma3_text": TreeFamily(modeling_gemma3),
+    "gemma4_text": TreeFamily(modeling_gemma4),
     "glm4_moe_lite": TreeFamily(modeling_glm4_moe_lite),
     "glm5_next_text": TreeFamily(
         modeling_glm5_next, _KIMI_DELTA_ATTENTION, sparse=modeling_glm5_next.Glm5NextTextAttention

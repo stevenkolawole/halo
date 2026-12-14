@@ -30,6 +30,7 @@ from halo.models.introspection.config_access import text_config
 from tests.common.tiny_models import (
     TINY_DENSE_ATTENTION_FAMILIES,
     TINY_DENSE_FAMILY,
+    TINY_FAMILY_ROSTER,
     TINY_GEMMA_FAMILY,
     TINY_LLAMA4_FAMILY,
     TINY_MINISTRAL3_VLM_FAMILY,
@@ -78,6 +79,15 @@ FAMILIES = {
     "gemma": (TINY_GEMMA_FAMILY, {}),
     "gemma2": (TINY_DENSE_ATTENTION_FAMILIES["gemma2"], {"sliding_window": WINDOW}),
     "gemma3_text": (TINY_DENSE_ATTENTION_FAMILIES["gemma3_text"], {"sliding_window": WINDOW}),
+    "gemma4_text": (
+        TINY_FAMILY_ROSTER["gemma4_text"],
+        {
+            "sliding_window": WINDOW,
+            "vocab_size": VOCAB,
+            "num_hidden_layers": 4,
+            "layer_types": ["sliding_attention", "full_attention"] * 2,
+        },
+    ),
     "llama4_text": (TINY_LLAMA4_FAMILY, {}),
     "minimax_m3_vl_text": (TINY_UNWRAPPED_COMPOSITE_FAMILIES["minimax_m3_vl"], {}),
     "qwen3_next": (TINY_MOE_FAMILIES["qwen3_next"], {"num_hidden_layers": 4}),
