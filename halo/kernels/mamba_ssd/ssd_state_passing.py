@@ -39,8 +39,6 @@ def _state_passing_fwd_kernel(
     stride_initstates_batch, stride_initstates_head, stride_initstates_dim,
     stride_seq_idx_batch, stride_seq_idx_seqlen,
     # Meta-parameters
-    HAS_INITSTATES: tl.constexpr,
-    HAS_SEQ_IDX: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     pid_b = tl.program_id(axis=1)
@@ -50,21 +48,14 @@ def _state_passing_fwd_kernel(
     dA_cs_ptr += pid_b * stride_dA_cs_batch + pid_h * stride_dA_cs_head
     out_ptr += pid_b * stride_out_batch + pid_h * stride_out_head
     final_states_ptr += pid_b * stride_final_states_batch + pid_h * stride_final_states_head
-    if HAS_INITSTATES:
-        initstates_ptr += pid_b * stride_initstates_batch + pid_h * stride_initstates_head
-    if HAS_SEQ_IDX:
-        seq_idx_ptr += pid_b * stride_seq_idx_batch
+    seq_idx_ptr += pid_b * stride_seq_idx_batch
 
     offs_m = pid_m * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     states_ptrs = states_ptr + offs_m * stride_states_dim
     out_ptrs = out_ptr + offs_m * stride_out_dim
     final_states_ptrs = final_states_ptr + offs_m * stride_final_states_dim
 
-    if not HAS_INITSTATES:
-        states = tl.zeros((BLOCK_SIZE, ), dtype=tl.float32)
-    else:
-        initstates_ptrs = initstates_ptr + offs_m * stride_initstates_dim
-        states = tl.load(initstates_ptrs, mask=offs_m < dim, other=0.0).to(tl.float32)
+    states = tl.zeros((BLOCK_SIZE, ), dtype=tl.float32)
     tl.store(out_ptrs, states, mask=offs_m < dim)
     out_ptrs += stride_out_chunk
     seq_idx = 0
@@ -72,10 +63,9 @@ def _state_passing_fwd_kernel(
         new_states = tl.load(states_ptrs, mask=offs_m < dim, other=0.0).to(tl.float32)
         dA_cs = tl.load(dA_cs_ptr).to(tl.float32)
         scale = tl.exp(dA_cs)
-        if HAS_SEQ_IDX:
-            seq_idx_new = tl.load(seq_idx_ptr + (min((c + 1) * chunk_size, seqlen) - 1) * stride_seq_idx_seqlen)
-            scale = tl.where(seq_idx_new == seq_idx, scale, 0.0)
-            seq_idx = seq_idx_new
+        seq_idx_new = tl.load(seq_idx_ptr + (min((c + 1) * chunk_size, seqlen) - 1) * stride_seq_idx_seqlen)
+        scale = tl.where(seq_idx_new == seq_idx, scale, 0.0)
+        seq_idx = seq_idx_new
         states = scale * states + new_states
         if c < nchunks - 1:
             tl.store(out_ptrs, states, mask=offs_m < dim)
@@ -114,10 +104,6 @@ def _state_passing_bwd_kernel(
     stride_ddA_cs_batch, stride_ddA_cs_chunk, stride_ddA_cs_head,
     stride_dinitstates_batch, stride_dinitstates_head, stride_dinitstates_dim,
     # Meta-parameters
-    CONVERT_STATES: tl.constexpr,
-    HAS_DFINAL_STATES: tl.constexpr,
-    HAS_DINITSTATES: tl.constexpr,
-    HAS_SEQ_IDX: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     pid_b = tl.program_id(axis=1)
@@ -128,40 +114,24 @@ def _state_passing_bwd_kernel(
     ddA_cs_ptr += pid_b * stride_ddA_cs_batch + pid_h * stride_ddA_cs_head + (nchunks - 1) * stride_ddA_cs_chunk + pid_m
     out_ptr += pid_b * stride_out_batch + pid_h * stride_out_head + (nchunks - 1) * stride_out_chunk
     dout_ptr += pid_b * stride_dout_batch + pid_h * stride_dout_head + (nchunks - 1) * stride_dout_chunk
-    if CONVERT_STATES:
-        states_converted_ptr += pid_b * stride_out_batch + pid_h * stride_out_head + (nchunks - 1) * stride_out_chunk
-    if HAS_DFINAL_STATES:
-        dfinal_states_ptr += pid_b * stride_dfinal_states_batch + pid_h * stride_dfinal_states_head
-    if HAS_DINITSTATES:
-        dinitstates_ptr += pid_b * stride_dinitstates_batch + pid_h * stride_dinitstates_head
-    if HAS_SEQ_IDX:
-        seq_idx_ptr += pid_b * stride_seq_idx_batch
+    seq_idx_ptr += pid_b * stride_seq_idx_batch
 
     offs_m = pid_m * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     dstates_ptrs = dstates_ptr + offs_m * stride_dstates_dim
     out_ptrs = out_ptr + offs_m * stride_out_dim
     dout_ptrs = dout_ptr + offs_m * stride_dout_dim
-    if CONVERT_STATES:
-        states_converted_ptrs = states_converted_ptr + offs_m * stride_out_dim
 
-    if HAS_DFINAL_STATES:
-        dstates = tl.load(dfinal_states_ptr + offs_m * stride_dfinal_states_dim, mask=offs_m < dim, other=0.0).to(tl.float32)
-    else:
-        dstates = tl.zeros((BLOCK_SIZE, ), dtype=tl.float32)
+    dstates = tl.zeros((BLOCK_SIZE, ), dtype=tl.float32)
     tl.store(dstates_ptrs, dstates, mask=offs_m < dim)
-    if HAS_SEQ_IDX:
-        seq_idx = tl.load(seq_idx_ptr + (seqlen - 1) * stride_seq_idx_seqlen)
+    seq_idx = tl.load(seq_idx_ptr + (seqlen - 1) * stride_seq_idx_seqlen)
     dstates_ptrs -= stride_dstates_chunk
     for c in range(nchunks - 1):
         dA_cs = tl.load(dA_cs_ptr).to(tl.float32)
         scale = tl.exp(dA_cs)
-        if HAS_SEQ_IDX:
-            seq_idx_new = tl.load(seq_idx_ptr + (((nchunks - c - 1) * chunk_size - 1) * stride_seq_idx_seqlen))
-            scale = tl.where(seq_idx_new == seq_idx, scale, 0.0)
-            seq_idx = seq_idx_new
+        seq_idx_new = tl.load(seq_idx_ptr + (((nchunks - c - 1) * chunk_size - 1) * stride_seq_idx_seqlen))
+        scale = tl.where(seq_idx_new == seq_idx, scale, 0.0)
+        seq_idx = seq_idx_new
         out = tl.load(out_ptrs, mask=offs_m < dim, other=0.0).to(tl.float32)
-        if CONVERT_STATES:
-            tl.store(states_converted_ptrs, out, mask=offs_m < dim)
         ddA = tl.sum(out * dstates) * scale
         tl.store(ddA_cs_ptr, ddA)
         dout = tl.load(dout_ptrs, mask=offs_m < dim, other=0.0).to(tl.float32)
@@ -172,24 +142,7 @@ def _state_passing_bwd_kernel(
         dA_cs_ptr -= stride_dA_cs_chunk
         ddA_cs_ptr -= stride_ddA_cs_chunk
         out_ptrs -= stride_out_chunk
-        if CONVERT_STATES:
-            states_converted_ptrs -= stride_out_chunk
-    if CONVERT_STATES:
-        out = tl.load(out_ptrs, mask=offs_m < dim, other=0.0).to(tl.float32)
-        tl.store(states_converted_ptrs, out, mask=offs_m < dim)
-    if not HAS_DINITSTATES:
-        tl.store(ddA_cs_ptr, 0.0)
-    else:
-        dA_cs = tl.load(dA_cs_ptr).to(tl.float32)
-        scale = tl.exp(dA_cs)
-        if HAS_SEQ_IDX:
-            scale = tl.where(seq_idx == 0, scale, 0.0)
-        out = tl.load(out_ptrs, mask=offs_m < dim, other=0.0).to(tl.float32)
-        ddA = tl.sum(out * dstates) * scale
-        tl.store(ddA_cs_ptr, ddA)
-        dout = tl.load(dout_ptrs, mask=offs_m < dim, other=0.0).to(tl.float32)
-        dstates = scale * dstates + dout
-        tl.store(dinitstates_ptr + offs_m * stride_dinitstates_dim, dstates, mask=offs_m < dim)
+    tl.store(ddA_cs_ptr, 0.0)
 
 
 def _state_passing_fwd(states, dA_chunk_cumsum, initial_states=None, seq_idx=None, chunk_size=None,
@@ -217,8 +170,6 @@ def _state_passing_fwd(states, dA_chunk_cumsum, initial_states=None, seq_idx=Non
             *((initial_states.stride(0), initial_states.stride(1), initial_states.stride(2))
               if initial_states is not None else (0, 0, 0)),
             *((seq_idx.stride(0), seq_idx.stride(1)) if seq_idx is not None else (0, 0)),
-            HAS_INITSTATES=initial_states is not None,
-            HAS_SEQ_IDX=seq_idx is not None,
         )
     return out, final_states
 
@@ -269,10 +220,6 @@ def _state_passing_bwd(
             ddA_chunk_cumsum.stride(0), ddA_chunk_cumsum.stride(2), ddA_chunk_cumsum.stride(1),
             *((dinitstates.stride(0), dinitstates.stride(1), dinitstates.stride(2))
               if dinitstates is not None else (0, 0, 0)),
-            CONVERT_STATES=states_converted is not None,
-            HAS_DFINAL_STATES=dfinal_states is not None,
-            HAS_DINITSTATES=dinitstates is not None,
-            HAS_SEQ_IDX=seq_idx is not None,
         )
     BLOCK_SIZE_actual = _state_passing_bwd_kernel.best_config.kwargs["BLOCK_SIZE"]
     n_valid_blocks = (dim + BLOCK_SIZE_actual - 1) // BLOCK_SIZE_actual
