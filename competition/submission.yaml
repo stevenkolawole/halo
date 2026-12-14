@@ -34,7 +34,7 @@ partner_tracks: []
 title: "Qwen3.5-0.8B SMPO on one H200: graphed rows, fused conv and norms; 7.13x"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Qwen3.5's SMPO step is on by default with: quack's RMSNorm, the split causal conv as one Triton launch per direction writing contiguous q, k and v, GatedDeltaNet input gradients summed inside the projection products, and SMPO rows of up to 12,288 tokens built in the dataloader workers and replayed from CUDA graphs. Host time is cut by skipping the train() walk when every module already trains and by unwrapping the model once per wrapper. The changes sit in halo/model_loading, halo/kernels and halo/trainers."
+description: "Qwen3.5's SMPO step is on by default with: quack's RMSNorm, DaoAILab's causal conv (causal_conv1d) in place of the PyTorch conv, GatedDeltaNet input gradients summed inside the projection products, and SMPO rows of up to 12,288 tokens built in the dataloader workers and replayed from CUDA graphs. Host time is cut by skipping the train() walk when every module already trains and by unwrapping the model once per wrapper. quack's fused log-probs and the multi-tensor AdamW launch run on Hopper and Blackwell, the RTX PRO 6000 (sm_120) included. The changes sit in halo/model_loading, halo/kernels, halo/optimizers and halo/trainers."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
