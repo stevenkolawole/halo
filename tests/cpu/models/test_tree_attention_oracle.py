@@ -79,7 +79,7 @@ FAMILIES = {
     "gemma": (TINY_GEMMA_FAMILY, {}),
     "gemma2": (TINY_DENSE_ATTENTION_FAMILIES["gemma2"], {"sliding_window": WINDOW}),
     "gemma3_text": (TINY_DENSE_ATTENTION_FAMILIES["gemma3_text"], {"sliding_window": WINDOW}),
-    "llama4_text": (TINY_LLAMA4_FAMILY, {}),
+    "llama4_text": (TINY_LLAMA4_FAMILY, {"vocab_size": VOCAB, "no_rope_layers": [1, 0]}),
     "qwen3_next": (TINY_MOE_FAMILIES["qwen3_next"], {"num_hidden_layers": 4}),
     "qwen3_vl_text": (TINY_QWEN3_VL_FAMILY, {}),
     "step3p5": (TINY_MOE_FAMILIES["step3p7"], {"sliding_window": WINDOW}),
@@ -183,7 +183,28 @@ def _install_reference_flash_kernel(monkeypatch, calls: list[dict]) -> None:
     pytest.importorskip("flash_attn.cute")
     flash_utils.lazy_import_flash_attention("flash_attention_4")
     monkeypatch.setattr(flash_utils, "_flash_varlen_fn", reference_varlen(calls))
-    monkeypatch.setattr(flash_utils, "_flash_fn", None)
+    varlen = reference_varlen([])
+
+    def dense(query, key, value, *, softmax_scale, causal, **kwargs):
+        """A family whose attention drops ``position_ids`` (Llama 4) reaches the stock path as one dense sequence."""
+        batch, length = query.shape[:2]
+        assert batch == 1
+        cu = torch.tensor([0, length], dtype=torch.int32)
+        out = varlen(
+            query[0],
+            key[0],
+            value[0],
+            cu_seqlens_q=cu,
+            cu_seqlens_k=cu,
+            max_seqlen_q=length,
+            max_seqlen_k=length,
+            causal=causal,
+            softmax_scale=softmax_scale,
+            window_size=kwargs.get("window_size", (None, None)),
+        )
+        return out[0][None]
+
+    monkeypatch.setattr(flash_utils, "_flash_fn", dense)
 
 
 def _install(model, monkeypatch, form: str) -> TreeFamily:
@@ -630,3 +651,14 @@ def test_attention_layers_from_another_module_are_refused(monkeypatch):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def test_a_llama4_row_longer_than_its_attention_chunk_fails_loudly(tree, monkeypatch):
+    """The tree plan has no chunked layout, so a chunk shorter than the row must stop the forward, not run unchunked."""
+    _, _, columns = tree
+    family, overrides = FAMILIES["llama4_text"]
+    model = tiny_family_model(family, overrides={**overrides, "attention_chunk_size": WINDOW}).eval()
+    _install_reference_flash_kernel(monkeypatch, [])
+    _install(model, monkeypatch, "gather")
+    with pytest.raises(ValueError, match="chunked attention"):
+        _tree_forward(model, columns, **_plan(model, columns, "gather"))
