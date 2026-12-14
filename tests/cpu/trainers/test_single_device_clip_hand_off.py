@@ -12,8 +12,9 @@ from transformers import TrainerCallback
 from halo.configs.preference import SMPOConfig
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.optimizers.adamw_bf16 import AdamWBF16
+from halo.trainers.parallelism.grad_clipping import torch_clip_coefficient
 from halo.trainers.preference.smpo import SMPOTrainer
-from tests.common.tiny_models import TINY_DENSE_FAMILY, tiny_family_model, word_level_tokenizer
+from tests.common.tiny_models import TINY_DENSE_FAMILY, TINY_FAMILY_ROSTER, tiny_family_model, word_level_tokenizer
 
 VOCAB = 64
 STEPS = 3
@@ -116,6 +117,44 @@ def test_the_deferred_clip_trains_as_clip_then_step(tmp_path, monkeypatch):
         assert got_state["step"] == want_state["step"] == STEPS
         for key in ("exp_avg", "exp_avg_sq"):
             assert torch.equal(got_state[key], want_state[key]), f"{name} {key} differs from clip-then-step"
+
+
+def _clipped_steps(model, grads: list[list[torch.Tensor]], *, defer: bool) -> AdamWBF16:
+    """AdamWBF16 steps of ``model`` under each list of ``grads``, clipped in place as accelerate does or with torch's
+    coefficient handed to the step."""
+    names, params = zip(*model.named_parameters(), strict=True)
+    optimizer = AdamWBF16([{"params": list(params), "param_names": list(names)}], lr=1e-2, use_triton=False)
+    for step_grads in grads:
+        for p, grad in zip(params, step_grads, strict=True):
+            p.grad = grad.clone()
+        if defer:
+            total_norm = torch.nn.utils.get_total_norm([p.grad for p in params])
+            optimizer.defer_grad_scale(torch_clip_coefficient(MAX_GRAD_NORM, total_norm))
+        else:
+            torch.nn.utils.clip_grad_norm_(params, MAX_GRAD_NORM)
+        optimizer.step()
+    return optimizer
+
+
+@pytest.mark.parametrize("family", sorted(TINY_FAMILY_ROSTER))
+def test_every_family_steps_alike_under_the_deferred_clip(family):
+    """On each family's bf16 parameter set the hand-off equals clip-then-step bit for bit; a run whose gradients mix dtypes
+    keeps accelerate's clip."""
+    torch.manual_seed(0)
+    model = tiny_family_model(TINY_FAMILY_ROSTER[family]).to(torch.bfloat16)
+    generator = torch.Generator().manual_seed(0)
+    grads = [[torch.randn(p.shape, generator=generator).to(p.dtype) for p in model.parameters()] for _ in range(STEPS)]
+    deferred = copy.deepcopy(model)
+    in_place_optimizer = _clipped_steps(model, grads, defer=False)
+    deferred_optimizer = _clipped_steps(deferred, grads, defer=True)
+
+    moved = False
+    for (name, got), want in zip(deferred.named_parameters(), model.parameters(), strict=True):
+        assert torch.equal(got, want), f"{name} differs from clip-then-step"
+        for key in ("exp_avg", "exp_avg_sq"):
+            assert torch.equal(deferred_optimizer.state[got][key], in_place_optimizer.state[want][key]), (name, key)
+        moved |= bool(in_place_optimizer.state[want]["exp_avg"].any())
+    assert moved, "no moment moved: the comparison is blind"
 
 
 if __name__ == "__main__":
