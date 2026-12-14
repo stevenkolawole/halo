@@ -1,6 +1,7 @@
 """SMPO's policy graphs on CPU, with the mode the resolver picks on a GPU set by hand: rows padded to a bucket train the flattened step, the
 captured path finds a warmed signature for every real row, and expert models are refused."""
 
+import logging
 from contextlib import nullcontext
 from types import SimpleNamespace
 
@@ -9,7 +10,7 @@ import torch
 
 from halo.models import segment_markers
 from halo.models.introspection.unwrapping import base_transformers_model
-from halo.trainers.preference import policy_graphs
+from halo.trainers.preference import policy_graphs, reference_graphs
 from halo.trainers.preference.prepared_rows import PreparedRowCollator
 from halo.trainers.preference.smpo import SMPOTrainer
 from tests.common.gated_delta_segments import install_segment_kernel_stand_in
@@ -22,16 +23,19 @@ def _resolve_as(monkeypatch, mode: str) -> None:
     monkeypatch.setattr(SMPOTrainer, "_resolve_policy_graphs", lambda self, args: mode)
 
 
-def test_rows_padded_to_a_graph_bucket_train_the_flattened_step(tmp_path, monkeypatch):
-    """Mode ``padded``: the row read off one host copy of the masks, padded with tail documents to its
-    bucket and its gradients added into fixed buffers, trains what the plain flattened row trains, twice in a row."""
+def test_rows_padded_to_a_graph_bucket_in_the_workers_train_the_flattened_step(tmp_path, monkeypatch):
+    """The row a dataloader worker reads off one host copy of the masks, padded with tail documents to its bucket and
+    its gradients added into fixed buffers, trains what the plain flattened row trains, twice in a row."""
     install_segment_kernel_stand_in(monkeypatch)
     torch.manual_seed(1234)
     model = tiny_family_model(TINY_DENSE_FAMILIES["qwen3_5"]).double()
     flat = _trainer(model, f"{tmp_path}/flat", "sdpa")
+    monkeypatch.setattr(reference_graphs, "BUCKET_TOKENS", 64)
     _resolve_as(monkeypatch, "padded")
     padded = _trainer(model, f"{tmp_path}/padded", "sdpa")
     assert padded._policy_graph_mode == "padded" and flat._policy_graph_mode == "off"
+    assert isinstance(padded.data_collator, PreparedRowCollator)
+    assert not isinstance(flat.data_collator, PreparedRowCollator)
     seen = []
     decoder = base_transformers_model(padded.model).get_decoder()
     decoder.register_forward_pre_hook(
@@ -51,6 +55,7 @@ def test_rows_padded_to_a_graph_bucket_train_the_flattened_step(tmp_path, monkey
         flat.model.zero_grad(set_to_none=True)
         padded.model.zero_grad(set_to_none=True)
     assert seen and all(tokens % 64 == 0 for tokens in seen)
+    assert padded._stepped_on_worker_row and not flat._stepped_on_worker_row
 
 
 def test_rows_built_by_the_collator_train_as_the_rows_built_on_the_step(tmp_path, monkeypatch):
@@ -73,15 +78,14 @@ def test_rows_built_by_the_collator_train_as_the_rows_built_on_the_step(tmp_path
     assert worker._stepped_on_worker_row and not on_step._stepped_on_worker_row
 
 
-def test_policy_graphs_refuse_a_model_that_routes_to_experts(tmp_path, monkeypatch):
+def test_policy_graphs_leave_a_model_that_routes_to_experts_eager(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(segment_markers, "SEQ_IDX_CONV_BACKEND", ("stand-in", lambda: True))
     trainer = _trainer(
         tiny_family_model(TINY_MOE_FAMILIES["nemotron_h"], overrides={"vocab_size": VOCAB}), tmp_path, "sdpa"
     )
-    assert "routes tokens to experts" in policy_graphs.policy_graph_refusal(
-        trainer.model, trainer.parallelism_config, trainer.args
-    )
-    assert trainer._policy_graph_mode == "off"
+    with caplog.at_level(logging.INFO, logger="halo.trainers.preference.smpo"):
+        assert trainer._resolve_policy_graphs(trainer.args) == "off"
+    assert "routes tokens to experts" in caplog.text
 
 
 class _TrainedRecorder(policy_graphs.CapturedTrainingForwards):

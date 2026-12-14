@@ -21,6 +21,7 @@ from halo.models.families.zaya import (
     patch_zaya_router_load_recording,
 )
 from halo.models.moe.balancing import resolve_balancing_mode
+from halo.models.segment_markers import document_ids
 from tests.common.models import TINY_ZAYA_CONFIG
 
 SEED = 1234
@@ -225,7 +226,7 @@ def test_cca_same_document_masks_match_a_per_token_reference(rows):
     """Per shift, token ``t`` keeps token ``t - s`` exactly when no position restart lies in ``(t - s, t]``."""
     position_ids = torch.tensor(rows)
     max_shift = 4
-    masks = _same_document_masks(position_ids, position_ids.shape[1], max_shift, position_ids.device)
+    masks = _same_document_masks(document_ids(position_ids), position_ids.shape[1], max_shift, position_ids.device)
     for shift, mask in enumerate(masks, start=1):
         expected = [
             [t >= shift and all(row[u] != 0 for u in range(t - shift + 1, t + 1)) for t in range(len(row))]
