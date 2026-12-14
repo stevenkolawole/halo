@@ -129,7 +129,7 @@ def finalize_loaded_model(
     degenerates RoPE to NoPE at a plausible loss. Also sets FLA launch options (naming a torch gated backward on rank
     0), attaches external tables and warms the kernels the model's family registered and the q/k norm of its
     gated-delta-rule layers (rank-local, unfenced). A config claiming experts the load dequantized loses its
-    ``quantization_config``. On Hopper, the measured dense families compile each layer's MLP and norms
+    ``quantization_config``. On Hopper or newer, Qwen3.5 compiles each layer's norms
     (``halo/models/compiled_layers.py``)."""
     apply_buffer_repairs(model)
     drop_dequantized_quantization_config(model)
