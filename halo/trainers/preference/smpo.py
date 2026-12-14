@@ -58,6 +58,7 @@ from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.kept_layers import CUDA_MEMORY, DeviceMemory, KeptLayers
 from halo.models.moe.balancing import expert_load_token_weights
 from halo.models.segment_markers import SegmentMarkers
+from halo.runtime.consensus import rank_min
 from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
@@ -779,8 +780,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
             return nullcontext()
         if self._kept_layers is None:
             self._kept_layers = KeptLayers(model, self._kept_layers_memory)
-        device = next(model.parameters()).device
-        count = self._kept_layers.agree(self._kept_layers.forecast(sizes).kept, device)
+        count = rank_min([self._kept_layers.forecast(sizes).kept])[0]
         if count != self._kept_count and is_global_main_process():
             logger.info("SMPO keeps the activations of %d of %d decoder layers.", count, len(self._kept_layers.layers))
         self._kept_count = count

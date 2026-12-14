@@ -86,11 +86,11 @@ def move_row_forwards(
             ]
         )
     everyone = all_gather_cat(table.to(input_ids.device), 0, None, ranks).tolist()
-    units: dict[int, list[int]] = {}
+    by_first: dict[int, list[int]] = {}
     for row, (span, _, _, first) in enumerate(everyone):
         if span:
-            units.setdefault(row // batch * batch + first - 1, []).append(row)
-    units = [units[first] for first in sorted(units)]
+            by_first.setdefault(row // batch * batch + first - 1, []).append(row)
+    units = [by_first[first] for first in sorted(by_first)]
     # A row after its group's first forwards only its own part, from its prompt's last token on.
     costs = [sum(everyone[row][0] - (everyone[row][2] - 1) * (row != unit[0]) for row in unit) for unit in units]
     plan = plan_units(costs, [unit[0] // batch for unit in units], ranks)

@@ -12,7 +12,7 @@ from transformers.activations import ACT2FN
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
-from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
+from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM, grouped_mm_upcast_weight
 from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.spec import LowpSpec
@@ -310,8 +310,13 @@ class EPExpertComputeMixin:
     def _expert_base_proj(
         self, x: torch.Tensor, weight_attr: str, offs: torch.Tensor, out_dtype: torch.dtype
     ) -> torch.Tensor:
-        """``x @ W[weight_attr]`` over the base weight alone; a layer whose base is no parameter overrides it."""
-        return self._grouped_mm(x, getattr(self, weight_attr).to(out_dtype), offs=offs)
+        """``x @ W[weight_attr]`` over the base weight alone; a layer whose base is no parameter overrides it. fp32
+        master weights (``fp32_experts``) on the bf16 path take one node whose weight gradient comes back in fp32
+        from the GEMM, with no separate cast."""
+        weight = getattr(self, weight_attr)
+        if weight.dtype != out_dtype and weight.is_cuda and (self._lowp is None or not self._lowp.enabled):
+            return grouped_mm_upcast_weight(x, weight, offs=offs, dtype=out_dtype)
+        return self._grouped_mm(x, weight.to(out_dtype), offs=offs)
 
     def _grouped_mm(
         self,

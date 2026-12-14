@@ -49,7 +49,7 @@ def test_a_member_listing_its_group_out_of_order_still_agrees():
     ("views", "named"),
     [
         pytest.param(
-            _views({rank: (0, 1, 2, 3) for rank in range(4)}, {0: 0, 1: 1, 2: 0, 3: 1}),
+            _views(dict.fromkeys(range(4), (0, 1, 2, 3)), {0: 0, 1: 1, 2: 0, 3: 1}),
             "has 4 ranks, not 2",
             id="a_group_spanning_both_replicas",
         ),

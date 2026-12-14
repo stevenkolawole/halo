@@ -16,6 +16,7 @@ from halo.env import env_flag
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
 from halo.kernels.wide_tree_attention import folded_tree_attention, key_ranges
 from halo.log import warn_once
+from halo.models.attention.backend_setup import register_tree_kernel_warmup
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
 from halo.models.attention.layout import AttentionCall, attention_call, attention_calls, has_sliding_window_layers
 from halo.models.attention.selection import (
@@ -891,3 +892,6 @@ def reject_full_determinism_after_warmup(full_determinism: bool) -> None:
             "peers wait in the next collective (a DeepEP dispatch times out). Set HALO_FLEX_SLIDING=0 to build "
             "the model on plain SDPA, or drop full_determinism."
         )
+
+
+register_tree_kernel_warmup(SDPA_FLEX_SLIDING, warm_flex_tree_kernels)

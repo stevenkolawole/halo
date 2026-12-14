@@ -68,6 +68,7 @@ from halo.models.kept_layers import CUDA_MEMORY, DeviceMemory, KeptLayers, apply
 from halo.models.moe.balancing import expert_load_token_weights
 from halo.models.moe.config_fields import has_routed_experts
 from halo.runtime.collectives import all_gather_cat
+from halo.runtime.consensus import rank_min
 from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
@@ -601,7 +602,7 @@ class OfflineGRPOTrainer(
         if self._kept_layers is None:
             self._kept_layers = KeptLayers(model, self._kept_layers_memory)
         sizes = (int(attention_mask.sum()), int(completion_mask.sum()))
-        count = self._kept_layers.agree(self._kept_layers.forecast(sizes).kept, attention_mask.device)
+        count = rank_min([self._kept_layers.forecast(sizes).kept])[0]
         if count != self._kept_count and is_global_main_process():
             logger.info(
                 "Offline GRPO keeps the activations of %d of %d decoder layers.", count, len(self._kept_layers.layers)
