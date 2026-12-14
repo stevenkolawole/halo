@@ -1,0 +1,34 @@
+assistant_message_template: <|start|>assistant
+conversation_field: messages
+dataset:
+- /out/rows.jsonl
+dataset_num_proc: 8
+gradient_accumulation_steps: 8
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 0.0001
+logging_steps: 1
+lora_alpha: 128
+lora_dropout: 0.0
+lora_r: 64
+lora_target_modules: .*language_model\.layers\.\d+\.(self_attn\.(original_attention\.)?(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))
+lr_scheduler_type: cosine
+max_length: 24576
+model_name_or_path: meta-models/Muse-Glimmer-30B
+model_revision: 1297fd7dfeac4598948a5d15886968435c81c2b7
+num_train_epochs: 2.0
+output_dir: /shared/training/glimmer_fix
+packing: false
+per_device_eval_batch_size: 1
+per_device_train_batch_size: 1
+report_to: none
+save_steps: 20
+save_strategy: steps
+save_total_limit: 2
+seed: 0
+test_size: 0.02
+train_on_completions_only: true
+use_liger_kernel: false
+use_peft: true
+warmup_steps: 10

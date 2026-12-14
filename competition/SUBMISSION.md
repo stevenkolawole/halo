@@ -1,45 +1,30 @@
 # Submission
 
-<!-- One page at most. This file says in words what submission.yaml says in fields, so keep the two in step:
-update this file in the same commit as the manifest, and state no number here that the manifest does not hold. -->
-
 ## Track
 
-- Track: <!-- for example opt-gemma or ft-gpt-oss -->
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
-- Team lead: <!-- @github-handle -->
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Track: ft-meta
+- Model: meta-models/Muse-Glimmer-30B
+- Best-use tracks: none
+- Team lead: @stevenkolawole
+- Branch of the public fork that holds the final code: ft-meta
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+A LoRA adapter (rank 64) for Muse Glimmer 30B, trained with Halo's SFT trainer (`scripts/training/sft.py`, config
+`competition/ft_form/ft-meta_sft_config.yaml`) to write programs for FORM, the symbolic algebra language. The 4,644 training rows are 2,200 of
+Glimmer's own answers to template-built FORM tasks, each run by FORM 5.0.2 and accepted by the checker, plus 2,444 replay rows of its own chat.
+The data code is in `runs/form_data/code/` and `runs/form_guide/`; the eval is `competition/ft_form/eval.sh`.
+
+- Adapter: https://huggingface.co/stevenkolawole/halo-form-muse-glimmer-30b-lora
+- Dataset: https://huggingface.co/datasets/stevenkolawole/halo-form-sft-muse-glimmer-30b
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+One attempt on the 727 public FORM-bench tasks, long FORM guide in the prompt, 3 sampled tries per task (seeds 0 to 2), one H200:
+76.0% for the base model, 81.6% with the adapter. Tokens per first answer: 1,788 against 1,716.
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+bash competition/ft_form/eval.sh muse-glimmer-30b meta-models/Muse-Glimmer-30B stevenkolawole/halo-form-muse-glimmer-30b-lora
 ```
-
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
-
-## What it builds on
-
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
-
-## Limits
-
-<!-- Where it does not help, what it costs, what you did not test. -->
-
-## Acknowledgment
-
-<!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
-
-- Rules read and accepted by: <!-- @github-handle, YYYY-MM-DD -->
