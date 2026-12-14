@@ -15,7 +15,6 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from accelerate.utils import is_peft_model
-from transformers.utils import is_flash_attn_2_available
 from trl.models.utils import disable_gradient_checkpointing
 from trl.trainer.kto_trainer import DataCollatorForUnpairedPreference
 from trl.trainer.utils import use_adapter
@@ -30,15 +29,11 @@ from halo.distributed.kept_gathers import (
     regather_in_place,
 )
 from halo.env import env_flag
-from halo.hardware import supports_flash_attention
 from halo.model_loading.dtype import resolve_training_dtype
-from halo.model_loading.model_preparation import apply_family_patches
 from halo.model_loading.parallel.whole_model import warm_tree_attention_kernels
 from halo.models.attention.layout import has_gated_delta_net_layers
 from halo.models.attention.selection import (
     effective_attn_implementation,
-    has_attention_logit_softcap,
-    has_head_dim_beyond_flash,
     is_flash_attn_implementation,
 )
 from halo.models.attention.tree import install_tree_attention, resolve_tree_plan_options
@@ -321,30 +316,6 @@ class FlatKTOMixin:
                 if mode == "both"
                 else "",
             )
-
-    def _varlen_in_place_of_sdpa(self) -> bool:
-        """Where the config asks for SDPA and FlashAttention 2 runs here, joined rows take its varlen kernel: SDPA would
-        need a dense block mask over every joined token. The attention of each row is the same; on the KTO row at batch
-        8 on an H200 the 8 full-attention layers took 11.1 ms per step against 125 ms, with outputs and gradients as
-        near float32 (runs/dense_models/results/fa3_kto)."""
-        if not (torch.cuda.is_available() and is_flash_attn_2_available() and supports_flash_attention()):
-            return False
-        for model in self._scored_models():
-            config = base_transformers_model(model).config
-            if effective_attn_implementation(config) != "sdpa" or has_head_dim_beyond_flash(config):
-                return False
-            if has_attention_logit_softcap(config):
-                return False
-        self._set_attention("flash_attention_2")
-        return True
-
-    def _set_attention(self, attn_implementation: str) -> None:
-        """On the loaded models' configs (each level, as the load resolves it), with the family patches the load applies."""
-        for model in self._scored_models():
-            config = base_transformers_model(model).config
-            for level in {id(c): c for c in (config, config.get_text_config())}.values():
-                level._attn_implementation = attn_implementation
-            apply_family_patches(config, attn_implementation)
 
     def _scored_models(self) -> list[nn.Module]:
         return [self.model] if self.ref_model is None else [self.model, self.ref_model]
