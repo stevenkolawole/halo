@@ -4,6 +4,7 @@ sequence mixers read their part of the collator's plan, on backends pinned again
 import copy
 import functools
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from types import ModuleType, SimpleNamespace
 
@@ -30,6 +31,7 @@ from transformers.models.mistral4 import modeling_mistral4
 from transformers.models.mixtral import modeling_mixtral
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 from transformers.models.muse_spark import modeling_muse_spark
+from transformers.models.nemotron_h import modeling_nemotron_h
 from transformers.models.olmo3 import modeling_olmo3
 from transformers.models.qwen2 import modeling_qwen2
 from transformers.models.qwen3 import modeling_qwen3
@@ -86,22 +88,28 @@ _RECURRENCE_WARMUP_DEPTH = 3
 @dataclass(frozen=True)
 class _StatefulMixer:
     """``conv`` and ``recurrence`` are module-level functions of the modeling module; ``mixer_class`` is the mixer's
-    class where ``layer_attr`` also holds the family's softmax layers."""
+    class where ``layer_attr`` also holds the family's softmax layers. ``tree_scan`` wraps the recurrence for a tree
+    row, the delta rule's :func:`_tree_recurrence` when ``None``; ``segment_kernels`` is whether the family's rows
+    need transformers' segment-aware conv and delta-rule kernels, which a scan of the toolkit's own does not."""
 
     conv: str
     recurrence: str
     layer_attr: str
     conv_kernel_field: str
     mixer_class: type | None = None
+    tree_scan: Callable | None = None
+    segment_kernels: bool = True
 
 
 @dataclass(frozen=True)
 class TreeFamily:
-    """``sparse`` is the class of key-selecting softmax layers, which read the plan in their own forward."""
+    """``sparse`` is the class of key-selecting softmax layers, which read the plan in their own forward;
+    ``attention_attr`` the decoder layer's attribute holding its softmax layers."""
 
     module: ModuleType
     stateful: _StatefulMixer | None = None
     sparse: type | None = None
+    attention_attr: str = "self_attn"
 
 
 _GATED_DELTA_NET = _StatefulMixer(
@@ -118,6 +126,58 @@ _KIMI_DELTA_ATTENTION = _StatefulMixer(
     conv_kernel_field="linear_conv_kernel_dim",
     mixer_class=modeling_glm5_next.Glm5NextTextLinearAttention,
 )
+
+
+def _tree_mamba_scan(scan):
+    """A Mamba-2 chunk scan that runs a tree row one depth at a time, each node from its parent's final state. The nodes
+    of a depth scan one at a time: a correctness path, its speed unmeasured."""
+
+    @functools.wraps(scan)
+    def with_tree_plan(hidden_states, dt, A, B, C, *args, **kwargs):
+        plan = kwargs.pop(TREE_ATTENTION_KEY, None)
+        if plan is None:
+            return scan(hidden_states, dt, A, B, C, *args, **kwargs)
+        if PROMPT_STATES_KEY in plan or kwargs.pop("initial_states", None) is not None:
+            raise ValueError("a Mamba-2 scan over a tree row starts from no recorded or cached state")
+        kwargs.pop("seq_idx", None)
+        return_final_states = kwargs.pop("return_final_states", False)
+        levels, order, restore = plan["levels"], plan["depth_order"], plan["restore"]
+        sizes = [level["cu_seqlens_host"][-1] for level in levels]
+        hiddens, dts, bs, cs = (
+            _PermuteTokens.apply(states, order, restore, 1).split(sizes, dim=1) for states in (hidden_states, dt, B, C)
+        )
+        outputs, state = [], None
+        for depth, level in enumerate(levels):
+            bounds, finals = level["cu_seqlens_host"], []
+            for node, (start, stop) in enumerate(zip(bounds[:-1], bounds[1:], strict=True)):
+                out, final = scan(
+                    *(states[depth][:, start:stop] for states in (hiddens, dts)),
+                    A,
+                    *(states[depth][:, start:stop] for states in (bs, cs)),
+                    *args,
+                    initial_states=None if state is None else state.index_select(0, level["parent"][node : node + 1]),
+                    return_final_states=True,
+                    **kwargs,
+                )
+                outputs.append(out)
+                finals.append(final)
+            state = torch.cat(finals)
+        out = _PermuteTokens.apply(torch.cat(outputs, dim=1), restore, order, 1)
+        return (out, None) if return_final_states else out
+
+    return with_tree_plan
+
+
+_MAMBA2 = _StatefulMixer(
+    conv="causal_conv1d_fn",
+    recurrence="mamba2_chunk_scan",
+    layer_attr="mixer",
+    conv_kernel_field="conv_kernel",
+    mixer_class=modeling_nemotron_h.NemotronHMamba2Mixer,
+    tree_scan=_tree_mamba_scan,
+    segment_kernels=False,
+)
+
 
 # Verified against every example run alone; the CPU tree-attention oracle and the sparse-attention test sweep it.
 TREE_FAMILIES = {
@@ -140,6 +200,7 @@ TREE_FAMILIES = {
     "mistral": TreeFamily(modeling_mistral),
     "mistral4": TreeFamily(modeling_mistral4),
     "mixtral": TreeFamily(modeling_mixtral),
+    "nemotron_h": TreeFamily(modeling_nemotron_h, _MAMBA2, attention_attr="mixer"),
     "muse_glimmer_text": TreeFamily(modeling_muse_glimmer),
     "muse_spark_text": TreeFamily(modeling_muse_spark),
     "olmo3": TreeFamily(modeling_olmo3),
@@ -529,7 +590,7 @@ def reject_unsupported_tree_attention(
                 f"{_SPLIT_FORM_IMPLEMENTATION}'s head_dim-{FA4_DEDICATED_HEAD_DIM} kernel, which this model's "
                 f"heads run, takes no gradient for it. Set tree_full_attention: gather."
             )
-    if family.stateful is not None:
+    if family.stateful is not None and family.stateful.segment_kernels:
         require_linear_attention_kernels(getattr(text_config(model_config), "model_type", None), "tree_packing")
     if family.sparse is not None:
         reject_unfoldable_tree_options(model_config, lora_target_modules, quantization_config)
@@ -541,19 +602,20 @@ def install_tree_attention(model, full_form: FullAttentionForm) -> None:
     reject_unsupported_tree_attention(model.config, effective_attn_implementation(model.config), full_form)
     family = _require_tree_family(model.config)
     module = family.module
-    attentions = _decoder_layer_modules(model, "self_attn")
+    attentions = _decoder_layer_modules(model, family.attention_attr)
     foreign = sorted({type(layer).__module__ for layer in attentions} - {module.__name__})
     if foreign or not attentions:
         raise ValueError(
             f"tree packing installs on {module.__name__}, but this model's attention layers come from "
-            f"{foreign or 'no self_attn module'}: its tree plan would never be read. Load the native "
+            f"{foreign or f'no {family.attention_attr} module'}: its tree plan would never be read. Load the native "
             f"transformers class for this model type."
         )
     if isinstance(module.ALL_ATTENTION_FUNCTIONS, TreeAttentionRegistry):
         return
     module.ALL_ATTENTION_FUNCTIONS = TreeAttentionRegistry(module.ALL_ATTENTION_FUNCTIONS)
     if family.stateful is not None:
-        for name, wrap in ((family.stateful.conv, _tree_conv), (family.stateful.recurrence, _tree_recurrence)):
+        scan = family.stateful.tree_scan or _tree_recurrence
+        for name, wrap in ((family.stateful.conv, _tree_conv), (family.stateful.recurrence, scan)):
             setattr(module, name, wrap(getattr(module, name)))
     if family.sparse is not None:
         patch_layer_forward(family.sparse, tree_sparse_forward(family.sparse.forward))

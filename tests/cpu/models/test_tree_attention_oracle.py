@@ -67,6 +67,7 @@ FAMILIES = {
     "mistral4": (TINY_MOE_FAMILIES["mistral4"], {"vocab_size": VOCAB}),
     "ministral3": (TINY_MINISTRAL3_VLM_FAMILY, {}),
     "mixtral": (TINY_UNWRAPPED_MOE_FAMILY, {"sliding_window": WINDOW}),
+    "nemotron_h": (TINY_FAMILY_ROSTER["nemotron_h"], {"vocab_size": VOCAB}),
     "muse_glimmer_text": (TINY_MUSE_GLIMMER_FAMILY, {"sliding_window": WINDOW}),
     "muse_spark_text": (TINY_MOE_FAMILIES["muse_spark"], {"sliding_window": WINDOW}),
     "olmo3": (TINY_SLIDING_DENSE_FAMILIES["olmo3"], {"sliding_window": WINDOW, "vocab_size": VOCAB}),
