@@ -116,9 +116,7 @@ class KeptLayers:
 
     model: torch.nn.Module
     memory: DeviceMemory = CUDA_MEMORY
-    reserved_share: float = RESERVED_SHARE
     gradient_bytes: int | None = None
-    margin_share: float = MARGIN_SHARE
     layers: list[GradientCheckpointingLayer] = field(init=False)
     _layer: dict[str, list[_Measured]] = field(init=False, default_factory=dict)
     _rest: list[_Measured] | None = field(init=False, default=None)
@@ -144,9 +142,9 @@ class KeptLayers:
         if self._rest is None:
             first = next(n for n in range(1, count + 1) if set(self._kinds[-n:]) == set(self._kinds))
             return StepForecast(first, 0)
-        grow = 1 + self.margin_share
+        grow = 1 + MARGIN_SHARE
         peak = self.memory.allocated() + self.gradient_bytes + math.ceil(grow * _bound_with_fixed(self._rest, sizes))
-        limit = self.memory.usable() - int(self.reserved_share * self.memory.total())
+        limit = self.memory.usable() - int(RESERVED_SHARE * self.memory.total())
         kept = 0
         for kind in reversed(self._kinds):
             more = math.ceil(grow * _bound(self._layer[kind], sizes[:1]))
