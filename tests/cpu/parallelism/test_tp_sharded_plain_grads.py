@@ -65,6 +65,7 @@ def _trainer(model: nn.Module) -> SimpleNamespace:
     trainer._tp_sharded_plain_param_ids = MethodType(DistributedTrainerMixin._tp_sharded_plain_param_ids, trainer)
     trainer._tp_per_head_norm_param_ids = MethodType(DistributedTrainerMixin._tp_per_head_norm_param_ids, trainer)
     trainer._bucket_grad_shards = MethodType(DistributedTrainerMixin._bucket_grad_shards, trainer)
+    trainer._deferred_divide = MethodType(DistributedTrainerMixin._deferred_divide, trainer)
     trainer.parallelism_config = SimpleNamespace(fp32_grad_reduce=False)
     trainer.state = SimpleNamespace(global_step=0)
     return trainer

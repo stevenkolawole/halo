@@ -388,7 +388,10 @@ def test_the_backward_check_fails_without_the_permute_warm_up(monkeypatch, layou
 
 
 def test_the_backward_check_fails_with_the_tokens_gradient_only(monkeypatch):
-    """GptOss's expert-bias gather takes the bias parameter as input, so the tokens' gradient never reaches it."""
+    """GptOss's expert-bias gather takes the bias parameter as input, so the tokens' gradient never reaches it. The
+    bias fold, where its kernels cover the layer, computes the bias gradient inside the tokens' backward instead, so
+    the gather path is forced here."""
+    monkeypatch.setattr(gpt_oss_layer, "bias_fold_applies", lambda *args: False)
     layer = gemm_layer("gpt_oss", "ep2", "defaults")
 
     def without_parameters(warmed):

@@ -506,9 +506,28 @@ def main(name: str) -> None:
     report(family_findings(name))
 
 
+# What install_reference_flash and flash_here set on transformers' flash module.
+_FLASH_STATE = (
+    "_loaded_implementation",
+    "_flash_fn",
+    "_flash_varlen_fn",
+    "_flash_with_kvcache_fn",
+    "_process_flash_kwargs_fn",
+    "_pad_fn",
+    "_unpad_fn",
+    "_is_packed_sequence",
+    "_prepare_from_posids",
+    "_upad_input",
+)
+
+
 def flash_here(monkeypatch, attn_implementation: str = "flash_attention_2") -> list[str]:
     """A CUDA host with FlashAttention 2, for the preference trainers' choice of kernel only; the kernel is the
-    reference stand-in. Returns the backends the load's family patches were applied for, which here are only recorded."""
+    reference stand-in. Returns the backends the load's family patches were applied for, which here are only recorded.
+    The kernels and counted derivations it installs on transformers' module are undone at teardown, so a later test in
+    the same process loads with transformers' own."""
+    for name in _FLASH_STATE:
+        monkeypatch.setattr(flash_utils, name, getattr(flash_utils, name))
     install_reference_flash(attn_implementation=attn_implementation)
     flash_utils._pad_fn, flash_utils._unpad_fn = flash_utils._pad_input, flash_utils._unpad_input
     monkeypatch.setattr(pair_rows.torch.cuda, "is_available", lambda: True)
