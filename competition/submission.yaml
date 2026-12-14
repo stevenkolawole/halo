@@ -54,11 +54,11 @@ base_commit: "d18283633f241412d888c2d9a3c3858698be38bd"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""
-  config: ""
+  command: "bash competition/qwen35_smpo/run.sh"
+  config: "competition/qwen35_smpo/smpo-qwen3_5-0.8b.yaml"
   gpus: 1
   hardware: "H200"
-  minutes: null
+  minutes: 3
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -73,7 +73,7 @@ result:
   baseline: 6683.4
   value: 47642.9
   repeats: 2
-  seed: null
+  seed: 42
   conditions: "Reference row none (no kit row for Qwen3.5-0.8B SMPO; a row config of our own): its config and data, base d18283633f241412d888c2d9a3c3858698be38bd against bc62b8e9, 2 launches a side, medians of the launches. Median step 0.5219 s on the base against 0.0732 s, 7.129 times. Measured 12 December 2026 with our own launcher around scripts/benchmarks/reference/recording.py, not compare.py run, so no compare.py result block exists for this tree. Signals logps/chosen and logps/rejected inside the kit's margin. 2 launches a side, under the 3 the rules ask for."
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
@@ -168,7 +168,7 @@ agents:
   - {name: "Claude Code", model: "claude-fable-5-2"}
   - {name: "Claude Code", model: "claude-haiku-5-5"}
   - {name: "Codex CLI", model: "gpt-6.2-sol"}
-notes: ""           # free form: anything else the judges should know
+notes: "No reference row covers Qwen3.5-0.8B SMPO, so this is a benchmark of our own (README, Dec 1 12:29). run.command builds the 400 pairs once with the kit's builder (scripts/benchmarks/reference/data.py: the pinned Tulu-3 file and pair rules of the gpt-oss-20b-smpo-ep8 row, tokenized by Qwen/Qwen3.5-0.8B at revision 2fc06364715b967f1860aea9cf38778875588b17; seq 4096 sha256 e50eed400207171d8cca7f1209aae28080dc1417abee30ccc45b890196cfcf03) and runs one launch under the kit's recording.py, which writes /tmp/qwen35_smpo/recording.json. The base commit has no competition/qwen35_smpo, so measure it from this checkout: bash competition/qwen35_smpo/run.sh <checkout of base_commit>. The same config and rows then train in the given checkout. Both sides log the same batch digests."           # free form: anything else the judges should know
 limitations: "One H200 and one model size only. The row config used for the timing is not in the tree yet. 2 launches a side."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
