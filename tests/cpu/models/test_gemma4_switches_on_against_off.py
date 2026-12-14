@@ -88,3 +88,7 @@ def test_a_cpu_call_never_takes_the_wide_tree_path_whatever_the_switch(monkeypat
     monkeypatch.setenv("HALO_FLEX_WIDE_TREE", value)
     q = torch.zeros(1, 2, 64, 512)
     assert sdpa_flex_sliding._wide_tree_call(torch.nn.Module(), q, q, q, None) is False
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
