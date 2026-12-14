@@ -36,7 +36,7 @@ from halo.models.attention.selection import (
     effective_attn_implementation,
     is_flash_attn_implementation,
 )
-from halo.models.attention.tree import install_tree_attention, resolve_tree_plan_options
+from halo.models.attention.tree import install_tree_attention, reject_prompt_state_plans, resolve_tree_plan_options
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.models.gradient_checkpointing_plan import plan_layers
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
@@ -296,6 +296,7 @@ class FlatKTOMixin:
         if why is None:
             try:
                 for model in self._scored_models():
+                    reject_prompt_state_plans(base_transformers_model(model).config)
                     install_tree_attention(base_transformers_model(model), "gather")
             except ValueError as exc:
                 why = str(exc)

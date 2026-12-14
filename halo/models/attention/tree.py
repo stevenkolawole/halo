@@ -530,6 +530,16 @@ def _conv_kernel(family: TreeFamily, config) -> int | None:
     return family.projection_conv.kernel(config) if family.projection_conv is not None else None
 
 
+def reject_prompt_state_plans(model_config) -> None:
+    """Refuse a family whose projection convolves along the sequence: a prompt-state plan carries no conv part for it."""
+    family = _require_tree_family(model_config)
+    if family.projection_conv is not None:
+        raise ValueError(
+            f"model_type={getattr(text_config(model_config), 'model_type', None)!r} convolves inside "
+            f"{family.projection_conv.projection_attr}, and a prompt-state plan carries no conv part for it."
+        )
+
+
 def resolve_tree_plan_options(model_config) -> dict[str, int | bool | None]:
     """The model-dependent arguments of :func:`~halo.models.attention.tree_plan.build_tree_attention_plan`."""
     family, config = _require_tree_family(model_config), text_config(model_config)

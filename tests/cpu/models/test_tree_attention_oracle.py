@@ -25,6 +25,7 @@ from halo.models.attention.tree import (
     _on_device,
     _tree_recurrence,
     install_tree_attention,
+    reject_prompt_state_plans,
     resolve_tree_full_form,
     resolve_tree_plan_options,
 )
@@ -709,6 +710,13 @@ def test_attention_layers_from_another_module_are_refused(monkeypatch):
     with pytest.raises(ValueError, match="attention layers come from .*transformers_modules.remote"):
         install_tree_attention(model, "split")
     assert module.ALL_ATTENTION_FUNCTIONS is registry
+
+
+def test_prompt_state_plans_are_refused_where_a_projection_convolves():
+    """KTO's prompt fork asks before its load; Zaya's CCA conv has no part in a prompt-state plan."""
+    with pytest.raises(ValueError, match="prompt-state plan carries no conv part"):
+        reject_prompt_state_plans(tiny_family_model(TINY_MOE_FAMILIES["zaya"]).config)
+    reject_prompt_state_plans(tiny_family_model(TINY_DENSE_FAMILY).config)
 
 
 if __name__ == "__main__":
